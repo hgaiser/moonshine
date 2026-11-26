@@ -347,33 +347,40 @@ pub(crate) struct Gamepad {
 }
 
 impl Gamepad {
-	pub async fn new(info: &GamepadInfo, feedback_tx: mpsc::Sender<FeedbackCommand>) -> Result<Self, ()> {
-		let id = format!("00:11:22:33:{:02x}", info.index);
+	/// `device_tag` (in the sandbox) becomes the start of the pad's `phys`, so the udev rule and the
+	/// sandbox's device task can recognize the session's pads. `uniq` keeps the MAC-like form, so
+	/// the pad's identity (Steam's saved settings, SDL's serial) is the same with and without it.
+	pub async fn new(
+		info: &GamepadInfo,
+		feedback_tx: mpsc::Sender<FeedbackCommand>,
+		device_tag: Option<&str>,
+	) -> Result<Self, ()> {
+		let uniq = format!("00:11:22:33:{:02x}", info.index);
+		let phys = match device_tag {
+			Some(tag) => format!("{tag}{}", info.index),
+			None => uniq.clone(),
+		};
+		// The udev rule recognizes the sandbox's input nodes by this name: inputtino does not set
+		// `phys` for uinput pads (Xbox, Switch), and the DualSense driver leaves it empty on its
+		// input devices. Games show the name that SDL or Steam give the vendor and product ID, so
+		// they do not show it.
+		let pad_name = |name: &str| match device_tag {
+			Some(_) => format!("{name}{}", crate::sandbox::NAME_SUFFIX),
+			None => name.to_string(),
+		};
+		let xbox_name = pad_name("Moonshine XOne controller");
+		let playstation_name = pad_name("Moonshine PS5 controller");
+		let switch_name = pad_name("Moonshine Switch controller");
 		let definition = match info.kind {
-			GamepadKind::Unknown | GamepadKind::Xbox => DeviceDefinition::new(
-				"Moonshine XOne controller",
-				0x045e,
-				0x02dd,
-				0x0100,
-				id.as_str(),
-				id.as_str(),
-			),
-			GamepadKind::PlayStation => DeviceDefinition::new(
-				"Moonshine PS5 controller",
-				0x054C,
-				0x0CE6,
-				0x8111,
-				id.as_str(),
-				id.as_str(),
-			),
-			GamepadKind::Nintendo => DeviceDefinition::new(
-				"Moonshine Switch controller",
-				0x057e,
-				0x2009,
-				0x8111,
-				id.as_str(),
-				id.as_str(),
-			),
+			GamepadKind::Unknown | GamepadKind::Xbox => {
+				DeviceDefinition::new(&xbox_name, 0x045e, 0x02dd, 0x0100, phys.as_str(), uniq.as_str())
+			},
+			GamepadKind::PlayStation => {
+				DeviceDefinition::new(&playstation_name, 0x054C, 0x0CE6, 0x8111, phys.as_str(), uniq.as_str())
+			},
+			GamepadKind::Nintendo => {
+				DeviceDefinition::new(&switch_name, 0x057e, 0x2009, 0x8111, phys.as_str(), uniq.as_str())
+			},
 		};
 
 		let mut gamepad = match info.kind {
@@ -460,6 +467,19 @@ impl Gamepad {
 				}));
 			}
 		});
+
+		// The sandbox cannot recognize uinput pads by `phys`: tell it their nodes.
+		if let Some(tag) = device_tag {
+			let nodes = match &gamepad {
+				Joypad::XboxOne(pad) => pad.get_nodes().ok(),
+				Joypad::Switch(pad) => pad.get_nodes().ok(),
+				_ => None,
+			};
+			if let Some(nodes) = nodes {
+				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+				crate::sandbox::announce_nodes(tag, &nodes);
+			}
+		}
 
 		Ok(Self { gamepad })
 	}

@@ -462,6 +462,7 @@ fn build_application(
 	boxart: Option<PathBuf>,
 ) -> ApplicationConfig {
 	ApplicationConfig {
+		profile: None,
 		title: title.to_string(),
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),

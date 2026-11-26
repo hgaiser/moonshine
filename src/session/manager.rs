@@ -1,3 +1,4 @@
+use crate::sandbox::SandboxConfig;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -69,6 +70,8 @@ pub struct SessionSettings {
 	pub stream_timeout: u64,
 	/// Whether to inhibit system sleep while a session is active.
 	pub inhibit_sleep: bool,
+	/// The application sandbox.
+	pub sandbox: SandboxConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +127,9 @@ struct SessionManagerInner {
 
 	/// Whether to inhibit system sleep while a session is active.
 	inhibit_sleep: bool,
+
+	/// The application sandbox.
+	sandbox: SandboxConfig,
 
 	/// The currently active session, if any.
 	session: Option<SessionState>,
@@ -228,6 +234,7 @@ impl SessionManager {
 		address: String,
 		stream_timeout: u64,
 		inhibit_sleep: bool,
+		sandbox: SandboxConfig,
 		session_name: &str,
 		gpu: GpuContext,
 		shutdown: ShutdownManager<ShutdownReason>,
@@ -247,6 +254,7 @@ impl SessionManager {
 			address,
 			stream_timeout,
 			inhibit_sleep,
+			sandbox,
 			session: None,
 			stop: ShutdownManager::new(),
 			keys_tx: None,
@@ -374,6 +382,7 @@ impl SessionManager {
 		guard.control_config = settings.control;
 		guard.stream_timeout = settings.stream_timeout;
 		guard.inhibit_sleep = settings.inhibit_sleep;
+		guard.sandbox = settings.sandbox;
 	}
 
 	/// Get the current session context if there is an active session; otherwise return `None`.
@@ -413,6 +422,7 @@ impl SessionManager {
 		let address = guard.address.clone();
 		let stop = guard.stop.clone();
 		let stats_tx = guard.stats_tx.clone();
+		let sandbox = guard.sandbox.clone();
 		let session = InitializedSession::new(
 			compositor_config,
 			video_config,
@@ -424,6 +434,7 @@ impl SessionManager {
 			gpu,
 			stop,
 			stats_tx,
+			sandbox,
 		)
 		.await?;
 		guard.session = Some(SessionState::Initialized(session));

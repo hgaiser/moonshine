@@ -49,8 +49,18 @@ fn default_config_path() -> PathBuf {
 	}
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
+fn main() -> Result<(), ()> {
+	// The sandbox's helper processes are this binary too. They must start before any thread does.
+	moonshine::sandbox::run_helper_if_requested();
+
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), ()> {
 	let args = Args::parse();
 
 	#[cfg(feature = "ui")]
@@ -296,6 +306,7 @@ impl Moonshine {
 			config.address.clone(),
 			config.stream.timeout,
 			config.inhibit_sleep,
+			config.sandbox.clone(),
 			"moonshine",
 			gpu,
 			shutdown.clone(),

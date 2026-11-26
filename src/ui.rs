@@ -783,6 +783,7 @@ impl UiBackend {
 				control: config.stream.control.clone(),
 				stream_timeout: config.stream.timeout,
 				inhibit_sleep: config.inhibit_sleep,
+				sandbox: config.sandbox.clone(),
 			})
 			.await;
 		Ok(config)

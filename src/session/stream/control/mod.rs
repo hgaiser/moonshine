@@ -315,12 +315,14 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		compositor_input: CompositorInput,
+		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		let input_handler = Arc::new(InputHandler::new(
 			compositor_input,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
+			device_tag,
 		)?);
 
 		let socket_address = SocketAddr::new(

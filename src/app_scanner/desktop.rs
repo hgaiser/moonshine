@@ -161,6 +161,7 @@ fn parse_desktop_application(
 	let boxart = icon_resolver.resolve(entry.icon().map(str::trim).filter(|icon| !icon.is_empty()), path);
 
 	Ok(Some(ApplicationConfig {
+		profile: None,
 		title,
 		boxart,
 		command,

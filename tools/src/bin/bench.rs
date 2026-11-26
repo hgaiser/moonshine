@@ -77,6 +77,19 @@ struct Args {
 	/// Emit one final machine-readable JSON object on stdout (logs remain on stderr).
 	#[arg(long, value_enum, default_value = "text")]
 	output: OutputFormat,
+
+	/// Run the application in the sandbox (`[sandbox] enabled = true`).
+	#[arg(long)]
+	sandbox: bool,
+
+	/// Run the application with this profile (needs `--sandbox`).
+	#[arg(long)]
+	profile: Option<String>,
+
+	/// Create an Xbox pad and a DualSense for the session this many seconds after the launch,
+	/// and remove them 6 seconds later (needs `--sandbox`). Tests the sandbox's device task.
+	#[arg(long)]
+	test_pads: Option<u64>,
 }
 
 fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
@@ -523,8 +536,16 @@ fn matrix_report_json(reports: &[RunReport], interrupted: bool) -> serde_json::V
 	})
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	// The sandbox's helper processes are this binary too (see `moonshine::sandbox`).
+	moonshine::sandbox::run_helper_if_requested();
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	// Logs go to stderr, so stdout carries only the result in JSON mode.
 	tracing_subscriber::registry()
 		.with(
@@ -685,6 +706,10 @@ async fn run_benchmark(
 		"127.0.0.1".to_string(),
 		STREAM_TIMEOUT_SECS,
 		false,
+		moonshine::config::SandboxConfig {
+			enabled: args.sandbox,
+			..Default::default()
+		},
 		"moonshine-bench",
 		gpu.clone(),
 		shutdown.clone(),
@@ -696,6 +721,7 @@ async fn run_benchmark(
 	let app_config = ApplicationConfig {
 		title: "bench".to_string(),
 		command: args.command.clone(),
+		profile: args.profile.clone(),
 		..Default::default()
 	};
 
@@ -723,6 +749,26 @@ async fn run_benchmark(
 	if let Err(err) = session_manager.launch_session().await {
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to launch session: {err:?}")));
+	}
+
+	if let Some(delay) = args.test_pads {
+		// inputtino's pads are not Send: they live on a thread of their own.
+		std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_secs(delay));
+			let pads: Vec<_> = [false, true]
+				.into_iter()
+				.enumerate()
+				.filter_map(|(index, playstation)| {
+					moonshine::sandbox::TestGamepad::new("moonshine-bench", index as u8, playstation)
+						.map_err(|e| tracing::warn!("Failed to create a test pad: {e}"))
+						.ok()
+				})
+				.collect();
+			tracing::info!("Created {} test pads.", pads.len());
+			std::thread::sleep(Duration::from_secs(6));
+			drop(pads);
+			tracing::info!("Removed the test pads.");
+		});
 	}
 
 	let video_ctx = VideoStreamContext {

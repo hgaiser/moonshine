@@ -69,6 +69,13 @@ pub struct ApplicationConfig {
 	/// variables Moonshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub env: BTreeMap<String, String>,
+
+	/// A profile: the application runs with a home folder of its own
+	/// (`~/.local/share/moonshine/profiles/<name>`), so for example Steam in
+	/// the stream can use another account than Steam on the desktop. Needs the
+	/// sandbox (`[sandbox] enabled = true`).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 impl Default for ApplicationConfig {
@@ -85,6 +92,7 @@ impl Default for ApplicationConfig {
 			launch_timeout_secs: default_launch_timeout(),
 			steam_integration: false,
 			env: BTreeMap::new(),
+			profile: None,
 		}
 	}
 }
@@ -98,6 +106,7 @@ impl ApplicationConfig {
 	}
 }
 
+use crate::sandbox::{SandboxConfig, SandboxedApplication};
 use crate::session::manager::SessionShutdownReason;
 
 const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
@@ -157,12 +166,25 @@ pub(crate) struct ApplicationContext {
 	pub compositor_env: Vec<(String, String)>,
 	/// Environment variables to pass on.
 	pub extra_env: HashMap<String, String>,
+	/// The sandbox settings for this session.
+	pub sandbox: SandboxConfig,
+	/// Names the session; tags its pads for the sandbox.
+	pub session_name: String,
 }
 
 pub(crate) struct Application {
-	unit_name: String,
 	config: ApplicationConfig,
-	exit_monitor: Option<JoinHandle<()>>,
+	launcher: Launcher,
+}
+
+enum Launcher {
+	/// A transient unit of the systemd user manager.
+	Systemd {
+		unit_name: String,
+		exit_monitor: Option<JoinHandle<()>>,
+	},
+	/// A bubblewrap sandbox. Dropping it stops the application.
+	Sandbox(#[allow(dead_code)] SandboxedApplication),
 }
 
 impl Application {
@@ -181,6 +203,48 @@ impl Application {
 			.as_deref()
 			.map(resolve_working_directory)
 			.transpose()?;
+
+		let profile_home = match &config.profile {
+			Some(_) if !context.sandbox.enabled => {
+				tracing::error!(
+					"The application '{}' has a profile, but the sandbox is off. Turn it on with `[sandbox] enabled = true`.",
+					config.title
+				);
+				return Err(());
+			},
+			Some(name) => Some(crate::sandbox::profiles::profile_dir(name).map_err(|e| tracing::error!("{e}"))?),
+			None => None,
+		};
+		if profile_home.is_none() {
+			warn_about_host_steam(&config.command).await;
+		}
+
+		if context.sandbox.enabled {
+			let envs = make_envs(&context, &config.env, config.steam_integration)?;
+			let mut all_envs = base_environment().await;
+			all_envs.extend(envs);
+			let application = SandboxedApplication::spawn(
+				crate::sandbox::LaunchSpec {
+					sandbox: &context.sandbox,
+					session_name: &context.session_name,
+					command: &config.command,
+					envs: all_envs,
+					working_directory,
+					pre_commands: &config.pre_command,
+					post_commands: &config.post_command,
+					stdout: &config.stdout,
+					stderr: &config.stderr,
+					launch_timeout: Duration::from_secs(config.launch_timeout_secs),
+					profile_home,
+				},
+				stop,
+			)
+			.await?;
+			return Ok(Self {
+				config,
+				launcher: Launcher::Sandbox(application),
+			});
+		}
 
 		tracing::info!(program, ?args, "Launching application.");
 
@@ -231,9 +295,11 @@ impl Application {
 		let exit_monitor = spawn_unit_exit_monitor(conn.clone(), context.unit_name.clone(), unit_path, stop);
 
 		Ok(Self {
-			unit_name: context.unit_name,
 			config,
-			exit_monitor: Some(exit_monitor),
+			launcher: Launcher::Systemd {
+				unit_name: context.unit_name,
+				exit_monitor: Some(exit_monitor),
+			},
 		})
 	}
 }
@@ -241,18 +307,62 @@ impl Application {
 impl Drop for Application {
 	fn drop(&mut self) {
 		tracing::info!("Application '{}' is exiting.", self.config.title);
-		if let Some(handle) = self.exit_monitor.take() {
+		// The sandbox stops itself when it is dropped.
+		let Launcher::Systemd {
+			unit_name,
+			exit_monitor,
+		} = &mut self.launcher
+		else {
+			return;
+		};
+		if let Some(handle) = exit_monitor.take() {
 			handle.abort();
 		}
 
 		// Unfortunately we have no `drop_async` yet, so we must spawn an async runtime to call stop_unit.
-		let unit_name = self.unit_name.clone();
+		let unit_name = unit_name.clone();
 		std::thread::spawn(move || {
 			let rt = tokio::runtime::Runtime::new().unwrap();
 			rt.block_on(stop_unit_owned(unit_name)).ok();
 		})
 		.join()
 		.unwrap();
+	}
+}
+
+/// The environment of the systemd user manager, the base for applications in the sandbox: the
+/// systemd launcher gives applications this environment too (with `PATH`, `LANG` and the
+/// variables the desktop imported). Without a user manager, Moonshine's own environment.
+async fn base_environment() -> Vec<String> {
+	let from_manager = async {
+		let conn = Connection::session().await.ok()?;
+		let proxy = Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
+			.await
+			.ok()?;
+		proxy.get_property::<Vec<String>>("Environment").await.ok()
+	};
+	match tokio::time::timeout(Duration::from_secs(2), from_manager).await {
+		Ok(Some(environment)) if !environment.is_empty() => environment,
+		_ => {
+			tracing::debug!("No systemd user manager; the sandbox gets Moonshine's own environment.");
+			std::env::vars().map(|(key, value)| format!("{key}={value}")).collect()
+		},
+	}
+}
+
+/// Log a warning when a Steam application starts while a Steam client runs outside Moonshine: the
+/// launch then goes to that client, and the game starts on the desktop, not in the stream.
+async fn warn_about_host_steam(command: &[String]) {
+	if !command.iter().any(|part| part.contains("steam")) {
+		return;
+	}
+	let running = tokio::task::spawn_blocking(crate::sandbox::host_steam_client_running)
+		.await
+		.unwrap_or(false);
+	if running {
+		tracing::warn!(
+			"A Steam client is already running outside Moonshine. Steam sends the launch to that client, so the game starts on the desktop instead of in the stream. Close Steam on the desktop, or give the application a profile."
+		);
 	}
 }
 
@@ -1003,6 +1113,8 @@ mod tests {
 			wayland_display: "wayland-1".to_string(),
 			compositor_env: Vec::new(),
 			extra_env: HashMap::new(),
+			sandbox: Default::default(),
+			session_name: "moonshine".to_string(),
 		}
 	}
 
