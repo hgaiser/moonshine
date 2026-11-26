@@ -86,9 +86,9 @@ pub(crate) struct LaunchSpec<'a> {
 
 /// An application running in a sandbox. Dropping it stops the application.
 pub(crate) struct SandboxedApplication {
+	/// A pidfd of the init. It becomes readable when the init (and so the sandbox) exits.
 	init: OwnedFd,
 	stopping: Arc<AtomicBool>,
-	exited: std::sync::mpsc::Receiver<()>,
 	devices: Option<DeviceTask>,
 	keeper: Option<std::process::Child>,
 }
@@ -200,14 +200,12 @@ impl SandboxedApplication {
 
 		// Exit monitor.
 		let stopping = Arc::new(AtomicBool::new(false));
-		let (exited_tx, exited) = std::sync::mpsc::channel();
 		let (early_tx, mut early_rx) = tokio::sync::oneshot::channel();
 		{
 			let stopping = stopping.clone();
 			tokio::spawn(async move {
 				let status = child.wait().await;
 				let _ = early_tx.send(());
-				let _ = exited_tx.send(());
 				if !stopping.load(Ordering::SeqCst) {
 					tracing::info!(?status, "Application exited; stopping session.");
 					let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
@@ -218,7 +216,6 @@ impl SandboxedApplication {
 		let application = Self {
 			init,
 			stopping,
-			exited,
 			devices,
 			keeper: Some(keeper),
 		};
@@ -236,12 +233,12 @@ impl SandboxedApplication {
 impl Drop for SandboxedApplication {
 	fn drop(&mut self) {
 		self.stopping.store(true, Ordering::SeqCst);
-		if self.exited.try_recv().is_err() {
+		if !wait_for_exit(&self.init, Duration::ZERO) {
 			let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::TERM);
-			if self.exited.recv_timeout(STOP_WAIT).is_err() {
+			if !wait_for_exit(&self.init, STOP_WAIT) {
 				tracing::warn!("The sandbox did not stop in time; killing it.");
 				let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::KILL);
-				let _ = self.exited.recv_timeout(Duration::from_secs(2));
+				wait_for_exit(&self.init, Duration::from_secs(2));
 			}
 		}
 		// Closing the keeper's socket (in the device task) makes the keeper exit.
@@ -251,6 +248,27 @@ impl Drop for SandboxedApplication {
 			let _ = keeper.wait();
 		}
 		tracing::info!("Sandbox stopped.");
+	}
+}
+
+/// Wait until the process of a pidfd exits. Returns whether it did within `timeout`.
+fn wait_for_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
+	let deadline = std::time::Instant::now() + timeout;
+	loop {
+		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		let mut fds = [libc::pollfd {
+			fd: pidfd.as_raw_fd(),
+			events: libc::POLLIN,
+			revents: 0,
+		}];
+		// SAFETY: valid array.
+		let result = unsafe { libc::poll(fds.as_mut_ptr(), 1, remaining.as_millis() as libc::c_int) };
+		if result > 0 {
+			return true;
+		}
+		if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+			return false;
+		}
 	}
 }
 

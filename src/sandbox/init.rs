@@ -9,8 +9,9 @@
 //! 4. runs the post commands, all within [`POST_TIMEOUT`];
 //! 5. exits with the application's exit status. When PID 1 exits, the kernel kills anything left.
 //!
-//! The budget (3 s + 4 s) stays under Moonshine's own wait of 8 s, which stays under the session's
-//! shutdown timeout of 10 s.
+//! The budget (5 s + 2 s) stays under Moonshine's own wait of 8 s, which stays under the session's
+//! shutdown timeout of 10 s. 5 s is what the systemd launcher gives (`TimeoutStopUSec`); Steam
+//! needs about 4 s to exit cleanly.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -18,10 +19,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 /// Time for the processes to exit after SIGTERM, before SIGKILL.
-pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Time for all post commands together.
-pub(super) const POST_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const POST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the init runs. Moonshine passes it as one JSON argument.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
