@@ -203,9 +203,11 @@ post_command = [
 - `boxart` (optional): Path to a cover image.
 - `working_directory` (optional): The directory to start the application (and its `pre_command` and `post_command`) in. `~` and environment variables are expanded. The directory must exist. Defaults to your home directory.
 - `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
-- `pre_command` (optional): Commands to run before the application starts. They run in order, and the session waits until they finish.
-- `post_command` (optional): Commands to run after the session ends. They run in order, and the session waits until they finish.
-- `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop. Needs the [sandbox](#sandbox).
+- `pre_command` (optional): Commands to run before the application starts. They run in order, outside the sandbox, and the session waits until they finish (at most 90 seconds each). If one fails, the application does not start.
+- `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them.
+- `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop.
+- `host_gamepads` (optional): Also give the application the controllers that are connected to this computer, not only the stream's gamepads. Off by default.
+- `stdout`, `stderr` (optional): Where the application's output goes: `null` (the default), `journal`, `inherit` (Moonshine's own output), `file:<path>`, `append:<path>` or `truncate:<path>`.
 
 See [TIPS.md](TIPS.md) for practical recipes with these fields.
 
@@ -228,24 +230,22 @@ See [SCANNERS.md](SCANNERS.md) for the options of each scanner.
 
 ### Sandbox
 
-Moonshine can run each application in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap). It is off by default:
+Moonshine runs each application in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap):
 
-```toml
-[sandbox]
-enabled = true
-# More device nodes for the applications, if they need them.
-devices = ["/dev/ttyACM0"]
-```
-
-With the sandbox on:
-
-- A game sees only the gamepads of its own stream, not the computer's own controllers.
-- With the rule `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either.
+- A game sees only the gamepads of its own stream, not the computer's own controllers (unless the application has `host_gamepads = true`).
+- With the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either. Steam Input's virtual controllers stay in the stream too.
 - Stopping a stream stops every process of the application, also processes that run in the background.
 - Applications can have a `profile`.
 
-The sandbox needs bubblewrap, and unprivileged user namespaces must be allowed. `moonshine healthcheck` checks this. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
-See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details.
+More device nodes for the applications, if the sandbox hides them:
+
+```toml
+[sandbox]
+devices = ["/dev/uhid"]
+```
+
+Moonshine needs bubblewrap, and unprivileged user namespaces must be allowed. Moonshine does not start without them; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
+See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
 ## Troubleshooting
 
@@ -280,7 +280,7 @@ These commands are for Arch Linux. Other distributions have the same packages un
 sudo pacman -S clang cmake jq libc++ rust
 
 # Runtime dependencies
-sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland
+sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland bubblewrap
 ```
 
 Build:
@@ -292,21 +292,28 @@ cargo build --release --workspace
 Set up the environment:
 
 ```sh
-# Install uinput/uhid kernel modules
+# Install the uinput, uhid and cuse kernel modules
 sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
-sudo modprobe uinput uhid
+sudo modprobe -a uinput uhid cuse
 
-# Install udev rules for input device access, and the rule that keeps the
-# sandbox's gamepads away from the desktop's user (see TIPS.md). A copy in /etc
-# overrides a package's copy in /usr/lib: remove it if you install a package later.
+# The moonshine group: it gets the stream's gamepads and /dev/cuse, and it may
+# keep the computer awake while streaming (run Moonshine with this group, or add
+# your user to it)
+sudo groupadd --system moonshine
+sudo install -Dm644 dist/50-moonshine-inhibit-sleep.rules /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+
+# Install udev rules for input device access and Moonshine's uinput proxy, and the
+# rule that keeps the stream's gamepads away from the desktop's user (see TIPS.md).
+# A copy in /etc overrides a package's copy in /usr/lib: remove it if you install a
+# package later.
 sudo install -Dm644 dist/60-moonshine.rules /etc/udev/rules.d/60-moonshine.rules
 sudo install -Dm644 dist/72-moonshine-isolation.rules /etc/udev/rules.d/72-moonshine-isolation.rules
 sudo udevadm control --reload-rules
+sudo udevadm trigger
 
-# Allow the moonshine group to keep the computer awake while streaming
-# (run Moonshine with this group, or add your user to it)
-sudo groupadd --system moonshine
-sudo install -Dm644 dist/50-moonshine-inhibit-sleep.rules /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+# Ubuntu only: allow the sandbox to use user namespaces (see TIPS.md)
+sed "s|/usr/bin/moonshine|$PWD/target/release/moonshine|" dist/moonshine.apparmor | sudo tee /etc/apparmor.d/moonshine >/dev/null
+sudo apparmor_parser -r /etc/apparmor.d/moonshine
 
 # Install ferriscope's Vulkan WSI layer for game rendering
 dist/install-wsi.sh   # builds as you, asks for sudo only to install

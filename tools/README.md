@@ -36,9 +36,8 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--hdr` | off | Enable HDR mode |
 | `--verbose` | off | Print per-frame stats instead of periodic summary |
 | `--output <text|json>` | `text` | With `json`, write one final JSON result to stdout. Logs always go to stderr |
-| `--sandbox` | off | Run the application in the sandbox (`[sandbox] enabled = true`) |
-| `--profile <name>` | none | Run the application with a profile (needs `--sandbox`) |
-| `--test-pads <seconds>` | off | Create an Xbox pad and a DualSense for the session this many seconds after the launch, and remove them 6 seconds later. Tests that the sandbox adds and removes the session's gamepads (needs `--sandbox`) |
+| `--profile <name>` | none | Run the application with a profile |
+| `--test-pads <seconds>` | off | Create an Xbox pad and a DualSense for the session this many seconds after the launch, and remove them 6 seconds later. Tests that the sandbox adds and removes the session's gamepads |
 
 ### Examples
 
