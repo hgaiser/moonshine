@@ -4,7 +4,7 @@
 //! device nodes, so a node must be a bind mount of the host's node. To mount in the sandbox, a
 //! process must enter its namespaces, and after that it no longer sees the host's `/dev`. So:
 //!
-//! 1. bwrap mounts the host's `/dev` at [`HOSTDEV`] in the sandbox, and waits (`--block-fd`).
+//! 1. bwrap mounts the host's `/dev` at [`HOSTDEV`] in the sandbox, and the init waits for its go.
 //! 2. The device helper joins the user namespace that owns the sandbox's mount namespace (bwrap nests two
 //!    user namespaces; the outer one owns the mounts), then the mount namespace itself.
 //! 3. It makes K: a private copy of the sandbox's mount namespace that keeps [`HOSTDEV`]. Then it
@@ -25,6 +25,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 
 /// Where bwrap mounts the host's `/dev` in the sandbox. The device helper removes it before the
 /// application starts.
@@ -103,15 +104,20 @@ pub(super) fn parse_request(request: &str) -> Result<Request, String> {
 	}
 }
 
+/// The nodes that the device helper may add: input nodes in `/dev/input`, and nodes directly in
+/// `/dev`, except the ones that create input devices (`uinput`, `uhid`, Moonshine's proxies).
 pub(super) fn is_allowed_node(node: &str) -> bool {
-	let name_ok = |name: &str| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric());
 	if let Some(name) = node.strip_prefix("/dev/input/") {
-		return name_ok(name);
+		return !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric());
 	}
-	if let Some(number) = node.strip_prefix("/dev/hidraw") {
-		return !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
-	}
-	false
+	let Some(name) = node.strip_prefix("/dev/") else {
+		return false;
+	};
+	!name.is_empty()
+		&& !name.starts_with('.')
+		&& name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+		&& name != "input"
+		&& !super::hostdev::creates_devices(name)
 }
 
 fn send(socket: &OwnedFd, message: &str) -> io::Result<()> {
@@ -181,10 +187,15 @@ impl DeviceHelper {
 		let tree = self.clone_node(node)?;
 		attach(&tree, &target)?;
 
-		// Nested mount namespaces (pressure-vessel, Steam's runtime).
+		// Nested mount namespaces (pressure-vessel, Steam's runtime). Best effort: the node is in
+		// the sandbox now, so a failure here must not stop the other namespaces, or the remove.
 		for pid in self.nested_namespaces() {
-			let tree = self.clone_node(node)?;
-			self.attach_in(pid, &tree, &target)?;
+			if let Err(e) = self
+				.clone_node(node)
+				.and_then(|tree| self.attach_in(pid, &tree, &target))
+			{
+				eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
+			}
 		}
 		Ok(())
 	}
@@ -231,7 +242,8 @@ impl DeviceHelper {
 	}
 
 	/// Attach a cloned node in another mount namespace. A process cannot return to a parent user
-	/// namespace, so a forked child enters the nested one.
+	/// namespace, so a forked child enters the nested one. A namespace without `/dev/input` has a
+	/// `/dev` of its own (for example `bwrap --dev`), without the sandbox's pads: it is skipped.
 	fn attach_in(&self, pid: i32, tree: &OwnedFd, target: &CString) -> Result<(), String> {
 		let ns = openat(&self.host_proc, &format!("{pid}/ns/mnt"), libc::O_RDONLY)
 			.map_err(|e| format!("open the namespace of {pid}: {e}"))?;
@@ -241,9 +253,13 @@ impl DeviceHelper {
 			return Err(format!("fork: {}", io::Error::last_os_error()));
 		}
 		if child == 0 {
-			let code = match join(&ns).and_then(|()| attach(tree, target).map_err(io::Error::other)) {
-				Ok(()) => 0,
+			let code = match join(&ns) {
 				Err(_) => 1,
+				Ok(()) if !Path::new("/dev/input").is_dir() => 0,
+				Ok(()) => match attach(tree, target) {
+					Ok(()) => 0,
+					Err(_) => 1,
+				},
 			};
 			// SAFETY: exit the child without running the parent's destructors.
 			unsafe { libc::_exit(code) };
@@ -424,9 +440,16 @@ mod tests {
 			parse_request("remove /dev/hidraw3"),
 			Ok(Request::Remove("/dev/hidraw3".into()))
 		);
-		assert!(parse_request("add /dev/sda").is_err());
+		assert_eq!(
+			parse_request("add /dev/ttyACM0"),
+			Ok(Request::Add("/dev/ttyACM0".into()))
+		);
 		assert!(parse_request("add /dev/input/../sda").is_err());
-		assert!(parse_request("add /dev/hidraw").is_err());
+		assert!(parse_request("add /dev/../etc/passwd").is_err());
+		assert!(parse_request("add /dev/bus/usb/001/002").is_err());
+		assert!(parse_request("add /dev/uinput").is_err());
+		assert!(parse_request("add /dev/cuse").is_err());
+		assert!(parse_request("add /dev/moonshine-uinput-moonshine").is_err());
 		assert!(parse_request("mount /dev/input/event1").is_err());
 		assert!(parse_request("add").is_err());
 	}

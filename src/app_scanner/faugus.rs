@@ -210,6 +210,7 @@ pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) 
 
 		applications.push(ApplicationConfig {
 			profile: None,
+			host_gamepads: false,
 			title: game.title,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),

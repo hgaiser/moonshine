@@ -27,8 +27,6 @@ pub struct Snapshot {
 	pub restart_needed: Vec<String>,
 	/// The profiles on disk and in the configuration.
 	pub profiles: Vec<ProfileInfo>,
-	/// Whether applications run in the sandbox, which profiles need.
-	pub sandbox_enabled: bool,
 }
 
 /// A profile: a home folder of its own for applications in the sandbox.
@@ -159,6 +157,9 @@ pub struct ApplicationForm {
 	/// The profile (its own home folder), or empty for none.
 	#[serde(default)]
 	pub profile: String,
+	/// Whether the application also gets the computer's own controllers.
+	#[serde(default)]
+	pub host_gamepads: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

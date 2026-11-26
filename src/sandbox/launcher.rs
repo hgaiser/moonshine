@@ -2,11 +2,13 @@
 //!
 //! The steps:
 //!
-//! 1. Start `bwrap` with the sandbox's mounts. It waits on `--block-fd` before it runs anything.
+//! 1. Start `bwrap` with the sandbox's mounts. It runs the init (Moonshine's own binary).
 //! 2. Read the init's host PID from `--info-fd`, and open a pidfd on it.
-//! 3. Start the device helper, and wait until it has hidden the host's `/dev` in the sandbox.
-//! 4. Release bwrap. It runs the init (Moonshine's own binary), which runs the application.
-//! 5. Start the device task, which adds the session's pads through the device helper.
+//! 3. Wait until the init reports that it runs. bwrap writes `--info-fd` before it sets up the
+//!    mounts, so only now is the sandbox's mount namespace complete.
+//! 4. Start the device helper, and wait until it has hidden the host's `/dev` in the sandbox.
+//! 5. Send the init its go. It runs the application.
+//! 6. Start the device task, which adds the session's pads through the device helper.
 //!
 //! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
 //! [`STOP_WAIT`].
@@ -15,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +27,10 @@ use async_shutdown::ShutdownManager;
 
 use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
-use super::init::{InitSpec, POST_TIMEOUT, STOP_TIMEOUT};
+use super::host_commands::HostCommands;
+use super::hostdev::Entry;
+use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
+use super::uinput_proxy::UinputProxy;
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::manager::SessionShutdownReason;
 
@@ -33,7 +38,7 @@ use crate::session::manager::SessionShutdownReason;
 const INIT_PATH: &str = "/run/.moonshine-init";
 
 /// How long Moonshine waits for the sandbox to stop before SIGKILL. Longer than the init's own
-/// budget ([`STOP_TIMEOUT`] + [`POST_TIMEOUT`]), shorter than the session's shutdown timeout.
+/// budget ([`STOP_TIMEOUT`]), shorter than the session's shutdown timeout.
 const STOP_WAIT: Duration = Duration::from_secs(8);
 
 /// How long to wait for bwrap and the device helper to be ready.
@@ -43,31 +48,16 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// inotify instead of udev, so it sees the pads that the device helper adds later.
 const CONTAINER_MANAGER: &str = "moonshine";
 
-/// Device nodes that every sandbox gets, if they exist.
-const DEFAULT_DEVICES: &[&str] = &[
-	"/dev/dri",
-	"/dev/nvidia-caps",
-	"/dev/nvidiactl",
-	"/dev/nvidia-modeset",
-	"/dev/nvidia-uvm",
-	"/dev/nvidia-uvm-tools",
-	"/dev/kfd",
-	"/dev/fuse",
-	"/dev/ntsync",
-	"/dev/dma_heap",
-	"/dev/udmabuf",
-	"/dev/snd",
-];
-
 /// Fixed fd numbers in bwrap's process.
 const INFO_FD: RawFd = 3;
-const BLOCK_FD: RawFd = 4;
 const EXE_FD: RawFd = 5;
 const MANAGER_FD: RawFd = 6;
 
 /// What to start in the sandbox.
 pub(crate) struct LaunchSpec<'a> {
 	pub sandbox: &'a SandboxConfig,
+	/// The application's name, for its lines in the journal.
+	pub name: &'a str,
 	/// Tags the session's pads (see [`super::device_tag`]).
 	pub session_name: &'a str,
 	pub command: &'a [String],
@@ -79,6 +69,8 @@ pub(crate) struct LaunchSpec<'a> {
 	pub post_commands: &'a [Vec<String>],
 	pub stdout: &'a Option<String>,
 	pub stderr: &'a Option<String>,
+	/// Whether the application also gets the computer's own controllers.
+	pub host_gamepads: bool,
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
@@ -91,6 +83,21 @@ pub(crate) struct SandboxedApplication {
 	stopping: Arc<AtomicBool>,
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
+	uinput_proxy: Option<UinputProxy>,
+	/// Dropped after the sandbox stopped (fields drop after `drop`).
+	_post_commands: PostCommands,
+}
+
+/// Runs the post commands when it drops.
+struct PostCommands {
+	host: HostCommands,
+	commands: Vec<Vec<String>>,
+}
+
+impl Drop for PostCommands {
+	fn drop(&mut self) {
+		self.host.spawn_post(std::mem::take(&mut self.commands));
+	}
 }
 
 impl SandboxedApplication {
@@ -107,23 +114,67 @@ impl SandboxedApplication {
 				.map_err(|e| tracing::error!("Cannot create the profile folder {}: {e}", profile.display()))?;
 		}
 
+		// The pre commands, on the host. The post commands run when this guard drops: after the
+		// sandbox stopped, or when the launch failed.
+		let host_commands = HostCommands {
+			name: spec.name.to_string(),
+			envs: spec.envs.clone(),
+			working_directory: spec
+				.working_directory
+				.as_ref()
+				.map(PathBuf::from)
+				.unwrap_or_else(|| home.clone()),
+			stdout: spec.stdout.clone(),
+			stderr: spec.stderr.clone(),
+		};
+		let post_commands = PostCommands {
+			host: host_commands.clone(),
+			commands: spec.post_commands.to_vec(),
+		};
+		host_commands.run_pre(spec.pre_commands).await?;
+
 		let exe = open_own_executable()?;
 		let (info_read, info_write) = pipe()?;
-		let (block_read, block_write) = pipe()?;
+		let (go_read, go_write) = pipe()?;
+		let (ready_read, ready_write) = pipe()?;
 		let (manager_read, manager_write) = pipe()?;
 		write_all(&manager_write, CONTAINER_MANAGER.as_bytes())?;
 		drop(manager_write);
 
 		let init_spec = InitSpec {
-			pre: spec.pre_commands.to_vec(),
 			command: spec.command.to_vec(),
-			post: spec.post_commands.to_vec(),
 		};
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
 
+		let devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
+		// The nodes directly in /dev, so the device task can remove them when they go away.
+		let bound_nodes: Vec<String> = devices
+			.iter()
+			.filter_map(|entry| match entry {
+				Entry::Bind(path) if path.parent() == Some(Path::new("/dev")) && !path.is_dir() => {
+					path.to_str().map(str::to_string)
+				},
+				_ => None,
+			})
+			.collect();
+		// The uinput proxy, at /dev/uinput in the sandbox.
+		let uinput_proxy = {
+			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
+			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag))
+				.await
+				.map_err(|e| e.to_string())
+				.and_then(|result| result)
+				.map_err(|e| {
+					tracing::warn!(
+						"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
+					)
+				})
+				.ok()
+		};
 		let plan = MountPlan {
-			devices: existing_devices(spec.sandbox),
+			devices,
+			uinput: uinput_proxy.as_ref().map(|proxy| proxy.node().to_path_buf()),
 			run_entries: run_entries(),
 			home: home.clone(),
 			profile_home: spec.profile_home.clone(),
@@ -134,6 +185,9 @@ impl SandboxedApplication {
 
 		let mut command = tokio::process::Command::new(&bwrap);
 		command.args(&args).env_clear();
+		// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
+		// AppImage runtime extracts the image instead. The application's environment can override it.
+		command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
 		for entry in &spec.envs {
 			if let Some((key, value)) = entry.split_once('=') {
 				command.env(key, value);
@@ -141,13 +195,14 @@ impl SandboxedApplication {
 		}
 		command
 			.stdin(Stdio::null())
-			.stdout(standard_io(spec.stdout)?)
-			.stderr(standard_io(spec.stderr)?);
+			.stdout(standard_io(spec.stdout, spec.name, Priority::Info)?)
+			.stderr(standard_io(spec.stderr, spec.name, Priority::Error)?);
 
 		// Give bwrap its fds at fixed numbers.
 		let fds = [
 			(info_write.as_raw_fd(), INFO_FD),
-			(block_read.as_raw_fd(), BLOCK_FD),
+			(go_read.as_raw_fd(), GO_FD),
+			(ready_write.as_raw_fd(), READY_FD),
 			(exe.as_raw_fd(), EXE_FD),
 			(manager_read.as_raw_fd(), MANAGER_FD),
 		];
@@ -162,7 +217,7 @@ impl SandboxedApplication {
 			.spawn()
 			.map_err(|e| tracing::error!("Failed to start bwrap: {e}"))?;
 		// The child has its copies now.
-		drop((info_write, block_read, exe, manager_read));
+		drop((info_write, go_read, ready_write, exe, manager_read));
 
 		// 2. The init's host PID.
 		let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
@@ -182,7 +237,17 @@ impl SandboxedApplication {
 		)
 		.map_err(|e| tracing::error!("Failed to open a pidfd for the sandbox: {e}"))?;
 
-		// 3. The device helper.
+		// 3. The init runs, so bwrap's setup is done.
+		if !matches!(
+			tokio::time::timeout(SETUP_TIMEOUT, read_ready(ready_read)).await,
+			Ok(true)
+		) {
+			tracing::error!("The sandbox's init did not start.");
+			let _ = child.kill().await;
+			return Err(());
+		}
+
+		// 4. The device helper.
 		let (helper, helper_socket) = match start_device_helper(init_pid).await {
 			Ok(helper) => helper,
 			Err(()) => {
@@ -191,12 +256,18 @@ impl SandboxedApplication {
 			},
 		};
 
-		// 4. Release bwrap.
-		write_all(&block_write, b"1")?;
-		drop(block_write);
+		// 5. Release the init.
+		write_all(&go_write, b"1")?;
+		drop(go_write);
 
-		// 5. The device task.
-		let devices = DeviceTask::start(super::device_tag(spec.session_name), helper_socket).ok();
+		// 6. The device task.
+		let devices = DeviceTask::start(
+			super::device_tag(spec.session_name),
+			helper_socket,
+			spec.host_gamepads,
+			bound_nodes,
+		)
+		.ok();
 
 		// Exit monitor.
 		let stopping = Arc::new(AtomicBool::new(false));
@@ -218,6 +289,8 @@ impl SandboxedApplication {
 			stopping,
 			devices,
 			helper: Some(helper),
+			uinput_proxy,
+			_post_commands: post_commands,
 		};
 
 		// Like the systemd launcher: an application that exits right away failed to launch.
@@ -247,6 +320,7 @@ impl Drop for SandboxedApplication {
 			let _ = helper.kill();
 			let _ = helper.wait();
 		}
+		self.uinput_proxy.take();
 		tracing::info!("Sandbox stopped.");
 	}
 }
@@ -275,8 +349,10 @@ fn wait_for_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
 /// What the sandbox mounts, from the host's state.
 #[derive(Debug, Default)]
 pub(super) struct MountPlan {
-	/// Device nodes and folders to bind into `/dev`.
-	pub devices: Vec<PathBuf>,
+	/// The entries of `/dev` (see [`hostdev`](super::hostdev)), and the configured extra devices.
+	pub devices: Vec<Entry>,
+	/// The session's uinput proxy, bound at `/dev/uinput`.
+	pub uinput: Option<PathBuf>,
 	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
 	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
 	pub home: PathBuf,
@@ -296,8 +372,6 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		&"--as-pid-1",
 		&"--info-fd",
 		&INFO_FD.to_string(),
-		&"--block-fd",
-		&BLOCK_FD.to_string(),
 		// The host's files, writable as before: a game can still write to a library on another disk.
 		&"--bind",
 		&"/",
@@ -310,14 +384,20 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		push(&[&"--bind", profile, &plan.home, &"--tmpfs", &"/tmp"]);
 	}
 
-	// A new /dev with only the basic nodes, an empty /dev/input and the devices the application
-	// may use. The pads come later, through the device helper.
+	// A new /dev with the basic nodes, an empty /dev/input and the host's other devices. The pads
+	// come later, through the device helper.
 	push(&[&"--dev", &"/dev", &"--dir", &"/dev/input"]);
 	if plan.profile_home.is_none() {
 		push(&[&"--bind", &"/dev/shm", &"/dev/shm"]);
 	}
 	for device in &plan.devices {
-		push(&[&"--dev-bind", device, device]);
+		match device {
+			Entry::Bind(path) => push(&[&"--dev-bind", path, path]),
+			Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
+		}
+	}
+	if let Some(proxy) = &plan.uinput {
+		push(&[&"--dev-bind", proxy, &"/dev/uinput"]);
 	}
 	push(&[&"--proc", &"/proc"]);
 
@@ -353,27 +433,14 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	args
 }
 
-/// The default and configured devices that exist on this computer.
-fn existing_devices(config: &SandboxConfig) -> Vec<PathBuf> {
-	let mut devices: Vec<PathBuf> = DEFAULT_DEVICES.iter().map(PathBuf::from).collect();
-	// /dev/nvidia0, /dev/nvidia1, ...
-	if let Ok(entries) = std::fs::read_dir("/dev") {
-		let mut gpus: Vec<PathBuf> = entries
-			.filter_map(Result::ok)
-			.map(|e| e.path())
-			.filter(|p| {
-				p.file_name()
-					.and_then(|n| n.to_str())
-					.and_then(|n| n.strip_prefix("nvidia"))
-					.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-			})
-			.collect();
-		gpus.sort();
-		devices.extend(gpus);
+/// The host's devices for the sandbox, and the configured extra devices that exist.
+fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
+	let mut devices = super::hostdev::initial_entries(host_gamepads);
+	for extra in &config.devices {
+		if extra.exists() && !devices.contains(&Entry::Bind(extra.clone())) {
+			devices.push(Entry::Bind(extra.clone()));
+		}
 	}
-	devices.extend(config.devices.iter().cloned());
-	devices.retain(|d| d.exists());
-	devices.dedup();
 	devices
 }
 
@@ -402,8 +469,19 @@ fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
 	entries
 }
 
-/// Map a systemd `StandardOutput`/`StandardError` value to a file for bwrap.
-pub(super) fn standard_io(value: &Option<String>) -> Result<Stdio, ()> {
+/// journald's socket for output streams (what `systemd-cat` and systemd's own units use).
+const JOURNAL_STREAM_SOCKET: &str = "/run/systemd/journal/stdout";
+
+/// The syslog priority of the lines of an output stream in the journal.
+#[derive(Clone, Copy)]
+pub(super) enum Priority {
+	Error = 3,
+	Info = 6,
+}
+
+/// Map a systemd `StandardOutput`/`StandardError` value to a file for bwrap. The journal values
+/// connect to journald's stream socket, with `identifier` as the lines' `SYSLOG_IDENTIFIER`.
+pub(super) fn standard_io(value: &Option<String>, identifier: &str, priority: Priority) -> Result<Stdio, ()> {
 	let Some(value) = value.as_deref() else {
 		return Ok(Stdio::null());
 	};
@@ -426,16 +504,36 @@ pub(super) fn standard_io(value: &Option<String>) -> Result<Stdio, ()> {
 	if let Some(path) = value.strip_prefix("truncate:") {
 		return open(path, false, true);
 	}
-	Ok(match value {
-		"null" => Stdio::null(),
-		// Moonshine's own output, which goes to the journal when it runs as a service.
-		_ => {
-			if value != "inherit" {
-				tracing::debug!("Output \"{value}\" in the sandbox goes to Moonshine's own output.");
-			}
-			Stdio::inherit()
-		},
-	})
+	if value == "null" {
+		return Ok(Stdio::null());
+	}
+	// systemd sends "kmsg" and "syslog" to the journal too.
+	if ["journal", "kmsg", "syslog"]
+		.iter()
+		.any(|prefix| value.starts_with(prefix))
+	{
+		match journal_stream(identifier, priority) {
+			Ok(stream) => return Ok(Stdio::from(OwnedFd::from(stream))),
+			Err(e) => {
+				tracing::debug!("Cannot connect to the journal ({e}); the output goes to Moonshine's own output.")
+			},
+		}
+	} else if value != "inherit" {
+		tracing::debug!("Output \"{value}\" in the sandbox goes to Moonshine's own output.");
+	}
+	Ok(Stdio::inherit())
+}
+
+/// Open an output stream to journald. The header is the one of journald's stdout protocol: the
+/// identifier, the unit (empty: journald takes it from the cgroup), the priority, and four flags
+/// (level prefix, forward to syslog, kmsg, console).
+fn journal_stream(identifier: &str, priority: Priority) -> std::io::Result<std::os::unix::net::UnixStream> {
+	use std::io::Write;
+	let mut stream = std::os::unix::net::UnixStream::connect(JOURNAL_STREAM_SOCKET)?;
+	stream.shutdown(std::net::Shutdown::Read)?;
+	let identifier: String = identifier.chars().filter(|c| !c.is_control()).collect();
+	write!(stream, "{identifier}\n\n{}\n0\n0\n0\n0\n", priority as u8)?;
+	Ok(stream)
 }
 
 /// Open Moonshine's own executable as an `O_PATH` fd, for `--ro-bind-fd`.
@@ -487,6 +585,16 @@ fn dup_to_fixed(fds: &[(RawFd, RawFd)]) -> std::io::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// Wait for the init's byte on the ready pipe. False at end of file (the sandbox failed).
+async fn read_ready(ready: OwnedFd) -> bool {
+	tokio::task::spawn_blocking(move || {
+		let mut byte = [0u8; 1];
+		std::fs::File::from(ready).read(&mut byte).is_ok_and(|n| n == 1)
+	})
+	.await
+	.unwrap_or(false)
 }
 
 /// Read `"child-pid": N` from bwrap's info fd.
@@ -566,7 +674,7 @@ async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, Owne
 	}
 }
 
-const _: () = assert!(STOP_TIMEOUT.as_secs() + POST_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
+const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
 
 #[cfg(test)]
 mod tests {
@@ -587,7 +695,10 @@ mod tests {
 	fn without_a_profile_the_home_tmp_and_shm_are_shared() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
-			devices: vec!["/dev/dri".into()],
+			devices: vec![
+				Entry::Bind("/dev/dri".into()),
+				Entry::Symlink("/dev/log".into(), "/run/systemd/journal/dev-log".into()),
+			],
 			run_entries: vec![
 				("/run/user".into(), None),
 				("/run/lock".into(), Some("/var/lock".into())),
@@ -599,6 +710,7 @@ mod tests {
 		assert!(!a.iter().any(|x| x == "/tmp"));
 		assert!(has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--dev-bind", "/dev/dri", "/dev/dri"]));
+		assert!(has(&a, &["--symlink", "/run/systemd/journal/dev-log", "/dev/log"]));
 		assert!(has(&a, &["--bind", "/run/user", "/run/user"]));
 		assert!(has(&a, &["--symlink", "/var/lock", "/run/lock"]));
 		assert!(has(&a, &["--chdir", "/home/alice"]));
@@ -642,11 +754,11 @@ mod tests {
 
 	#[test]
 	fn standard_io_values() {
-		assert!(standard_io(&None).is_ok());
-		assert!(standard_io(&Some("journal".into())).is_ok());
+		assert!(standard_io(&None, "test", Priority::Info).is_ok());
+		assert!(standard_io(&Some("journal".into()), "test", Priority::Info).is_ok());
 		let tempdir = tempfile::tempdir().unwrap();
 		let file = tempdir.path().join("out.log");
-		assert!(standard_io(&Some(format!("append:{}", file.display()))).is_ok());
+		assert!(standard_io(&Some(format!("append:{}", file.display())), "test", Priority::Error).is_ok());
 		assert!(file.exists());
 	}
 }

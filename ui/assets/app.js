@@ -481,8 +481,7 @@ function renderApps() {
 function renderProfiles() {
   const list = snap.profiles || [];
   if (!list.length) return "";
-  const note = snap.sandbox_enabled ? "" : ` <strong>The sandbox is off:</strong> applications with a profile do not start. Turn on "Run applications in a sandbox" in Settings.`;
-  return `<div class="section-head"><div><h2 class="sec">Profiles</h2><p class="muted" style="margin:2px 0 0">A profile is a home folder of its own, so for example Steam in the stream can use another account than Steam on the desktop.${note}</p></div></div>
+  return `<div class="section-head"><div><h2 class="sec">Profiles</h2><p class="muted" style="margin:2px 0 0">A profile is a home folder of its own, so for example Steam in the stream can use another account than Steam on the desktop.</p></div></div>
     <div class="panel"><div class="list">${list.map(p => {
       const key = "profile:" + p.name;
       const used = p.used_by.length ? "Used by " + p.used_by.join(", ") : "Not used by any application";
@@ -517,7 +516,7 @@ function sheet(html, onReady) {
   root.onkeydown = e => { if (e.key === "Escape") close(); };
   onReady(close);
 }
-const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f.post_command || f.env || f.steam_integration || f.profile ? " open" : ""}><summary><strong>More options</strong></summary>
+const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f.post_command || f.env || f.steam_integration || f.host_gamepads || f.profile ? " open" : ""}><summary><strong>More options</strong></summary>
       <div style="display:grid;gap:12px">
         ${extra}
         <div class="field"><label for="f-pre">Before launch</label><textarea id="f-pre" placeholder="e.g. systemctl --user start obs-replay">${esc(f.pre_command)}</textarea><span class="help">One command for each line.</span></div>
@@ -526,11 +525,11 @@ const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f
       </div>
     </details>`;
 const common = () => ({ pre_command: $("#f-pre").value, post_command: $("#f-post").value, env: $("#f-env").value });
-const profileField = (f, help) => `<div class="field"><label for="f-profile">Profile</label><input type="text" id="f-profile" class="mono" value="${esc(f.profile || "")}" placeholder="None" list="f-profiles"><datalist id="f-profiles">${(snap.profiles || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist><span class="help">${help}${snap.sandbox_enabled ? "" : ' Needs "Run applications in a sandbox" in Settings.'}</span></div>`;
+const profileField = (f, help) => `<div class="field"><label for="f-profile">Profile</label><input type="text" id="f-profile" class="mono" value="${esc(f.profile || "")}" placeholder="None" list="f-profiles"><datalist id="f-profiles">${(snap.profiles || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist><span class="help">${help}</span></div>`;
 const profileValue = () => ($("#f-profile") ? $("#f-profile").value : "");
 
 function openAppSheet(a) {
-  const f = a ? a.form : { title: "", command: "", boxart: "", working_directory: "", steam_integration: false, pre_command: "", post_command: "", env: "", profile: "" };
+  const f = a ? a.form : { title: "", command: "", boxart: "", working_directory: "", steam_integration: false, host_gamepads: false, pre_command: "", post_command: "", env: "", profile: "" };
   sheet(`<form class="sheet" id="app-form" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <h2 id="sheet-title">${a ? "Edit application" : "Add application"}</h2>
     <div class="field"><label for="f-title">Name</label><input type="text" id="f-title" value="${esc(f.title)}" placeholder="e.g. Heroic"></div>
@@ -538,6 +537,7 @@ function openAppSheet(a) {
     <div class="field"><label for="f-art">Box art</label><input type="text" id="f-art" class="mono" value="${esc(f.boxart)}" placeholder="~/Pictures/heroic.png"><span class="help">Path to a PNG or JPEG on this computer. Without box art, clients show an icon or the name.</span></div>
     <div class="field"><label for="f-wd">Working folder</label><input type="text" id="f-wd" class="mono" value="${esc(f.working_directory)}" placeholder="Your home folder"><span class="help">The folder the application starts in, for a game that loads its files from there. Leave empty for your home folder.</span></div>
     ${moreOptions(f, `<label class="switch"><input type="checkbox" id="f-steam" ${f.steam_integration ? "checked" : ""}><span>Steam integration</span></label><span class="help">For Steam itself (Big Picture): Steam chooses which window is shown, so its overlay and focus work. Leave it off for anything else.</span>
+      <label class="switch"><input type="checkbox" id="f-hostpads" ${f.host_gamepads ? "checked" : ""}><span>The computer's own controllers</span></label><span class="help">The application also gets the controllers that are connected to this computer, not only the stream's gamepads.</span>
       ${profileField(f, "A home folder of its own, so for example Steam in the stream can use another account. Leave empty to use your own home folder.")}`)}
     <span class="err" id="f-err"></span>
     <div class="sheet-actions">
@@ -551,7 +551,7 @@ function openAppSheet(a) {
     if (a) $("#f-del").onclick = async () => { if ((await act("remove_application", { index: a.index })).ok) close(); };
     $("#app-form").onsubmit = async e => {
       e.preventDefault();
-      const form = { title: $("#f-title").value, command: $("#f-cmd").value, boxart: $("#f-art").value, working_directory: $("#f-wd").value, steam_integration: $("#f-steam").checked, profile: profileValue(), ...common() };
+      const form = { title: $("#f-title").value, command: $("#f-cmd").value, boxart: $("#f-art").value, working_directory: $("#f-wd").value, steam_integration: $("#f-steam").checked, host_gamepads: $("#f-hostpads").checked, profile: profileValue(), ...common() };
       if (!form.title.trim()) { $("#f-err").textContent = "Type a name for the application."; return; }
       if (!form.command.trim()) { $("#f-err").textContent = "Type the command that starts the application."; return; }
       const r = await act("save_application", { index: a ? a.index : null, form });

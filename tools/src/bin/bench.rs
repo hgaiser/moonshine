@@ -78,16 +78,12 @@ struct Args {
 	#[arg(long, value_enum, default_value = "text")]
 	output: OutputFormat,
 
-	/// Run the application in the sandbox (`[sandbox] enabled = true`).
-	#[arg(long)]
-	sandbox: bool,
-
-	/// Run the application with this profile (needs `--sandbox`).
+	/// Run the application with this profile.
 	#[arg(long)]
 	profile: Option<String>,
 
 	/// Create an Xbox pad and a DualSense for the session this many seconds after the launch,
-	/// and remove them 6 seconds later (needs `--sandbox`). Tests the sandbox's device task.
+	/// and remove them 6 seconds later. Tests the sandbox's device task.
 	#[arg(long)]
 	test_pads: Option<u64>,
 }
@@ -706,10 +702,7 @@ async fn run_benchmark(
 		"127.0.0.1".to_string(),
 		STREAM_TIMEOUT_SECS,
 		false,
-		moonshine::config::SandboxConfig {
-			enabled: args.sandbox,
-			..Default::default()
-		},
+		moonshine::config::SandboxConfig::default(),
 		"moonshine-bench",
 		gpu.clone(),
 		shutdown.clone(),

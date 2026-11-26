@@ -347,27 +347,21 @@ pub(crate) struct Gamepad {
 }
 
 impl Gamepad {
-	/// `device_tag` (in the sandbox) becomes the start of the pad's `phys`, so the udev rule and the
-	/// sandbox's device task can recognize the session's pads. `uniq` keeps the MAC-like form, so
-	/// the pad's identity (Steam's saved settings, SDL's serial) is the same with and without it.
+	/// `device_tag` becomes the start of the pad's `phys`, so the udev rule and the sandbox's device
+	/// task can recognize the session's pads. `uniq` keeps the MAC-like form, so the pad's identity
+	/// (Steam's saved settings, SDL's serial) stays the same.
 	pub async fn new(
 		info: &GamepadInfo,
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
-		device_tag: Option<&str>,
+		device_tag: &str,
 	) -> Result<Self, ()> {
 		let uniq = format!("00:11:22:33:{:02x}", info.index);
-		let phys = match device_tag {
-			Some(tag) => format!("{tag}{}", info.index),
-			None => uniq.clone(),
-		};
+		let phys = format!("{device_tag}{}", info.index);
 		// The udev rule recognizes the sandbox's input nodes by this name: inputtino does not set
 		// `phys` for uinput pads (Xbox, Switch), and the DualSense driver leaves it empty on its
 		// input devices. Games show the name that SDL or Steam give the vendor and product ID, so
 		// they do not show it.
-		let pad_name = |name: &str| match device_tag {
-			Some(_) => format!("{name}{}", crate::sandbox::NAME_SUFFIX),
-			None => name.to_string(),
-		};
+		let pad_name = |name: &str| format!("{name}{}", crate::sandbox::NAME_SUFFIX);
 		let xbox_name = pad_name("Moonshine XOne controller");
 		let playstation_name = pad_name("Moonshine PS5 controller");
 		let switch_name = pad_name("Moonshine Switch controller");
@@ -469,16 +463,14 @@ impl Gamepad {
 		});
 
 		// The sandbox cannot recognize uinput pads by `phys`: tell it their nodes.
-		if let Some(tag) = device_tag {
-			let nodes = match &gamepad {
-				Joypad::XboxOne(pad) => pad.get_nodes().ok(),
-				Joypad::Switch(pad) => pad.get_nodes().ok(),
-				_ => None,
-			};
-			if let Some(nodes) = nodes {
-				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
-				crate::sandbox::announce_nodes(tag, &nodes);
-			}
+		let nodes = match &gamepad {
+			Joypad::XboxOne(pad) => pad.get_nodes().ok(),
+			Joypad::Switch(pad) => pad.get_nodes().ok(),
+			_ => None,
+		};
+		if let Some(nodes) = nodes {
+			let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+			crate::sandbox::announce_nodes(device_tag, &nodes);
 		}
 
 		Ok(Self { gamepad })

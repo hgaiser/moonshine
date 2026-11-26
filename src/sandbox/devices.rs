@@ -1,4 +1,7 @@
 //! The device task: finds the session's pads and tells the device helper to add or remove them.
+//! It also adds and removes the host's nodes directly in `/dev` that come and go while the
+//! application runs (see [`super::hostdev`]), and with `host_gamepads`, the computer's own
+//! controllers.
 //!
 //! It reads udevd's events from netlink (multicast group 2, the format of the `libudev` monitor),
 //! so it needs no `libudev`. udevd sends an event after it has run its rules, so the node's group
@@ -19,7 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::device_helper;
+use super::{device_helper, hostdev};
 
 /// udevd's multicast group for processed events.
 const UDEV_GROUP: u32 = 2;
@@ -64,8 +67,9 @@ pub(super) struct DeviceTask {
 }
 
 impl DeviceTask {
-	/// Start the task. `helper` is the device helper's socket, after its `ready`.
-	pub fn start(tag: String, helper: OwnedFd) -> Result<Self, ()> {
+	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
+	/// nodes directly in `/dev` that bwrap bound when the sandbox started.
+	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
 		let pipe = || {
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
@@ -89,6 +93,8 @@ impl DeviceTask {
 				Task {
 					tag,
 					helper,
+					host_gamepads,
+					bound: bound.into_iter().collect(),
 					added: BTreeSet::new(),
 					expected: HashMap::new(),
 					announcements: thread_announcements,
@@ -121,7 +127,11 @@ impl Drop for DeviceTask {
 struct Task {
 	tag: String,
 	helper: OwnedFd,
-	/// The nodes in the sandbox.
+	/// Whether the sandbox also gets the computer's own controllers.
+	host_gamepads: bool,
+	/// The nodes that bwrap bound when the sandbox started.
+	bound: BTreeSet<String>,
+	/// The nodes that the device helper added.
 	added: BTreeSet<String>,
 	/// Announced nodes that wait for udevd, with the time they were announced.
 	expected: HashMap<String, Instant>,
@@ -133,6 +143,11 @@ impl Task {
 		// Pads that exist already.
 		for node in existing_nodes(&self.tag) {
 			self.add(&node);
+		}
+		if self.host_gamepads {
+			for node in hostdev::host_gamepad_nodes() {
+				self.add(&node);
+			}
 		}
 
 		let mut buffer = vec![0u8; 16 * 1024];
@@ -216,27 +231,43 @@ impl Task {
 		};
 		match event.action.as_str() {
 			"add" => {
-				if self.expected.remove(&node).is_some() || belongs_to(&event, &self.tag) {
+				if self.expected.remove(&node).is_some() || self.wants(&event, &node) {
 					self.add(&node);
 				}
 			},
 			"remove" => {
 				self.expected.remove(&node);
-				if self.added.remove(&node) {
+				// `|`, not `||`: remove it from both sets.
+				if self.added.remove(&node) | self.bound.remove(&node) {
 					request(&self.helper, &format!("remove {node}"));
-					tracing::debug!(node, "Removed a gamepad node from the sandbox.");
+					tracing::debug!(node, "Removed a device node from the sandbox.");
 				}
 			},
 			_ => {},
 		}
 	}
 
+	/// Whether the sandbox gets a node that appeared: the session's pads, the host's nodes directly
+	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
+	fn wants(&self, event: &Event, node: &str) -> bool {
+		if belongs_to(event, &self.tag) {
+			return true;
+		}
+		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));
+		match node.strip_prefix("/dev/input/") {
+			Some(_) => self.host_gamepads && hostdev::is_host_gamepad(&sysfs),
+			None => node
+				.strip_prefix("/dev/")
+				.is_some_and(|name| !hostdev::is_hidden(name, self.host_gamepads)),
+		}
+	}
+
 	fn add(&mut self, node: &str) {
-		if self.added.contains(node) {
+		if self.added.contains(node) || self.bound.contains(node) {
 			return;
 		}
 		if request(&self.helper, &format!("add {node}")) {
-			tracing::debug!(node, "Added a gamepad node to the sandbox.");
+			tracing::debug!(node, "Added a device node to the sandbox.");
 			self.added.insert(node.to_string());
 		}
 	}
@@ -244,7 +275,7 @@ impl Task {
 
 /// Whether udevd has processed a node: its database entry (`/run/udev/data/c<major>:<minor>`)
 /// exists.
-fn processed_by_udev(node: &str) -> bool {
+pub(super) fn processed_by_udev(node: &str) -> bool {
 	let Ok(stat) = rustix::fs::stat(node) else {
 		return false;
 	};
@@ -331,7 +362,9 @@ pub(super) fn parse_message(message: &[u8]) -> Option<Event> {
 	Some(event)
 }
 
-/// The device node of an `input` (`event*`, `js*`) or `hidraw` event, as an absolute path.
+/// The device node of an event, as an absolute path: an `input` node (`event*`, `js*`), or any
+/// node directly in `/dev`. Nodes in other folders (`/dev/dri`, `/dev/bus/usb`, ...) need nothing:
+/// the sandbox has those folders.
 pub(super) fn node_of(event: &Event) -> Option<String> {
 	let devname = event.devname.as_deref()?;
 	let node = if devname.starts_with('/') {
@@ -339,12 +372,9 @@ pub(super) fn node_of(event: &Event) -> Option<String> {
 	} else {
 		format!("/dev/{devname}")
 	};
-	let wanted = match event.subsystem.as_str() {
-		"input" => node
-			.strip_prefix("/dev/input/")
-			.is_some_and(|name| name.starts_with("event") || name.starts_with("js")),
-		"hidraw" => node.starts_with("/dev/hidraw"),
-		_ => false,
+	let wanted = match node.strip_prefix("/dev/input/") {
+		Some(name) => event.subsystem == "input" && (name.starts_with("event") || name.starts_with("js")),
+		None => true,
 	};
 	(wanted && device_helper::is_allowed_node(&node)).then_some(node)
 }
@@ -489,7 +519,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_event_js_and_hidraw_nodes() {
+	fn only_input_nodes_and_nodes_directly_in_dev() {
 		let event = |subsystem: &str, devname: &str| Event {
 			subsystem: subsystem.into(),
 			devname: Some(devname.into()),
@@ -501,7 +531,13 @@ mod tests {
 		);
 		assert_eq!(node_of(&event("input", "input/js0")).as_deref(), Some("/dev/input/js0"));
 		assert_eq!(node_of(&event("input", "/dev/input/mouse0")), None);
-		assert_eq!(node_of(&event("block", "/dev/sda")), None);
+		assert_eq!(
+			node_of(&event("hidraw", "/dev/hidraw3")).as_deref(),
+			Some("/dev/hidraw3")
+		);
+		assert_eq!(node_of(&event("tty", "ttyACM0")).as_deref(), Some("/dev/ttyACM0"));
+		assert_eq!(node_of(&event("usb", "/dev/bus/usb/001/002")), None);
+		assert_eq!(node_of(&event("misc", "/dev/uinput")), None);
 		assert_eq!(
 			node_of(&Event {
 				subsystem: "input".into(),

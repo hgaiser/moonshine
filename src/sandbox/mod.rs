@@ -1,6 +1,6 @@
-//! An optional sandbox for applications, built with bubblewrap (`bwrap`).
+//! The sandbox that every application runs in, built with bubblewrap (`bwrap`).
 //!
-//! With the sandbox on, an application:
+//! An application:
 //!
 //! - sees only the gamepads of its own session: its `/dev/input` starts empty, and a helper
 //!   process mounts each pad of the session into it while the application runs;
@@ -21,9 +21,12 @@ use serde::{Deserialize, Serialize};
 
 mod device_helper;
 mod devices;
+mod host_commands;
+mod hostdev;
 mod init;
 mod launcher;
 pub mod profiles;
+mod uinput_proxy;
 
 pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
@@ -43,8 +46,10 @@ const DEVICES_ARG: &str = "__moonshine-sandbox-devices";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
-	/// Whether applications run in a sandbox, with only the gamepads of their own session.
-	pub enabled: bool,
+	/// The old switch for the sandbox. Applications always run in a sandbox now; Moonshine warns
+	/// when a configuration still sets it.
+	#[serde(default, rename = "enabled", skip_serializing)]
+	pub deprecated_enabled: Option<bool>,
 
 	/// More device nodes or folders to make visible in the sandbox's `/dev`, for example
 	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
@@ -72,6 +77,43 @@ pub fn run_helper_if_requested() {
 	if first == DEVICES_ARG {
 		std::process::exit(device_helper::run(&rest));
 	}
+}
+
+/// Check that bubblewrap can create a sandbox, and a sandbox in it (Steam's games need that). On
+/// success, returns the path of `bwrap`. On failure, returns what is wrong and how to fix it.
+/// Blocking: it runs `bwrap`.
+pub fn check() -> Result<PathBuf, String> {
+	let bwrap = which::which("bwrap").map_err(|_| {
+		"bubblewrap (bwrap) is not installed. Moonshine starts every application in a bubblewrap sandbox: install the bubblewrap package.".to_string()
+	})?;
+	// On Ubuntu 26.04, AppArmor allows the outer sandbox but takes the capabilities that the inner one
+	// needs. On Ubuntu 24.04, it does not allow the outer one.
+	let output = std::process::Command::new(&bwrap)
+		.args([
+			"--unshare-user",
+			"--unshare-pid",
+			"--bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
+		])
+		.arg(&bwrap)
+		.args(["--unshare-user", "--dev-bind", "/", "/", "true"])
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::piped())
+		.output()
+		.map_err(|e| format!("Cannot run bubblewrap ({}): {e}", bwrap.display()))?;
+	if !output.status.success() {
+		return Err(format!(
+			"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {}. Unprivileged user namespaces must be allowed. On Ubuntu, install Moonshine's AppArmor profile: see TIPS.md.",
+			String::from_utf8_lossy(&output.stderr).trim()
+		));
+	}
+	Ok(bwrap)
 }
 
 /// Whether a Steam client runs outside any sandbox: a process in Moonshine's own PID namespace has
@@ -111,6 +153,44 @@ pub(crate) fn host_steam_client_running() -> bool {
 /// can recognize them.
 pub(crate) fn device_tag(session_name: &str) -> String {
 	format!("moonshine/{session_name}/")
+}
+
+/// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
+/// environment and output), and wait until it exits. For tests and tools such as
+/// `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
+#[doc(hidden)]
+pub async fn run_test_sandbox(
+	session_name: &str,
+	command: &[String],
+	host_gamepads: bool,
+	pre_commands: &[Vec<String>],
+	post_commands: &[Vec<String>],
+) -> Result<(), ()> {
+	let config = SandboxConfig::default();
+	let inherit = Some("inherit".to_string());
+	let stop = async_shutdown::ShutdownManager::new();
+	let application = SandboxedApplication::spawn(
+		LaunchSpec {
+			sandbox: &config,
+			name: session_name,
+			session_name,
+			command,
+			envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
+			working_directory: None,
+			pre_commands,
+			post_commands,
+			stdout: &inherit,
+			stderr: &inherit,
+			host_gamepads,
+			launch_timeout: std::time::Duration::from_millis(200),
+			profile_home: None,
+		},
+		stop.clone(),
+	)
+	.await?;
+	stop.wait_shutdown_triggered().await;
+	drop(application);
+	Ok(())
 }
 
 /// A virtual pad tagged for the sandbox of `session_name`, for tests and tools such as

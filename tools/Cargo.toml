@@ -7,6 +7,10 @@ edition = "2024"
 name = "moonshine-bench"
 path = "src/bin/bench.rs"
 
+[[bin]]
+name = "moonshine-sandbox-test"
+path = "src/bin/sandbox-test.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 moonshine = { path = "..", default-features = false }

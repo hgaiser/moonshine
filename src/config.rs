@@ -166,6 +166,13 @@ impl Config {
 			config
 		};
 
+		if config.sandbox.deprecated_enabled.is_some() {
+			tracing::warn!(
+				"`[sandbox] enabled` has no effect: applications always run in a sandbox. Remove it from {}.",
+				path.display()
+			);
+		}
+
 		config.resolve_paths()?;
 		Ok(config)
 	}

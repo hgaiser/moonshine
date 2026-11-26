@@ -135,6 +135,7 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				steam_integration: true,
 				working_directory: None,
 				profile: config.profile.clone(),
+				host_gamepads: false,
 			};
 
 			// Search for boxart.

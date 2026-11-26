@@ -214,15 +214,6 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::Restart,
 	),
 	setting(
-		"sandbox",
-		&["sandbox", "enabled"],
-		INPUT,
-		"Run applications in a sandbox",
-		"Games see only the stream's own controllers, and applications can use profiles. Needs bubblewrap.",
-		Kind::Bool,
-		Effect::NextStream,
-	),
-	setting(
 		"keyboard_layout",
 		&["compositor", "keyboard", "layout"],
 		INPUT,
@@ -1240,6 +1231,7 @@ fn application_form(application: &ApplicationConfig) -> ApplicationForm {
 		post_command: command_lines(&application.post_command),
 		env: env_lines(&application.env),
 		profile: application.profile.clone().unwrap_or_default(),
+		host_gamepads: application.host_gamepads,
 	}
 }
 
@@ -1279,6 +1271,7 @@ fn apply_application_form(
 	application.post_command = parse_command_lines(&form.post_command, "after-exit command")?;
 	application.env = parse_env(&form.env)?;
 	application.profile = parse_profile(&form.profile)?;
+	application.host_gamepads = form.host_gamepads;
 	Ok(application)
 }
 
@@ -1545,7 +1538,6 @@ impl Backend for UiBackend {
 			settings: self.settings(&config),
 			restart_needed: self.restart_needed(&config),
 			profiles,
-			sandbox_enabled: config.sandbox.enabled,
 		}
 	}
 
@@ -2139,6 +2131,7 @@ mod tests {
 			command: vec!["/usr/bin/steam".to_string(), "steam://open/big picture".to_string()],
 			working_directory: Some(folder.path().to_path_buf()),
 			steam_integration: true,
+			host_gamepads: true,
 			pre_command: vec![vec!["echo".to_string(), "hi there".to_string()]],
 			env: BTreeMap::from([("MANGOHUD".to_string(), "1".to_string())]),
 			..Default::default()
@@ -2148,6 +2141,7 @@ mod tests {
 		assert_eq!(parsed.command, application.command);
 		assert_eq!(parsed.working_directory, application.working_directory);
 		assert!(parsed.steam_integration);
+		assert!(parsed.host_gamepads);
 		assert_eq!(parsed.pre_command, application.pre_command);
 		assert_eq!(parsed.env, application.env);
 

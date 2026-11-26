@@ -463,6 +463,7 @@ fn build_application(
 ) -> ApplicationConfig {
 	ApplicationConfig {
 		profile: None,
+		host_gamepads: false,
 		title: title.to_string(),
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),

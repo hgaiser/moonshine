@@ -297,10 +297,8 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
-		if config.sandbox.enabled {
-			check_sandbox(&mut report);
-		}
 	}
+	check_sandbox(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -915,56 +913,20 @@ const ISOLATION_RULE_PATHS: &[&str] = &[
 	"/run/udev/rules.d/72-moonshine-isolation.rules",
 ];
 
-/// The application sandbox (`[sandbox] enabled = true`): bubblewrap, a test sandbox, the udev rule
-/// that keeps the session's pads from the desktop's user, and the `moonshine` group that rule gives
-/// them to.
+/// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
+/// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
+/// `moonshine` group that rule gives them to.
 fn check_sandbox(report: &mut HealthReport) {
 	let start = Instant::now();
 	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;
 
-	let Ok(bwrap) = which::which("bwrap") else {
-		report.add_warn(
-			"Sandbox",
-			"  The sandbox is on, but bubblewrap (bwrap) is not installed, so applications do not start.\n  Install the bubblewrap package, or turn the sandbox off.".into(),
-			elapsed(start),
-		);
-		return;
-	};
-	let test = std::process::Command::new(&bwrap)
-		.args([
-			"--unshare-user",
-			"--unshare-pid",
-			"--bind",
-			"/",
-			"/",
-			"--dev",
-			"/dev",
-			"--proc",
-			"/proc",
-			"true",
-		])
-		.stdin(std::process::Stdio::null())
-		.stdout(std::process::Stdio::null())
-		.stderr(std::process::Stdio::piped())
-		.output();
-	match test {
-		Ok(output) if output.status.success() => {},
-		Ok(output) => {
-			report.add_warn(
-				"Sandbox",
-				format!(
-					"  bubblewrap cannot create a sandbox: {}\n  Unprivileged user namespaces must be allowed. On Ubuntu 24.04 and later, AppArmor restricts them: see TIPS.md.",
-					String::from_utf8_lossy(&output.stderr).trim()
-				),
-				elapsed(start),
-			);
-			return;
-		},
+	let bwrap = match crate::sandbox::check() {
+		Ok(bwrap) => bwrap,
 		Err(e) => {
-			report.add_warn("Sandbox", format!("  Cannot run bubblewrap: {e}"), elapsed(start));
+			report.add_failed("Sandbox", format!("  {e}"), elapsed(start));
 			return;
 		},
-	}
+	};
 	report.add_passed(
 		"Sandbox",
 		format!("bubblewrap works ({})", bwrap.display()),

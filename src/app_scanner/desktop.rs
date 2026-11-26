@@ -162,6 +162,7 @@ fn parse_desktop_application(
 
 	Ok(Some(ApplicationConfig {
 		profile: None,
+		host_gamepads: false,
 		title,
 		boxart,
 		command,

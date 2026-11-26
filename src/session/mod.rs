@@ -188,9 +188,9 @@ impl InitializedSession {
 			stats_tx,
 		)
 		.await?;
-		// In the sandbox, the pads carry the session's tag, so the udev rule and the device task
-		// can find them.
-		let device_tag = sandbox.enabled.then(|| crate::sandbox::device_tag(&session_name));
+		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
+		// them.
+		let device_tag = crate::sandbox::device_tag(&session_name);
 		let control_stream = ControlStream::new(control_config, address, handles.input, device_tag, stop.clone())?;
 
 		Ok(Self {
@@ -231,7 +231,6 @@ impl InitializedSession {
 		let application = Application::spawn(
 			context.application.clone(),
 			ApplicationContext {
-				unit_name: format!("{session_name}-session.service"),
 				pulse_socket_path,
 				xdisplay: ready.xdisplay,
 				wayland_display: ready.wayland_display.clone(),

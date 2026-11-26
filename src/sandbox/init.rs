@@ -2,17 +2,20 @@
 //!
 //! bwrap runs this (`--as-pid-1`) in the sandbox's own PID namespace. It:
 //!
-//! 1. runs the pre commands in order (a failed one stops the launch);
-//! 2. runs the application, and reaps every process that is orphaned in the namespace;
-//! 3. when the application exits, or Moonshine sends SIGTERM: sends SIGTERM to every process in the
+//! 0. writes to [`READY_FD`] (bwrap's setup of the mounts is done when the init runs), and waits
+//!    for a byte on [`GO_FD`]: Moonshine sends it when the device helper has hidden the host's
+//!    `/dev`. End of file there means that Moonshine gave up, and the init exits;
+//! 1. runs the application, and reaps every process that is orphaned in the namespace;
+//! 2. when the application exits, or Moonshine sends SIGTERM: sends SIGTERM to every process in the
 //!    namespace, and SIGKILL after [`STOP_TIMEOUT`];
-//! 4. runs the post commands, all within [`POST_TIMEOUT`];
-//! 5. exits with the application's exit status. When PID 1 exits, the kernel kills anything left.
+//! 3. exits with the application's exit status. When PID 1 exits, the kernel kills anything left.
 //!
-//! The budget (5 s + 2 s) stays under Moonshine's own wait of 8 s, which stays under the session's
-//! shutdown timeout of 10 s. 5 s is what the systemd launcher gives (`TimeoutStopUSec`); Steam
-//! needs about 4 s to exit cleanly.
+//! The pre and post commands run on the host (see `host_commands.rs`), not here.
+//!
+//! The budget (5 s) stays under Moonshine's own wait of 8 s, which stays under the session's
+//! shutdown timeout of 10 s. Steam needs about 4 s to exit cleanly.
 
+use std::os::fd::RawFd;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -21,15 +24,16 @@ use serde::{Deserialize, Serialize};
 /// Time for the processes to exit after SIGTERM, before SIGKILL.
 pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Time for all post commands together.
-pub(super) const POST_TIMEOUT: Duration = Duration::from_secs(2);
+/// The fd on which the init reports that it runs (a pipe to Moonshine).
+pub(super) const READY_FD: RawFd = 7;
+
+/// The fd on which the init waits for Moonshine's go (a pipe from Moonshine).
+pub(super) const GO_FD: RawFd = 4;
 
 /// What the init runs. Moonshine passes it as one JSON argument.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InitSpec {
-	pub pre: Vec<Vec<String>>,
 	pub command: Vec<String>,
-	pub post: Vec<Vec<String>>,
 }
 
 /// The exit status when the init itself fails.
@@ -46,44 +50,18 @@ pub(super) fn run(args: &[String]) -> i32 {
 	}
 
 	let signals = Signals::block();
+	if !handshake() {
+		eprintln!("moonshine sandbox init: Moonshine did not release the sandbox");
+		return INIT_FAILED;
+	}
 	let mut init = Init {
 		signals,
 		stopping: false,
 	};
 
-	// 1. Pre commands.
-	let mut status = 0;
-	let mut launch = true;
-	for command in &spec.pre {
-		match init.run_to_end(command, None) {
-			Some(0) => {},
-			result => {
-				eprintln!("moonshine sandbox init: pre command {command:?} failed ({result:?})");
-				status = 1;
-				launch = false;
-				break;
-			},
-		}
-		if init.stopping {
-			launch = false;
-			break;
-		}
-	}
-
-	// 2. and 3. The application.
-	if launch {
-		status = init.run_main(&spec.command);
-	}
-
-	// 4. Post commands.
-	let deadline = Instant::now() + POST_TIMEOUT;
-	for command in &spec.post {
-		if init.run_to_end(command, Some(deadline)).is_none() && Instant::now() >= deadline {
-			eprintln!("moonshine sandbox init: the post commands did not finish in time");
-			break;
-		}
-	}
-	// Anything the post commands left behind.
+	// 1. and 2. The application.
+	let status = init.run_main(&spec.command);
+	// Anything that is left.
 	init.kill_all(libc::SIGKILL);
 	status
 }
@@ -133,39 +111,30 @@ impl Init {
 		}
 	}
 
-	/// Run one command until it exits, and return its exit status. Returns `None` if it could not
-	/// start, or if the deadline passed (then it is killed).
-	fn run_to_end(&mut self, command: &[String], deadline: Option<Instant>) -> Option<i32> {
-		let pid = spawn(command)?;
-		loop {
-			match reap() {
-				Reaped::Pid(reaped, code) if reaped == pid => return Some(code),
-				Reaped::Pid(..) => continue,
-				Reaped::NoChildren => return None,
-				Reaped::None => {},
-			}
-			if let Some(deadline) = deadline
-				&& Instant::now() >= deadline
-			{
-				// SAFETY: plain syscall.
-				unsafe { libc::kill(pid, libc::SIGKILL) };
-				return None;
-			}
-			if self.signals.wait(Duration::from_millis(100)) {
-				self.stopping = true;
-				// A stop during a pre command: stop it, as systemd stops `ExecStartPre`.
-				if deadline.is_none() {
-					// SAFETY: plain syscall.
-					unsafe { libc::kill(pid, libc::SIGTERM) };
-				}
-			}
-		}
-	}
-
 	/// Send a signal to every process in the namespace, except this one.
 	fn kill_all(&self, signal: i32) {
 		// SAFETY: plain syscall. As PID 1, -1 means every other process in the namespace.
 		unsafe { libc::kill(-1, signal) };
+	}
+}
+
+/// Report that the init runs, and wait for Moonshine's go. Closes both fds, so the application
+/// does not inherit them. Returns whether Moonshine sent the go.
+fn handshake() -> bool {
+	// SAFETY: plain syscalls on the fds that Moonshine gave to bwrap.
+	unsafe {
+		let reported = libc::write(READY_FD, c"1".as_ptr().cast(), 1) == 1;
+		libc::close(READY_FD);
+		let mut byte = 0u8;
+		let n = loop {
+			let n = libc::read(GO_FD, (&raw mut byte).cast(), 1);
+			if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+				continue;
+			}
+			break n;
+		};
+		libc::close(GO_FD);
+		reported && n == 1
 	}
 }
 
@@ -265,9 +234,7 @@ mod tests {
 	#[test]
 	fn spec_round_trips_as_json() {
 		let spec = InitSpec {
-			pre: vec![vec!["echo".into(), "a b".into()]],
 			command: vec!["steam".into(), "-gamepadui".into()],
-			post: vec![],
 		};
 		let json = serde_json::to_string(&spec).unwrap();
 		assert_eq!(serde_json::from_str::<InitSpec>(&json).unwrap(), spec);
