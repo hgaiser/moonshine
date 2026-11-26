@@ -27,6 +27,8 @@ library = "$HOME/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
 
+- `profile` (optional): Read the Steam installation of a [profile](TIPS.md#use-another-steam-account-in-the-stream), and start its games with that profile. In `library`, `~` and `$HOME` are then the profile's home folder. Needs the sandbox.
+
 ## Desktop entries
 
 Finds applications from `.desktop` files:

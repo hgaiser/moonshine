@@ -205,6 +205,7 @@ post_command = [
 - `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
 - `pre_command` (optional): Commands to run before the application starts. They run in order, and the session waits until they finish.
 - `post_command` (optional): Commands to run after the session ends. They run in order, and the session waits until they finish.
+- `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop. Needs the [sandbox](#sandbox).
 
 See [TIPS.md](TIPS.md) for practical recipes with these fields.
 
@@ -224,6 +225,27 @@ command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{gam
 ```
 
 See [SCANNERS.md](SCANNERS.md) for the options of each scanner.
+
+### Sandbox
+
+Moonshine can run each application in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap). It is off by default:
+
+```toml
+[sandbox]
+enabled = true
+# More device nodes for the applications, if they need them.
+devices = ["/dev/ttyACM0"]
+```
+
+With the sandbox on:
+
+- A game sees only the gamepads of its own stream, not the computer's own controllers.
+- With the rule `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either.
+- Stopping a stream stops every process of the application, also processes that run in the background.
+- Applications can have a `profile`.
+
+The sandbox needs bubblewrap, and unprivileged user namespaces must be allowed. `moonshine healthcheck` checks this. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
+See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details.
 
 ## Troubleshooting
 

@@ -10,6 +10,9 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Close a desktop Lutris before streaming a Lutris game](#close-a-desktop-lutris-before-streaming-a-lutris-game)
   - [Run Flatpak Steam inside Moonshine's compositor](#run-flatpak-steam-inside-moonshines-compositor)
   - [Run Flatpak Bottles inside Moonshine's compositor](#run-flatpak-bottles-inside-moonshines-compositor)
+- **Controllers and profiles**
+  - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
+  - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
   - [Use Gamescope with the client's resolution](#use-gamescope-with-the-clients-resolution)
@@ -44,6 +47,9 @@ pre_command = [
 
 Steam allows only one instance for each user. If Steam runs on your desktop, Moonshine's launch goes to that instance, and Big Picture opens on the desktop instead of in the stream ([#134](https://github.com/hgaiser/moonshine/issues/134)).
 This closes your desktop Steam when a stream starts.
+
+With the [sandbox](#keep-the-streams-gamepads-away-from-the-desktop) on, this command runs in the sandbox, where it cannot see the desktop's Steam. Give the application a [profile](#use-another-steam-account-in-the-stream) instead: then the two Steam clients do not see each other.
+Moonshine logs a warning when it starts a Steam application without a profile while Steam runs on the desktop.
 
 ### Close a desktop Lutris before streaming a Lutris game
 
@@ -127,6 +133,81 @@ umu_command = [
 #### Details
 
 The cause is the same as for Flatpak Steam: without `dbus-run-session`, the game opens on your desktop.
+
+## Controllers and profiles
+
+### Keep the stream's gamepads away from the desktop
+
+#### How to
+
+1. Install bubblewrap (`bwrap`). The packages recommend it.
+2. Turn on "Run applications in a sandbox" in the control panel (Settings, Keyboard and controllers), or set:
+
+   ```toml
+   [sandbox]
+   enabled = true
+   ```
+
+3. Check that the rule `72-moonshine-isolation.rules` is installed. The packages install it. For a build from source:
+
+   ```sh
+   sudo install -Dm644 dist/72-moonshine-isolation.rules /usr/lib/udev/rules.d/72-moonshine-isolation.rules
+   sudo udevadm control --reload-rules
+   ```
+
+4. Run Moonshine as the service. The service runs Moonshine in the `moonshine` group, and the rule gives the stream's gamepads to that group.
+5. Run `moonshine healthcheck`. The "Sandbox" and "Gamepad isolation" checks must pass.
+
+#### Details
+
+Moonshine creates a virtual gamepad for each controller of the client. Without the sandbox, these are normal devices: every program of the user can open them, and the computer's own controllers reach the stream's game too ([#38](https://github.com/hgaiser/moonshine/issues/38), [#240](https://github.com/hgaiser/moonshine/issues/240)).
+
+With the sandbox, these two parts work together:
+
+- **The sandbox.** The application runs in a bubblewrap sandbox with an empty `/dev/input`. A small helper process mounts each gamepad of the stream into it when the client connects the controller, and removes it again. So the game sees only the stream's gamepads. SDL and Steam find them as normal controllers ("Xbox One Controller", "DualSense Wireless Controller").
+- **The udev rule.** In the sandbox, the stream's gamepads get a name that ends in "(sandbox)". The rule removes the `uaccess` tag from them, so logind does not give them to the user at the desktop, and it gives them to the `moonshine` group. The sandboxed game inherits that group from Moonshine.
+
+Limits:
+
+- When you run Moonshine yourself (not as the service), your user must be in the `moonshine` group. Then the desktop's games also get the stream's gamepads.
+- Steam Input cannot create its virtual controllers in the sandbox. Games get the stream's gamepads directly.
+- Unprivileged user namespaces must be allowed. Some distributions restrict them, for example Ubuntu 24.04 and later with AppArmor. `moonshine healthcheck` reports it.
+- The sandbox is not a security boundary. The application still has your files and your session bus.
+
+### Use another Steam account in the stream
+
+#### How to
+
+Turn on the [sandbox](#keep-the-streams-gamepads-away-from-the-desktop), and give the application a profile:
+
+```toml
+[[application]]
+title = "Steam (Alice)"
+command = ["/usr/bin/steam", "steam://open/bigpicture"]
+steam_integration = true
+profile = "alice"
+```
+
+The first stream starts a new Steam: it downloads its files (about 3 GB) and asks for a login. Log in in the stream. Steam keeps the login in the profile.
+
+To list the profile's own games, add a Steam scanner with the same profile:
+
+```toml
+[[application_scanner]]
+type = "steam"
+library = "~/.local/share/Steam"
+command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
+profile = "alice"
+```
+
+The control panel shows the profiles on the Applications page, with their size. You can delete a profile there. That deletes its folder, with its login, its settings, its games, and saved games that are not in the cloud.
+
+#### Details
+
+A profile is a home folder of its own: `~/.local/share/moonshine/profiles/<name>`. The sandbox mounts it over your home folder, with its own `/tmp` and `/dev/shm`. So the profile's Steam and the desktop's Steam do not see each other, and person A can stream with their own account while person B uses Steam on the desktop.
+
+- A profile has its own Steam library. Each profile downloads its games again.
+- Steam lets one account play one game at a time. Two clients at the same time need two accounts.
 
 ## Games
 

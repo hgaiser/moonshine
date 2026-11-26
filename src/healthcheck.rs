@@ -297,6 +297,9 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
+		if config.sandbox.enabled {
+			check_sandbox(&mut report);
+		}
 	}
 
 	report.duration = started.elapsed();
@@ -903,6 +906,102 @@ fn check_inhibit(report: &mut HealthReport) {
 		"Can acquire logind sleep inhibit (user in moonshine group, polkit rules ok)".into(),
 		start.elapsed().as_millis() as u64,
 	);
+}
+
+/// Where the gamepad isolation rule can be installed.
+const ISOLATION_RULE_PATHS: &[&str] = &[
+	"/usr/lib/udev/rules.d/72-moonshine-isolation.rules",
+	"/etc/udev/rules.d/72-moonshine-isolation.rules",
+	"/run/udev/rules.d/72-moonshine-isolation.rules",
+];
+
+/// The application sandbox (`[sandbox] enabled = true`): bubblewrap, a test sandbox, the udev rule
+/// that keeps the session's pads from the desktop's user, and the `moonshine` group that rule gives
+/// them to.
+fn check_sandbox(report: &mut HealthReport) {
+	let start = Instant::now();
+	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;
+
+	let Ok(bwrap) = which::which("bwrap") else {
+		report.add_warn(
+			"Sandbox",
+			"  The sandbox is on, but bubblewrap (bwrap) is not installed, so applications do not start.\n  Install the bubblewrap package, or turn the sandbox off.".into(),
+			elapsed(start),
+		);
+		return;
+	};
+	let test = std::process::Command::new(&bwrap)
+		.args([
+			"--unshare-user",
+			"--unshare-pid",
+			"--bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
+			"true",
+		])
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::piped())
+		.output();
+	match test {
+		Ok(output) if output.status.success() => {},
+		Ok(output) => {
+			report.add_warn(
+				"Sandbox",
+				format!(
+					"  bubblewrap cannot create a sandbox: {}\n  Unprivileged user namespaces must be allowed. On Ubuntu 24.04 and later, AppArmor restricts them: see TIPS.md.",
+					String::from_utf8_lossy(&output.stderr).trim()
+				),
+				elapsed(start),
+			);
+			return;
+		},
+		Err(e) => {
+			report.add_warn("Sandbox", format!("  Cannot run bubblewrap: {e}"), elapsed(start));
+			return;
+		},
+	}
+	report.add_passed(
+		"Sandbox",
+		format!("bubblewrap works ({})", bwrap.display()),
+		elapsed(start),
+	);
+
+	let start = Instant::now();
+	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule 72-moonshine-isolation.rules is not installed. Games in the sandbox see only the stream's gamepads, but the desktop's user also gets them.\n  Install dist/72-moonshine-isolation.rules to /usr/lib/udev/rules.d/ and run `sudo udevadm control --reload`.".into(),
+			elapsed(start),
+		);
+		return;
+	}
+	let in_group = group_gid("moonshine").is_some_and(|gid| {
+		// SAFETY: getgroups with a buffer that is large enough (asked first).
+		let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+		let mut groups = vec![0 as libc::gid_t; count.max(0) as usize];
+		let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+		groups.truncate(count.max(0) as usize);
+		// SAFETY: plain syscalls.
+		groups.contains(&gid) || unsafe { libc::getegid() } == gid || unsafe { libc::getgid() } == gid
+	});
+	if in_group {
+		report.add_passed(
+			"Gamepad isolation",
+			"The rule is installed, and Moonshine runs in the moonshine group".into(),
+			elapsed(start),
+		);
+	} else {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule gives the stream's gamepads to the moonshine group, but Moonshine does not run in it, so games cannot open them.\n  The service runs with the group. When you run Moonshine yourself, add your user to it: `sudo usermod -aG moonshine $USER` (then the desktop's games also get the stream's gamepads).".into(),
+			elapsed(start),
+		);
+	}
 }
 
 fn check_kcmp(report: &mut HealthReport) {
