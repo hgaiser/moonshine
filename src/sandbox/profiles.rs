@@ -105,8 +105,33 @@ pub fn delete(name: &str) -> Result<(), String> {
 	if !path.is_dir() {
 		return Err(format!("The profile \"{name}\" does not exist."));
 	}
-	std::fs::remove_dir_all(&path)
-		.map_err(|e| format!("Cannot delete the profile \"{name}\" ({}): {e}", path.display()))
+	let error = |e: std::io::Error| format!("Cannot delete the profile \"{name}\" ({}): {e}", path.display());
+	match std::fs::remove_dir_all(&path) {
+		Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+			// A folder without write permission (some runtimes make them) blocks the removal of
+			// its files. The user owns them, so give the folders write permission and try again.
+			make_folders_writable(&path);
+			std::fs::remove_dir_all(&path).map_err(error)
+		},
+		result => result.map_err(error),
+	}
+}
+
+fn make_folders_writable(path: &Path) {
+	use std::os::unix::fs::PermissionsExt;
+	for entry in walkdir::WalkDir::new(path)
+		.follow_links(false)
+		.into_iter()
+		.filter_map(Result::ok)
+	{
+		if entry.file_type().is_dir()
+			&& let Ok(metadata) = entry.metadata()
+		{
+			let mut permissions = metadata.permissions();
+			permissions.set_mode(permissions.mode() | 0o700);
+			let _ = std::fs::set_permissions(entry.path(), permissions);
+		}
+	}
 }
 
 #[cfg(test)]
@@ -143,6 +168,20 @@ mod tests {
 		std::fs::write(tempdir.path().join("file"), b"").unwrap();
 		let names: Vec<String> = list_in(tempdir.path()).into_iter().map(|p| p.name).collect();
 		assert_eq!(names, ["alice", "bob"]);
+	}
+
+	#[test]
+	fn delete_removes_read_only_folders() {
+		use std::os::unix::fs::PermissionsExt;
+		let tempdir = tempfile::tempdir().unwrap();
+		let locked = tempdir.path().join("profile/runtime/locked");
+		std::fs::create_dir_all(&locked).unwrap();
+		std::fs::write(locked.join("file"), b"x").unwrap();
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+		let path = tempdir.path().join("profile");
+		assert!(std::fs::remove_dir_all(&path).is_err());
+		make_folders_writable(&path);
+		std::fs::remove_dir_all(&path).unwrap();
 	}
 
 	#[test]

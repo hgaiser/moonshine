@@ -643,19 +643,30 @@ impl UiBackend {
 		tokio::spawn({
 			let sizes = profile_sizes.clone();
 			let wake = measure_profiles.clone();
+			let session_manager = context.session_manager.clone();
+			let shutdown = context.shutdown.clone();
+			// The task must end at shutdown: its `SessionManager` clone holds the shutdown open.
 			async move {
-				loop {
-					let measured = tokio::task::spawn_blocking(|| {
-						profiles::list()
-							.into_iter()
-							.map(|profile| (profile.name, profiles::disk_usage(&profile.path)))
-							.collect::<BTreeMap<_, _>>()
-					})
-					.await
-					.unwrap_or_default();
-					*sizes.lock().unwrap_or_else(PoisonError::into_inner) = measured;
-					let _ = tokio::time::timeout(PROFILE_MEASURE_INTERVAL, wake.notified()).await;
-				}
+				let measure = async move {
+					loop {
+						// Walking a big profile competes with a game for disk access: wait until no
+						// stream runs.
+						while session_manager.status().await.is_some() {
+							tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+						}
+						let measured = tokio::task::spawn_blocking(|| {
+							profiles::list()
+								.into_iter()
+								.map(|profile| (profile.name, profiles::disk_usage(&profile.path)))
+								.collect::<BTreeMap<_, _>>()
+						})
+						.await
+						.unwrap_or_default();
+						*sizes.lock().unwrap_or_else(PoisonError::into_inner) = measured;
+						let _ = tokio::time::timeout(PROFILE_MEASURE_INTERVAL, wake.notified()).await;
+					}
+				};
+				let _ = shutdown.wrap_cancel(measure).await;
 			}
 		});
 
