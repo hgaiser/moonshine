@@ -63,7 +63,7 @@ pub struct Config {
 	pub ui: UiConfig,
 
 	/// The application sandbox: only the session's own gamepads, and profiles.
-	#[serde(default, skip_serializing_if = "SandboxConfig::is_default")]
+	#[serde(default)]
 	pub sandbox: SandboxConfig,
 }
 

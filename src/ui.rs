@@ -4,6 +4,7 @@
 //! the configuration are written into `config.toml` with `toml_edit`, so the user's comments and
 //! layout stay in place. Each setting takes effect now, at the next stream, or after a restart.
 
+use crate::sandbox::profiles;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_shutdown::ShutdownManager;
 use moonshine_ui::protocol::{
 	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, LibraryApplication,
-	PairingInfo, PairingRequestInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind, ServerInfo,
-	SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
+	PairingInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind,
+	ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
 };
 use moonshine_ui::stream::{
 	ClientEvent, ServerEvent, StreamLink, StreamParams, StreamRequest, VideoCodec, VideoFrame, WebTransportCertificate,
@@ -211,6 +212,15 @@ const SETTINGS: &[SettingSpec] = &[
 		"AES-128-GCM. Turn off only on a network you trust.",
 		Kind::Bool,
 		Effect::Restart,
+	),
+	setting(
+		"sandbox",
+		&["sandbox", "enabled"],
+		INPUT,
+		"Run applications in a sandbox",
+		"Games see only the stream's own controllers, and applications can use profiles. Needs bubblewrap.",
+		Kind::Bool,
+		Effect::NextStream,
 	),
 	setting(
 		"keyboard_layout",
@@ -507,7 +517,15 @@ pub struct UiBackend {
 	started: u64,
 	restart_requested: Arc<AtomicBool>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	/// Bytes on disk of each profile, measured in the background (a Steam profile can hold
+	/// hundreds of GB, too much to walk for each snapshot).
+	profile_sizes: Arc<Mutex<BTreeMap<String, u64>>>,
+	/// Wakes the measuring task early.
+	measure_profiles: Arc<tokio::sync::Notify>,
 }
+
+/// How often the profiles are measured.
+const PROFILE_MEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn unix(time: SystemTime) -> u64 {
 	time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -620,6 +638,27 @@ impl UiBackend {
 			}
 		});
 
+		let profile_sizes = Arc::new(Mutex::new(BTreeMap::new()));
+		let measure_profiles = Arc::new(tokio::sync::Notify::new());
+		tokio::spawn({
+			let sizes = profile_sizes.clone();
+			let wake = measure_profiles.clone();
+			async move {
+				loop {
+					let measured = tokio::task::spawn_blocking(|| {
+						profiles::list()
+							.into_iter()
+							.map(|profile| (profile.name, profiles::disk_usage(&profile.path)))
+							.collect::<BTreeMap<_, _>>()
+					})
+					.await
+					.unwrap_or_default();
+					*sizes.lock().unwrap_or_else(PoisonError::into_inner) = measured;
+					let _ = tokio::time::timeout(PROFILE_MEASURE_INTERVAL, wake.notified()).await;
+				}
+			}
+		});
+
 		Self {
 			current: Mutex::new(context.config.clone()),
 			startup: context.config,
@@ -640,7 +679,100 @@ impl UiBackend {
 			started: unix(SystemTime::now()),
 			restart_requested: context.restart_requested,
 			shutdown: context.shutdown,
+			profile_sizes,
+			measure_profiles,
 		}
+	}
+
+	/// The profiles on disk, and the ones that the configuration names.
+	async fn profiles(&self, config: &Config) -> Vec<ProfileInfo> {
+		let mut used_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+		for application in &config.applications {
+			if let Some(name) = &application.profile {
+				used_by.entry(name.clone()).or_default().push(application.title.clone());
+			}
+		}
+		for scanner in &config.application_scanners {
+			if let ApplicationScannerConfig::Steam(steam) = scanner
+				&& let Some(name) = &steam.profile
+			{
+				used_by
+					.entry(name.clone())
+					.or_default()
+					.push("Steam scanner".to_string());
+			}
+		}
+		let on_disk: BTreeMap<String, PathBuf> = profiles::list().into_iter().map(|p| (p.name, p.path)).collect();
+		let running = self
+			.session_manager
+			.get_session_context()
+			.await
+			.ok()
+			.flatten()
+			.and_then(|context| context.application.profile);
+		let sizes = self
+			.profile_sizes
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone();
+
+		let mut names: Vec<String> = on_disk.keys().chain(used_by.keys()).cloned().collect();
+		names.sort();
+		names.dedup();
+		names
+			.into_iter()
+			.filter(|name| profiles::validate_name(name).is_ok())
+			.map(|name| ProfileInfo {
+				path: on_disk
+					.get(&name)
+					.cloned()
+					.or_else(|| profiles::profile_dir(&name).ok())
+					.map(|path| path.display().to_string())
+					.unwrap_or_default(),
+				exists: on_disk.contains_key(&name),
+				size: sizes.get(&name).copied(),
+				used_by: used_by.remove(&name).unwrap_or_default(),
+				in_use: running.as_deref() == Some(name.as_str()),
+				name,
+			})
+			.collect()
+	}
+
+	async fn delete_profile(&self, name: &str) -> Result<String, String> {
+		profiles::validate_name(name)?;
+		let running = self
+			.session_manager
+			.get_session_context()
+			.await
+			.ok()
+			.flatten()
+			.and_then(|context| context.application.profile);
+		if running.as_deref() == Some(name) {
+			return Err(format!(
+				"The running stream uses the profile \"{name}\". Stop the stream first."
+			));
+		}
+		let owned = name.to_string();
+		tokio::task::spawn_blocking(move || profiles::delete(&owned))
+			.await
+			.map_err(|e| format!("Failed to delete the profile: {e}"))??;
+		self.profile_sizes
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.remove(name);
+		self.measure_profiles.notify_one();
+		tracing::info!("Deleted the profile {name}.");
+		let config = self.current();
+		let used = config.applications.iter().any(|a| a.profile.as_deref() == Some(name))
+			|| config
+				.application_scanners
+				.iter()
+				.any(|s| matches!(s, ApplicationScannerConfig::Steam(c) if c.profile.as_deref() == Some(name)));
+		Ok(if used {
+			format!("Deleted the profile \"{name}\". Its applications start with a new, empty profile.")
+		} else {
+			format!("Deleted the profile \"{name}\".")
+		})
 	}
 
 	fn current(&self) -> Config {
@@ -1096,7 +1228,18 @@ fn application_form(application: &ApplicationConfig) -> ApplicationForm {
 		pre_command: command_lines(&application.pre_command),
 		post_command: command_lines(&application.post_command),
 		env: env_lines(&application.env),
+		profile: application.profile.clone().unwrap_or_default(),
 	}
+}
+
+/// A profile name from a form: empty for none, otherwise checked.
+fn parse_profile(text: &str) -> Result<Option<String>, String> {
+	let name = text.trim();
+	if name.is_empty() {
+		return Ok(None);
+	}
+	profiles::validate_name(name)?;
+	Ok(Some(name.to_string()))
 }
 
 fn apply_application_form(
@@ -1124,6 +1267,7 @@ fn apply_application_form(
 	application.pre_command = parse_command_lines(&form.pre_command, "before-launch command")?;
 	application.post_command = parse_command_lines(&form.post_command, "after-exit command")?;
 	application.env = parse_env(&form.env)?;
+	application.profile = parse_profile(&form.profile)?;
 	Ok(application)
 }
 
@@ -1243,6 +1387,10 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		pre_command: command_lines(pre),
 		post_command: command_lines(post),
 		env: env_lines(env),
+		profile: match config {
+			ApplicationScannerConfig::Steam(c) => c.profile.clone().unwrap_or_default(),
+			_ => String::new(),
+		},
 	}
 }
 
@@ -1281,6 +1429,12 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	value["post_command"] = serde_json::to_value(parse_command_lines(&form.post_command, "after-exit command")?)
 		.map_err(|e| e.to_string())?;
 	value["env"] = serde_json::to_value(parse_env(&form.env)?).map_err(|e| e.to_string())?;
+	if kind == "steam" {
+		value["profile"] = match parse_profile(&form.profile)? {
+			Some(name) => Value::from(name),
+			None => Value::Null,
+		};
+	}
 	serde_json::from_value(value).map_err(|e| format!("The scanner settings are not valid: {e}"))
 }
 
@@ -1327,6 +1481,8 @@ impl Backend for UiBackend {
 			})
 			.collect();
 
+		// Before the literal: a lock guard in it must not live across this await.
+		let profiles = self.profiles(&config).await;
 		Snapshot {
 			server: ServerInfo {
 				name: self.startup.name.clone(),
@@ -1377,6 +1533,8 @@ impl Backend for UiBackend {
 			scanned_at: self.application_manager.scanned_at().map(unix),
 			settings: self.settings(&config),
 			restart_needed: self.restart_needed(&config),
+			profiles,
+			sandbox_enabled: config.sandbox.enabled,
 		}
 	}
 
@@ -1552,6 +1710,7 @@ impl Backend for UiBackend {
 				})
 			},
 			Action::SaveSettings { values } => self.save_settings(values).await,
+			Action::DeleteProfile { name } => self.delete_profile(&name).await,
 			Action::RunHealthCheck => {
 				{
 					let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1999,6 +2158,56 @@ mod tests {
 			};
 			assert!(apply_application_form(&form, ApplicationConfig::default()).is_err());
 		}
+	}
+
+	#[test]
+	fn profiles_in_forms() {
+		let application = ApplicationConfig {
+			title: "Steam (Alice)".to_string(),
+			command: vec!["steam".to_string()],
+			profile: Some("alice".to_string()),
+			..Default::default()
+		};
+		let form = application_form(&application);
+		assert_eq!(form.profile, "alice");
+		let parsed = apply_application_form(&form, ApplicationConfig::default()).unwrap();
+		assert_eq!(parsed.profile.as_deref(), Some("alice"));
+
+		// Empty is no profile; a name that is not a folder name is refused.
+		for (text, expected) in [("", None), ("  bob ", Some("bob"))] {
+			let form = ApplicationForm {
+				profile: text.to_string(),
+				..form.clone()
+			};
+			let parsed = apply_application_form(&form, ApplicationConfig::default()).unwrap();
+			assert_eq!(parsed.profile.as_deref(), expected);
+		}
+		for text in ["../etc", "a/b", ".hidden"] {
+			let form = ApplicationForm {
+				profile: text.to_string(),
+				..form.clone()
+			};
+			assert!(
+				apply_application_form(&form, ApplicationConfig::default()).is_err(),
+				"{text}"
+			);
+		}
+
+		// The Steam scanner keeps its profile; other scanners have none.
+		let library = tempfile::tempdir().unwrap();
+		let base = default_scanner("steam").unwrap();
+		let form = ScannerForm {
+			kind: "steam".to_string(),
+			path: library.path().display().to_string(),
+			profile: "alice".to_string(),
+			..scanner_form(&base)
+		};
+		let parsed = apply_scanner_form(&form, base).unwrap();
+		assert_eq!(scanner_form(&parsed).profile, "alice");
+		let ApplicationScannerConfig::Steam(steam) = &parsed else {
+			panic!("expected a Steam scanner, got {parsed:?}");
+		};
+		assert_eq!(steam.profile.as_deref(), Some("alice"));
 	}
 
 	#[test]

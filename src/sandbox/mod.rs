@@ -52,12 +52,6 @@ pub struct SandboxConfig {
 	pub devices: Vec<PathBuf>,
 }
 
-impl SandboxConfig {
-	pub fn is_default(&self) -> bool {
-		self == &Self::default()
-	}
-}
-
 /// Run a sandbox helper process if this process was started as one, and exit.
 ///
 /// Moonshine starts itself again for two helpers: the init process inside the sandbox, and the

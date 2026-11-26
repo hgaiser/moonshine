@@ -72,6 +72,7 @@ function route() {
 addEventListener("hashchange", route);
 
 /* ---------- Formatting ---------- */
+const fmtBytes = n => { if (n == null) return "size not measured yet"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; } return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + " " + u[i]; };
 const fmtDur = s => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60; return (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0"); };
 const rel = ts => { if (!ts) return "never"; const s = now() - ts; return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : Math.floor(s / 86400) + " d ago"; };
 const uptime = ts => { const s = now() - ts; const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60; return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`; };
@@ -466,13 +467,44 @@ function renderApps() {
         : `<p class="empty-note">${q ? "No apps match the search." : "This scanner found no apps."}</p>`}</div>
     </details>`;
   }).join("") : `<p class="empty-note">No scanners. Add one to list your Steam games or desktop apps.</p>`;
+  html += renderProfiles();
   $("#app-list").innerHTML = html;
+  bindProfiles();
   $$("[data-hide]").forEach(b => b.onclick = () => act("set_hidden", { title: b.dataset.hide, hidden: b.dataset.hidden !== "true" }));
   $$("[data-editapp]").forEach(b => b.onclick = () => openAppSheet(snap.applications.find(a => a.index == b.dataset.editapp)));
   $$("[data-editscanner]").forEach(b => b.onclick = e => { e.preventDefault(); openScannerSheet(snap.scanners.find(s => s.index == b.dataset.editscanner)); });
   $$("details.scanner").forEach(d => d.ontoggle = () => { const id = +d.dataset.scanner; d.open ? openScanners.add(id) : openScanners.delete(id); });
   $("#add-app").onclick = () => openAppSheet(null);
   $("#add-scanner").onclick = () => openScannerSheet(null);
+}
+/* A profile is a home folder of its own for applications in the sandbox. */
+function renderProfiles() {
+  const list = snap.profiles || [];
+  if (!list.length) return "";
+  const note = snap.sandbox_enabled ? "" : ` <strong>The sandbox is off:</strong> applications with a profile do not start. Turn on "Run applications in a sandbox" in Settings.`;
+  return `<div class="section-head"><div><h2 class="sec">Profiles</h2><p class="muted" style="margin:2px 0 0">A profile is a home folder of its own, so for example Steam in the stream can use another account than Steam on the desktop.${note}</p></div></div>
+    <div class="panel"><div class="list">${list.map(p => {
+      const key = "profile:" + p.name;
+      const used = p.used_by.length ? "Used by " + p.used_by.join(", ") : "Not used by any application";
+      const size = p.exists ? fmtBytes(p.size) : "Created at its first launch";
+      return `<div class="row" data-profile="${esc(p.name)}">
+        <div class="avatar" style="background:${colorOf(p.name)}">${esc(initials(p.name))}</div>
+        <div class="row-main">
+          <div class="row-title">${esc(p.name)}${p.in_use ? '<span class="pill ok">Streaming</span>' : ""}</div>
+          <div class="row-sub">${esc(size)} · ${esc(used)} · <span class="mono">${esc(p.path)}</span></div>
+        </div>
+        <div class="row-actions">${p.exists ? `<button class="btn sm danger" data-delprofile ${p.in_use ? 'disabled title="Stop the stream first"' : ""}>Delete</button>` : ""}</div>
+        ${confirming.has(key) ? `<div class="confirm"><span>Delete the profile ${esc(p.name)} and all its files (${esc(fmtBytes(p.size))})? This removes its logins, its settings, its installed games, and saved games that are not in the cloud.</span><button class="btn sm" data-keep>Keep</button><button class="btn sm danger solid" data-yes>Delete</button></div>` : ""}
+      </div>`;
+    }).join("")}</div></div>`;
+}
+function bindProfiles() {
+  $$("[data-profile]").forEach(row => {
+    const name = row.dataset.profile, key = "profile:" + name, b = s => $(s, row);
+    if (b("[data-delprofile]")) b("[data-delprofile]").onclick = () => { confirming.add(key); renderApps(); };
+    if (b("[data-keep]")) b("[data-keep]").onclick = () => { confirming.delete(key); renderApps(); };
+    if (b("[data-yes]")) b("[data-yes]").onclick = async () => { confirming.delete(key); await act("delete_profile", { name }); };
+  });
 }
 $("#app-search").oninput = renderApps;
 $("#show-hidden").onchange = renderApps;
@@ -485,7 +517,7 @@ function sheet(html, onReady) {
   root.onkeydown = e => { if (e.key === "Escape") close(); };
   onReady(close);
 }
-const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f.post_command || f.env || f.steam_integration ? " open" : ""}><summary><strong>More options</strong></summary>
+const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f.post_command || f.env || f.steam_integration || f.profile ? " open" : ""}><summary><strong>More options</strong></summary>
       <div style="display:grid;gap:12px">
         ${extra}
         <div class="field"><label for="f-pre">Before launch</label><textarea id="f-pre" placeholder="e.g. systemctl --user start obs-replay">${esc(f.pre_command)}</textarea><span class="help">One command for each line.</span></div>
@@ -494,16 +526,19 @@ const moreOptions = (f, extra = "") => `<details class="adv"${f.pre_command || f
       </div>
     </details>`;
 const common = () => ({ pre_command: $("#f-pre").value, post_command: $("#f-post").value, env: $("#f-env").value });
+const profileField = (f, help) => `<div class="field"><label for="f-profile">Profile</label><input type="text" id="f-profile" class="mono" value="${esc(f.profile || "")}" placeholder="None" list="f-profiles"><datalist id="f-profiles">${(snap.profiles || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist><span class="help">${help}${snap.sandbox_enabled ? "" : ' Needs "Run applications in a sandbox" in Settings.'}</span></div>`;
+const profileValue = () => ($("#f-profile") ? $("#f-profile").value : "");
 
 function openAppSheet(a) {
-  const f = a ? a.form : { title: "", command: "", boxart: "", working_directory: "", steam_integration: false, pre_command: "", post_command: "", env: "" };
+  const f = a ? a.form : { title: "", command: "", boxart: "", working_directory: "", steam_integration: false, pre_command: "", post_command: "", env: "", profile: "" };
   sheet(`<form class="sheet" id="app-form" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <h2 id="sheet-title">${a ? "Edit application" : "Add application"}</h2>
     <div class="field"><label for="f-title">Name</label><input type="text" id="f-title" value="${esc(f.title)}" placeholder="e.g. Heroic"></div>
     <div class="field"><label for="f-cmd">Command</label><input type="text" id="f-cmd" class="mono" value="${esc(f.command)}" placeholder="/usr/bin/heroic"><span class="help">Runs as you, inside the stream's own display. Use quotes around arguments with spaces.</span></div>
     <div class="field"><label for="f-art">Box art</label><input type="text" id="f-art" class="mono" value="${esc(f.boxart)}" placeholder="~/Pictures/heroic.png"><span class="help">Path to a PNG or JPEG on this computer. Without box art, clients show an icon or the name.</span></div>
     <div class="field"><label for="f-wd">Working folder</label><input type="text" id="f-wd" class="mono" value="${esc(f.working_directory)}" placeholder="Your home folder"><span class="help">The folder the application starts in, for a game that loads its files from there. Leave empty for your home folder.</span></div>
-    ${moreOptions(f, `<label class="switch"><input type="checkbox" id="f-steam" ${f.steam_integration ? "checked" : ""}><span>Steam integration</span></label><span class="help">For Steam itself (Big Picture): Steam chooses which window is shown, so its overlay and focus work. Leave it off for anything else.</span>`)}
+    ${moreOptions(f, `<label class="switch"><input type="checkbox" id="f-steam" ${f.steam_integration ? "checked" : ""}><span>Steam integration</span></label><span class="help">For Steam itself (Big Picture): Steam chooses which window is shown, so its overlay and focus work. Leave it off for anything else.</span>
+      ${profileField(f, "A home folder of its own, so for example Steam in the stream can use another account. Leave empty to use your own home folder.")}`)}
     <span class="err" id="f-err"></span>
     <div class="sheet-actions">
       ${a ? `<button type="button" class="btn danger" id="f-del" style="margin-right:auto">Remove</button>` : ""}
@@ -516,7 +551,7 @@ function openAppSheet(a) {
     if (a) $("#f-del").onclick = async () => { if ((await act("remove_application", { index: a.index })).ok) close(); };
     $("#app-form").onsubmit = async e => {
       e.preventDefault();
-      const form = { title: $("#f-title").value, command: $("#f-cmd").value, boxart: $("#f-art").value, working_directory: $("#f-wd").value, steam_integration: $("#f-steam").checked, ...common() };
+      const form = { title: $("#f-title").value, command: $("#f-cmd").value, boxart: $("#f-art").value, working_directory: $("#f-wd").value, steam_integration: $("#f-steam").checked, profile: profileValue(), ...common() };
       if (!form.title.trim()) { $("#f-err").textContent = "Type a name for the application."; return; }
       if (!form.command.trim()) { $("#f-err").textContent = "Type the command that starts the application."; return; }
       const r = await act("save_application", { index: a ? a.index : null, form });
@@ -529,7 +564,7 @@ function openScannerSheet(s) {
   let kind = s ? s.form.kind : (snap.scanner_kinds.find(k => k.found && !snap.scanners.some(x => x.form.kind === k.kind)) || snap.scanner_kinds[0]).kind;
   const draw = () => {
     const K = snap.scanner_kinds.find(k => k.kind === kind);
-    const f = s ? s.form : { path: K.default_path, include_terminal: false, include_hidden: false, pre_command: "", post_command: "", env: "" };
+    const f = s ? s.form : { path: K.default_path, include_terminal: false, include_hidden: false, pre_command: "", post_command: "", env: "", profile: "" };
     sheet(`<form class="sheet" id="sc-form" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
       <h2 id="sheet-title">${s ? "Edit scanner" : "Add scanner"}</h2>
       ${s ? `<p class="muted" style="margin:0">${esc(K.name)}: ${esc(K.description)}</p>` : `<div class="field"><label>What to scan</label><div class="types">${snap.scanner_kinds.map(t => `
@@ -541,7 +576,7 @@ function openScannerSheet(s) {
       </div>
       ${kind === "desktop" ? `<label class="switch"><input type="checkbox" id="f-term" ${f.include_terminal ? "checked" : ""}><span>Include terminal apps</span></label>` : ""}
       ${kind === "faugus" ? `<label class="switch"><input type="checkbox" id="f-hidden" ${f.include_hidden ? "checked" : ""}><span>Include hidden games</span></label><span class="help">Games on Faugus' Steam runner are not listed: add a Steam scanner for those.</span>` : ""}
-      ${moreOptions(f)}
+      ${moreOptions(f, kind === "steam" ? profileField(f, "Read the Steam of this profile, and start its games with the profile. In the path, ~ is then the profile's home folder.") : "")}
       <span class="err" id="f-err"></span>
       <div class="sheet-actions">
         ${s ? `<button type="button" class="btn danger" id="f-del" style="margin-right:auto">Remove scanner</button>` : ""}
@@ -554,7 +589,7 @@ function openScannerSheet(s) {
       if (s) $("#f-del").onclick = async () => { if ((await act("remove_scanner", { index: s.index })).ok) close(); };
       $("#sc-form").onsubmit = async e => {
         e.preventDefault();
-        const form = { kind, path: $("#f-path").value, include_terminal: !!($("#f-term") && $("#f-term").checked), include_hidden: !!($("#f-hidden") && $("#f-hidden").checked), ...common() };
+        const form = { kind, path: $("#f-path").value, include_terminal: !!($("#f-term") && $("#f-term").checked), include_hidden: !!($("#f-hidden") && $("#f-hidden").checked), profile: profileValue(), ...common() };
         if (!form.path.trim()) { $("#f-err").textContent = `Type the ${K.path_label.toLowerCase()}.`; return; }
         $("#f-err").textContent = "";
         const btn = $("#sc-form .btn.primary"); btn.disabled = true; btn.textContent = "Scanning…";
