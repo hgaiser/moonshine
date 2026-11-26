@@ -301,16 +301,22 @@ install_opt() {
     # Create profile.d for PATH
     "echo 'export PATH=\"\${PATH}:${MOONSHINE_HOME}/bin\"' > /etc/profile.d/moonshine.sh"
 
+    # The AppArmor profile, which lets the sandbox use user namespaces (Ubuntu). It names the binary by
+    # its path, so point it at the copy here.
+    "if [[ -d /etc/apparmor.d ]]; then sed 's|/usr/bin/moonshine|${MOONSHINE_HOME}/bin/moonshine|' '${S}/share/moonshine/moonshine.apparmor' > /etc/apparmor.d/moonshine; fi"
+
     # Preserve /etc integration across SteamOS atomic updates
     "if [[ -d /etc/atomic-update.conf.d ]]; then cp '${S}/share/moonshine/moonshine-atomic-update.conf' /etc/atomic-update.conf.d/moonshine.conf; fi"
 
     # The packages do these steps in their post-install scripts.
     "systemctl daemon-reload"
     "systemd-sysusers || true"
-    "udevadm control --reload || true"
-    "udevadm trigger || true"
     "modprobe uinput || true"
     "modprobe uhid || true"
+    "modprobe cuse || true"
+    "udevadm control --reload || true"
+    "udevadm trigger || true"
+    "if [[ -f /etc/apparmor.d/moonshine && -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser &>/dev/null; then apparmor_parser -r -W /etc/apparmor.d/moonshine || true; fi"
     "systemctl reload-or-restart polkit.service || true"
   )
 }
@@ -334,6 +340,7 @@ uninstall_cmds() {
         "rm -f /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules"
         "rm -f /etc/profile.d/moonshine.sh"
         "rm -f /etc/atomic-update.conf.d/moonshine.conf"
+        "if [[ -f /etc/apparmor.d/moonshine ]]; then rm -f /etc/apparmor.d/moonshine; printf moonshine > /sys/kernel/security/apparmor/.remove 2>/dev/null || true; fi"
         "systemctl daemon-reload || true"
         "udevadm control --reload || true"
       )

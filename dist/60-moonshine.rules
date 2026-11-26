@@ -2,3 +2,7 @@ KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uacces
 KERNEL=="uhid", TAG+="uaccess", GROUP="input", MODE="0660"
 SUBSYSTEM=="hidraw", KERNELS=="uhid", TAG+="uaccess", GROUP="input", MODE="0660"
 SUBSYSTEMS=="input", ATTRS{name}=="Moonshine *", TAG+="uaccess", GROUP="input", MODE="0660"
+# Moonshine's uinput proxy for the sandbox: Moonshine creates a CUSE device per session and binds
+# it at /dev/uinput in the sandbox.
+KERNEL=="cuse", OPTIONS+="static_node=cuse", GROUP="moonshine", MODE="0660"
+SUBSYSTEM=="cuse", KERNEL=="moonshine-uinput-*", GROUP="moonshine", MODE="0660"

@@ -28,6 +28,10 @@ contents:
     dst: /usr/lib/udev/rules.d/60-moonshine.rules
   - src: ./dist/72-moonshine-isolation.rules
     dst: /usr/lib/udev/rules.d/72-moonshine-isolation.rules
+  - src: ./dist/moonshine.apparmor
+    dst: /etc/apparmor.d/moonshine
+    type: config|noreplace
+    packager: deb
   - src: ./dist/moonshine-modules.conf
     dst: /usr/lib/modules-load.d/moonshine.conf
   - src: ./dist/moonshine@.service
@@ -67,8 +71,7 @@ overrides:
       - libgcc-s1
       - libwayland-client0
       - xwayland
-    # For the application sandbox (`[sandbox] enabled = true`).
-    recommends:
+      # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
   rpm:
     depends:
@@ -81,6 +84,5 @@ overrides:
       - libgcc
       - libwayland-client
       - xorg-x11-server-Xwayland
-    # For the application sandbox (`[sandbox] enabled = true`).
-    recommends:
+      # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap

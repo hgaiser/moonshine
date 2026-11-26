@@ -1,20 +1,28 @@
 # Keep the gamepads of a sandboxed Moonshine session away from the desktop's user (#240).
 #
-# With `[sandbox] enabled = true`, Moonshine's virtual pads get a name that ends in " (sandbox)"
-# and a HID `phys` that starts with "moonshine/". This rule removes the `uaccess` tag from them, so
-# logind does not give them to the user at the seat, and gives them to the `moonshine` group.
-# Moonshine's service runs with that group, and the sandboxed games inherit it.
+# Moonshine's virtual pads get a name that ends in " (sandbox)" and a HID `phys` that starts with
+# "moonshine/". This rule removes the `uaccess` tag from them, so logind does not give them to the
+# user at the seat, and gives them to the `moonshine` group. Moonshine's service runs with that
+# group, and the games in the sandbox inherit it.
 #
 # It must run after the rules that add `uaccess` to gamepads (70-uaccess.rules for every
 # joystick, 60-steam-input.rules for known controllers) and before 73-seat-late.rules applies the
-# tag. Pads without the sandbox do not match, so they keep their old access.
+# tag.
 
 ACTION=="remove", GOTO="moonshine_isolation_end"
 
 # The pads' event and joystick nodes (also the DualSense's touchpad and motion devices).
 SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{name}=="Moonshine * (sandbox)*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
 
-# The DualSense's hidraw node, which SDL and Steam use.
-SUBSYSTEM=="hidraw", IMPORT{parent}="HID_PHYS", ENV{HID_PHYS}=="moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+# Devices that an application in the sandbox creates through Moonshine's uinput proxy, such as
+# Steam Input's virtual controllers, keyboard and mouse. The proxy sets their phys. libinput (the
+# desktop's compositor) must not use them either: they belong to the stream.
+SUBSYSTEM=="input", ATTRS{phys}=="moonshine/*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{phys}=="moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+
+# The DualSense's hidraw node, which SDL and Steam use. Its HID parent has the `phys` in its
+# uevent. Older udev (255 and 259, on Ubuntu) does not import it with IMPORT{parent}, so match
+# the parent's uevent file.
+SUBSYSTEM=="hidraw", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
 
 LABEL="moonshine_isolation_end"

@@ -69,7 +69,7 @@ jobs:
         cp ./dist/start-moonshine.sh ./dist/60-moonshine.rules ./dist/72-moonshine-isolation.rules \
            ./dist/50-moonshine-inhibit-sleep.rules \
            ./dist/moonshine-modules.conf ./dist/moonshine-sysusers.conf \
-           ./dist/moonshine@.service \
+           ./dist/moonshine@.service ./dist/moonshine.apparmor \
            ./dist/moonshine-atomic-update.conf "$STAGE/share/moonshine/"
         cp ./dist/moonshine-install.sh ./dist/moonshine-gamescope "$STAGE/bin/"
         cp ./dist/steamos-session-select "$STAGE/lib/moonshine/"
