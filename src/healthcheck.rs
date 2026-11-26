@@ -975,7 +975,7 @@ fn check_sandbox(report: &mut HealthReport) {
 	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
 		report.add_warn(
 			"Gamepad isolation",
-			"  The rule 72-moonshine-isolation.rules is not installed. Games in the sandbox see only the stream's gamepads, but the desktop's user also gets them.\n  Install dist/72-moonshine-isolation.rules to /usr/lib/udev/rules.d/ and run `sudo udevadm control --reload`.".into(),
+			"  The rule 72-moonshine-isolation.rules is not installed. Games in the sandbox see only the stream's gamepads, but the desktop's user also gets them.\n  Install dist/72-moonshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`.".into(),
 			elapsed(start),
 		);
 		return;
@@ -1115,7 +1115,7 @@ fn check_uinput(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1144,7 +1144,7 @@ fn check_uhid(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)

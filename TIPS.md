@@ -151,7 +151,7 @@ The cause is the same as for Flatpak Steam: without `dbus-run-session`, the game
 3. Check that the rule `72-moonshine-isolation.rules` is installed. The packages install it. For a build from source:
 
    ```sh
-   sudo install -Dm644 dist/72-moonshine-isolation.rules /usr/lib/udev/rules.d/72-moonshine-isolation.rules
+   sudo install -Dm644 dist/72-moonshine-isolation.rules /etc/udev/rules.d/72-moonshine-isolation.rules
    sudo udevadm control --reload-rules
    ```
 
