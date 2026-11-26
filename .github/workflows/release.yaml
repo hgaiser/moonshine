@@ -66,7 +66,8 @@ jobs:
         mkdir -p "$STAGE/bin" "$STAGE/share/moonshine" "$STAGE/lib/moonshine"
         cp ./target/release/moonshine "$STAGE/bin/"
         cp -r ./target/wsi-stage/usr/lib ./target/wsi-stage/usr/share "$STAGE/"
-        cp ./dist/start-moonshine.sh ./dist/60-moonshine.rules ./dist/50-moonshine-inhibit-sleep.rules \
+        cp ./dist/start-moonshine.sh ./dist/60-moonshine.rules ./dist/72-moonshine-isolation.rules \
+           ./dist/50-moonshine-inhibit-sleep.rules \
            ./dist/moonshine-modules.conf ./dist/moonshine-sysusers.conf \
            ./dist/moonshine@.service \
            ./dist/moonshine-atomic-update.conf "$STAGE/share/moonshine/"

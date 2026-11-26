@@ -199,7 +199,11 @@ in
       after = [ "user@${toString cfg.uid}.service" ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
-      path = [ pkgs.xwayland ];
+      # bubblewrap for the application sandbox (`[sandbox] enabled = true`).
+      path = [
+        pkgs.xwayland
+        pkgs.bubblewrap
+      ];
       environment = {
         MOONSHINE_LOG = cfg.logFilter;
         # What the user manager would have provided, set by hand as in

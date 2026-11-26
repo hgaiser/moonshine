@@ -293,6 +293,7 @@ install_opt() {
 
     # Deploy udev rules, modules-load config, sysusers config and polkit sleep-inhibit rules
     "cp '${S}/share/moonshine/60-moonshine.rules' /etc/udev/rules.d/60-moonshine.rules"
+    "cp '${S}/share/moonshine/72-moonshine-isolation.rules' /etc/udev/rules.d/72-moonshine-isolation.rules"
     "cp '${S}/share/moonshine/moonshine-modules.conf' /etc/modules-load.d/moonshine.conf"
     "cp '${S}/share/moonshine/moonshine-sysusers.conf' /etc/sysusers.d/moonshine.conf"
     "cp '${S}/share/moonshine/50-moonshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules"
@@ -325,6 +326,7 @@ uninstall_cmds() {
         "rm -rf '${MOONSHINE_HOME}'"
         "rm -f /etc/systemd/system/moonshine@.service"
         "rm -f /etc/udev/rules.d/60-moonshine.rules"
+        "rm -f /etc/udev/rules.d/72-moonshine-isolation.rules"
         "rm -f /etc/modules-load.d/moonshine.conf"
         "rm -f /etc/sysusers.d/moonshine.conf"
         "rm -f /etc/vulkan/implicit_layer.d/VkLayer_moonshine_wsi.json"

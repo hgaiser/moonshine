@@ -274,8 +274,10 @@ Set up the environment:
 sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
 sudo modprobe uinput uhid
 
-# Install udev rules for input device access
+# Install udev rules for input device access, and the rule that keeps the
+# sandbox's gamepads away from the desktop's user (see TIPS.md)
 sudo install -Dm644 dist/60-moonshine.rules /usr/lib/udev/rules.d/60-moonshine.rules
+sudo install -Dm644 dist/72-moonshine-isolation.rules /usr/lib/udev/rules.d/72-moonshine-isolation.rules
 sudo udevadm control --reload-rules
 
 # Allow the moonshine group to keep the computer awake while streaming
