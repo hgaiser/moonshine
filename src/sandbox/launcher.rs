@@ -4,9 +4,9 @@
 //!
 //! 1. Start `bwrap` with the sandbox's mounts. It waits on `--block-fd` before it runs anything.
 //! 2. Read the init's host PID from `--info-fd`, and open a pidfd on it.
-//! 3. Start the keeper, and wait until it has hidden the host's `/dev` in the sandbox.
+//! 3. Start the device helper, and wait until it has hidden the host's `/dev` in the sandbox.
 //! 4. Release bwrap. It runs the init (Moonshine's own binary), which runs the application.
-//! 5. Start the device task, which adds the session's pads through the keeper.
+//! 5. Start the device task, which adds the session's pads through the device helper.
 //!
 //! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
 //! [`STOP_WAIT`].
@@ -23,10 +23,10 @@ use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 
+use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::init::{InitSpec, POST_TIMEOUT, STOP_TIMEOUT};
-use super::keeper::{HOSTDEV, READY, SOCKET_FD};
-use super::{INIT_ARG, KEEPER_ARG, SandboxConfig};
+use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::manager::SessionShutdownReason;
 
 /// Where the init (Moonshine's own binary) is mounted in the sandbox.
@@ -36,11 +36,11 @@ const INIT_PATH: &str = "/run/.moonshine-init";
 /// budget ([`STOP_TIMEOUT`] + [`POST_TIMEOUT`]), shorter than the session's shutdown timeout.
 const STOP_WAIT: Duration = Duration::from_secs(8);
 
-/// How long to wait for bwrap and the keeper to be ready.
+/// How long to wait for bwrap and the device helper to be ready.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The value of `/run/host/container-manager` in the sandbox. SDL then watches `/dev/input` with
-/// inotify instead of udev, so it sees the pads that the keeper adds later.
+/// inotify instead of udev, so it sees the pads that the device helper adds later.
 const CONTAINER_MANAGER: &str = "moonshine";
 
 /// Device nodes that every sandbox gets, if they exist.
@@ -90,7 +90,7 @@ pub(crate) struct SandboxedApplication {
 	init: OwnedFd,
 	stopping: Arc<AtomicBool>,
 	devices: Option<DeviceTask>,
-	keeper: Option<std::process::Child>,
+	helper: Option<std::process::Child>,
 }
 
 impl SandboxedApplication {
@@ -182,9 +182,9 @@ impl SandboxedApplication {
 		)
 		.map_err(|e| tracing::error!("Failed to open a pidfd for the sandbox: {e}"))?;
 
-		// 3. The keeper.
-		let (keeper, keeper_socket) = match start_keeper(init_pid).await {
-			Ok(keeper) => keeper,
+		// 3. The device helper.
+		let (helper, helper_socket) = match start_device_helper(init_pid).await {
+			Ok(helper) => helper,
 			Err(()) => {
 				let _ = child.kill().await;
 				return Err(());
@@ -196,7 +196,7 @@ impl SandboxedApplication {
 		drop(block_write);
 
 		// 5. The device task.
-		let devices = DeviceTask::start(super::device_tag(spec.session_name), keeper_socket).ok();
+		let devices = DeviceTask::start(super::device_tag(spec.session_name), helper_socket).ok();
 
 		// Exit monitor.
 		let stopping = Arc::new(AtomicBool::new(false));
@@ -217,7 +217,7 @@ impl SandboxedApplication {
 			init,
 			stopping,
 			devices,
-			keeper: Some(keeper),
+			helper: Some(helper),
 		};
 
 		// Like the systemd launcher: an application that exits right away failed to launch.
@@ -241,11 +241,11 @@ impl Drop for SandboxedApplication {
 				wait_for_exit(&self.init, Duration::from_secs(2));
 			}
 		}
-		// Closing the keeper's socket (in the device task) makes the keeper exit.
+		// Closing the device helper's socket (in the device task) makes the device helper exit.
 		self.devices.take();
-		if let Some(mut keeper) = self.keeper.take() {
-			let _ = keeper.kill();
-			let _ = keeper.wait();
+		if let Some(mut helper) = self.helper.take() {
+			let _ = helper.kill();
+			let _ = helper.wait();
 		}
 		tracing::info!("Sandbox stopped.");
 	}
@@ -311,7 +311,7 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 
 	// A new /dev with only the basic nodes, an empty /dev/input and the devices the application
-	// may use. The pads come later, through the keeper.
+	// may use. The pads come later, through the device helper.
 	push(&[&"--dev", &"/dev", &"--dir", &"/dev/input"]);
 	if plan.profile_home.is_none() {
 		push(&[&"--bind", &"/dev/shm", &"/dev/shm"]);
@@ -516,27 +516,27 @@ pub(super) fn parse_child_pid(info: &str) -> Option<i32> {
 	value.get("child-pid")?.as_i64().map(|pid| pid as i32)
 }
 
-/// Start the keeper for the sandbox whose init has `init_pid`, and wait for its `ready`.
-async fn start_keeper(init_pid: i32) -> Result<(std::process::Child, OwnedFd), ()> {
+/// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
+async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, OwnedFd), ()> {
 	let (ours, theirs) = rustix::net::socketpair(
 		rustix::net::AddressFamily::UNIX,
 		rustix::net::SocketType::SEQPACKET,
 		rustix::net::SocketFlags::CLOEXEC,
 		None,
 	)
-	.map_err(|e| tracing::error!("Failed to create the keeper's socket: {e}"))?;
+	.map_err(|e| tracing::error!("Failed to create the device helper's socket: {e}"))?;
 
 	let mut command = std::process::Command::new("/proc/self/exe");
-	command.arg(KEEPER_ARG).arg(init_pid.to_string());
+	command.arg(DEVICES_ARG).arg(init_pid.to_string());
 	let fds = [(theirs.as_raw_fd(), SOCKET_FD)];
 	// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
 	unsafe {
 		command.pre_exec(move || dup_to_fixed(&fds));
 	}
-	let keeper = command
+	let helper = command
 		.stdin(Stdio::null())
 		.spawn()
-		.map_err(|e| tracing::error!("Failed to start the sandbox keeper: {e}"))?;
+		.map_err(|e| tracing::error!("Failed to start the sandbox-devices helper: {e}"))?;
 	drop(theirs);
 
 	let ours = tokio::task::spawn_blocking(move || -> Result<OwnedFd, String> {
@@ -558,9 +558,9 @@ async fn start_keeper(init_pid: i32) -> Result<(std::process::Child, OwnedFd), (
 	.map_err(|_| ())?;
 
 	match ours {
-		Ok(socket) => Ok((keeper, socket)),
+		Ok(socket) => Ok((helper, socket)),
 		Err(e) => {
-			tracing::error!("The sandbox keeper failed: {e}");
+			tracing::error!("The sandbox-devices helper failed: {e}");
 			Err(())
 		},
 	}

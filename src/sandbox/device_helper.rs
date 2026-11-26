@@ -1,11 +1,11 @@
-//! The keeper: mounts device nodes into a running sandbox, and removes them.
+//! The sandbox-devices helper: mounts device nodes into a running sandbox, and removes them.
 //!
 //! The sandbox's `/dev/input` is a tmpfs that starts empty. A process without root cannot create
 //! device nodes, so a node must be a bind mount of the host's node. To mount in the sandbox, a
 //! process must enter its namespaces, and after that it no longer sees the host's `/dev`. So:
 //!
 //! 1. bwrap mounts the host's `/dev` at [`HOSTDEV`] in the sandbox, and waits (`--block-fd`).
-//! 2. The keeper joins the user namespace that owns the sandbox's mount namespace (bwrap nests two
+//! 2. The device helper joins the user namespace that owns the sandbox's mount namespace (bwrap nests two
 //!    user namespaces; the outer one owns the mounts), then the mount namespace itself.
 //! 3. It makes K: a private copy of the sandbox's mount namespace that keeps [`HOSTDEV`]. Then it
 //!    unmounts [`HOSTDEV`] in the sandbox, and Moonshine lets the application start.
@@ -17,7 +17,7 @@
 //!    also detaches it in the other namespaces (Linux 3.18 and later).
 //!
 //! The commands come on a `SOCK_SEQPACKET` socket at fd 3, one per packet. Each gets the reply `ok`
-//! or `error <message>`. The keeper exits when the socket closes.
+//! or `error <message>`. The device helper exits when the socket closes.
 //!
 //! This uses `open_tree` and `move_mount` (Linux 5.2). It must run single-threaded: `setns` into a
 //! user namespace refuses a process with more than one thread.
@@ -26,14 +26,14 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-/// Where bwrap mounts the host's `/dev` in the sandbox. The keeper removes it before the
+/// Where bwrap mounts the host's `/dev` in the sandbox. The device helper removes it before the
 /// application starts.
 pub(super) const HOSTDEV: &str = "/run/.moonshine-hostdev";
 
-/// The fd of the command socket in the keeper.
+/// The fd of the command socket in the device helper.
 pub(super) const SOCKET_FD: RawFd = 3;
 
-/// The reply that says the keeper is ready.
+/// The reply that says the device helper is ready.
 pub(super) const READY: &str = "ready";
 
 const NS_GET_USERNS: libc::c_ulong = 0xb701;
@@ -46,8 +46,8 @@ pub(super) fn run(args: &[String]) -> i32 {
 		let _ = send(&socket, "error expected the PID of the sandbox's init");
 		return 1;
 	};
-	let keeper = match Keeper::enter(pid) {
-		Ok(keeper) => keeper,
+	let helper = match DeviceHelper::enter(pid) {
+		Ok(helper) => helper,
 		Err(e) => {
 			let _ = send(&socket, &format!("error {e}"));
 			return 1;
@@ -67,8 +67,8 @@ pub(super) fn run(args: &[String]) -> i32 {
 		}
 		let request = String::from_utf8_lossy(&buffer[..n as usize]).into_owned();
 		let reply = match parse_request(&request) {
-			Ok(Request::Add(node)) => keeper.add(&node),
-			Ok(Request::Remove(node)) => keeper.remove(&node),
+			Ok(Request::Add(node)) => helper.add(&node),
+			Ok(Request::Remove(node)) => helper.remove(&node),
 			Err(e) => Err(e),
 		};
 		let reply = match reply {
@@ -127,7 +127,7 @@ fn send(socket: &OwnedFd, message: &str) -> io::Result<()> {
 	if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-struct Keeper {
+struct DeviceHelper {
 	/// The init's host PID: the root of the sandbox's process tree.
 	init_pid: i32,
 	/// The host's `/proc`, opened before entering the sandbox (where `/proc` is the sandbox's).
@@ -138,7 +138,7 @@ struct Keeper {
 	shadow_ns: OwnedFd,
 }
 
-impl Keeper {
+impl DeviceHelper {
 	fn enter(init_pid: i32) -> Result<Self, String> {
 		let host_proc = open("/proc", libc::O_DIRECTORY | libc::O_RDONLY).map_err(|e| format!("open /proc: {e}"))?;
 		let sandbox_ns = openat(&host_proc, &format!("{init_pid}/ns/mnt"), libc::O_RDONLY)
@@ -235,7 +235,7 @@ impl Keeper {
 	fn attach_in(&self, pid: i32, tree: &OwnedFd, target: &CString) -> Result<(), String> {
 		let ns = openat(&self.host_proc, &format!("{pid}/ns/mnt"), libc::O_RDONLY)
 			.map_err(|e| format!("open the namespace of {pid}: {e}"))?;
-		// SAFETY: the keeper is single-threaded, so the child can run normal code after fork.
+		// SAFETY: the device helper is single-threaded, so the child can run normal code after fork.
 		let child = unsafe { libc::fork() };
 		if child < 0 {
 			return Err(format!("fork: {}", io::Error::last_os_error()));

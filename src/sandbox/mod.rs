@@ -2,7 +2,7 @@
 //!
 //! With the sandbox on, an application:
 //!
-//! - sees only the gamepads of its own session: its `/dev/input` starts empty, and a keeper
+//! - sees only the gamepads of its own session: its `/dev/input` starts empty, and a helper
 //!   process mounts each pad of the session into it while the application runs;
 //! - runs in its own PID namespace under a small init process, so stopping the session stops every
 //!   process of the application, also the ones that forked into the background;
@@ -19,9 +19,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+mod device_helper;
 mod devices;
 mod init;
-mod keeper;
 mod launcher;
 pub mod profiles;
 
@@ -36,8 +36,8 @@ pub(crate) const NAME_SUFFIX: &str = " (sandbox)";
 /// The argument that makes the Moonshine binary run the sandbox's init process.
 const INIT_ARG: &str = "__moonshine-sandbox-init";
 
-/// The argument that makes the Moonshine binary run the keeper process.
-const KEEPER_ARG: &str = "__moonshine-sandbox-keeper";
+/// The argument that makes the Moonshine binary run the device helper process.
+const DEVICES_ARG: &str = "__moonshine-sandbox-devices";
 
 /// The `[sandbox]` table.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,8 +55,8 @@ pub struct SandboxConfig {
 /// Run a sandbox helper process if this process was started as one, and exit.
 ///
 /// Moonshine starts itself again for two helpers: the init process inside the sandbox, and the
-/// keeper that mounts the session's pads into it. Call this first in `main`, before any thread
-/// starts (so before a tokio runtime): the keeper must be single-threaded to enter the sandbox's
+/// helper that mounts the session's pads into it. Call this first in `main`, before any thread
+/// starts (so before a tokio runtime): the device helper must be single-threaded to enter the sandbox's
 /// namespaces. If the process was not started as a helper, this returns and does nothing.
 ///
 /// A program that uses Moonshine as a library and turns the sandbox on must call it too.
@@ -69,8 +69,8 @@ pub fn run_helper_if_requested() {
 	if first == INIT_ARG {
 		std::process::exit(init::run(&rest));
 	}
-	if first == KEEPER_ARG {
-		std::process::exit(keeper::run(&rest));
+	if first == DEVICES_ARG {
+		std::process::exit(device_helper::run(&rest));
 	}
 }
 

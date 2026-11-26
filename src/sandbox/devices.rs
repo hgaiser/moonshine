@@ -1,8 +1,8 @@
-//! The device task: finds the session's pads and tells the keeper to add or remove them.
+//! The device task: finds the session's pads and tells the device helper to add or remove them.
 //!
 //! It reads udevd's events from netlink (multicast group 2, the format of the `libudev` monitor),
 //! so it needs no `libudev`. udevd sends an event after it has run its rules, so the node's group
-//! and mode are final when the keeper mounts it.
+//! and mode are final when the device helper mounts it.
 //!
 //! A pad belongs to the session when its `phys` starts with the session's tag (see
 //! [`super::device_tag`]). That works for uhid pads (DualSense). inputtino does not set `phys` for
@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::keeper;
+use super::device_helper;
 
 /// udevd's multicast group for processed events.
 const UDEV_GROUP: u32 = 2;
@@ -64,8 +64,8 @@ pub(super) struct DeviceTask {
 }
 
 impl DeviceTask {
-	/// Start the task. `keeper` is the keeper's socket, after its `ready`.
-	pub fn start(tag: String, keeper: OwnedFd) -> Result<Self, ()> {
+	/// Start the task. `helper` is the device helper's socket, after its `ready`.
+	pub fn start(tag: String, helper: OwnedFd) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
 		let pipe = || {
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
@@ -88,7 +88,7 @@ impl DeviceTask {
 			.spawn(move || {
 				Task {
 					tag,
-					keeper,
+					helper,
 					added: BTreeSet::new(),
 					expected: HashMap::new(),
 					announcements: thread_announcements,
@@ -120,7 +120,7 @@ impl Drop for DeviceTask {
 
 struct Task {
 	tag: String,
-	keeper: OwnedFd,
+	helper: OwnedFd,
 	/// The nodes in the sandbox.
 	added: BTreeSet<String>,
 	/// Announced nodes that wait for udevd, with the time they were announced.
@@ -170,7 +170,7 @@ impl Task {
 		while matches!(rustix::io::read(wake, &mut drain), Ok(n) if n > 0) {}
 		let nodes = std::mem::take(&mut *self.announcements.nodes.lock().unwrap_or_else(|e| e.into_inner()));
 		for node in nodes {
-			if !keeper::is_allowed_node(&node) {
+			if !device_helper::is_allowed_node(&node) {
 				continue;
 			}
 			if processed_by_udev(&node) {
@@ -223,7 +223,7 @@ impl Task {
 			"remove" => {
 				self.expected.remove(&node);
 				if self.added.remove(&node) {
-					request(&self.keeper, &format!("remove {node}"));
+					request(&self.helper, &format!("remove {node}"));
 					tracing::debug!(node, "Removed a gamepad node from the sandbox.");
 				}
 			},
@@ -235,7 +235,7 @@ impl Task {
 		if self.added.contains(node) {
 			return;
 		}
-		if request(&self.keeper, &format!("add {node}")) {
+		if request(&self.helper, &format!("add {node}")) {
 			tracing::debug!(node, "Added a gamepad node to the sandbox.");
 			self.added.insert(node.to_string());
 		}
@@ -252,26 +252,26 @@ fn processed_by_udev(node: &str) -> bool {
 	Path::new(&format!("/run/udev/data/c{major}:{minor}")).exists()
 }
 
-/// Send one request to the keeper and wait for its reply. Returns whether it succeeded.
-fn request(keeper: &OwnedFd, request: &str) -> bool {
+/// Send one request to the device helper and wait for its reply. Returns whether it succeeded.
+fn request(helper: &OwnedFd, request: &str) -> bool {
 	// SAFETY: valid buffer.
 	let sent = unsafe {
 		libc::send(
-			keeper.as_raw_fd(),
+			helper.as_raw_fd(),
 			request.as_ptr().cast(),
 			request.len(),
 			libc::MSG_NOSIGNAL,
 		)
 	};
 	if sent < 0 {
-		tracing::warn!("The sandbox keeper is gone: {}", io::Error::last_os_error());
+		tracing::warn!("The sandbox-devices helper is gone: {}", io::Error::last_os_error());
 		return false;
 	}
 	let mut reply = [0u8; 512];
 	// SAFETY: valid buffer.
-	let n = unsafe { libc::recv(keeper.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0) };
+	let n = unsafe { libc::recv(helper.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0) };
 	if n <= 0 {
-		tracing::warn!("The sandbox keeper did not answer \"{request}\".");
+		tracing::warn!("The sandbox-devices helper did not answer \"{request}\".");
 		return false;
 	}
 	let reply = String::from_utf8_lossy(&reply[..n as usize]);
@@ -279,7 +279,7 @@ fn request(keeper: &OwnedFd, request: &str) -> bool {
 		true
 	} else {
 		tracing::warn!(
-			"The sandbox keeper could not do \"{request}\": {}",
+			"The sandbox-devices helper could not do \"{request}\": {}",
 			reply.trim_start_matches("error ")
 		);
 		false
@@ -346,7 +346,7 @@ pub(super) fn node_of(event: &Event) -> Option<String> {
 		"hidraw" => node.starts_with("/dev/hidraw"),
 		_ => false,
 	};
-	(wanted && keeper::is_allowed_node(&node)).then_some(node)
+	(wanted && device_helper::is_allowed_node(&node)).then_some(node)
 }
 
 /// Whether the device's `phys` starts with the session's tag.
