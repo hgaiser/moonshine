@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
+- Add a per-device packet pacing toggle on the Clients page of the control panel, for links with small buffers such as USB Ethernet adapters or 100 Mb/s TV ports. When turned on, Moonshine sends video in smaller bursts paced to the stream's bitrate instead of sending each frame at link speed.
 
 ## [v0.20.0] - 29-11-2026
 
