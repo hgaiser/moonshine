@@ -108,3 +108,7 @@ if-addrs = "0.15"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# Building the FEC encoder cache at the start of a stream takes about 30 s without optimizations.
+[profile.dev.package.fec-rs]
+opt-level = 3
