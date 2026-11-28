@@ -402,7 +402,6 @@ async fn handle<B: Backend>(
 		(&Method::GET, "/" | "/index.html") => {
 			asset(include_bytes!("../assets/index.html"), "text/html; charset=utf-8")
 		},
-		(&Method::GET, "/app.js") => asset(include_bytes!("../assets/app.js"), "text/javascript; charset=utf-8"),
 		(&Method::GET, "/app.css") => asset(include_bytes!("../assets/app.css"), "text/css; charset=utf-8"),
 		(&Method::GET, "/stream.js") => asset(include_bytes!("../assets/stream.js"), "text/javascript; charset=utf-8"),
 		(&Method::GET, "/play" | "/play/") => asset(include_bytes!("../assets/play.html"), "text/html; charset=utf-8"),
@@ -427,6 +426,7 @@ async fn handle<B: Backend>(
 			asset(include_bytes!("../assets/icon-maskable-512.png"), "image/png")
 		},
 		(&Method::GET, "/pixelify-sans.woff2") => asset(include_bytes!("../assets/pixelify-sans.woff2"), "font/woff2"),
+		(&Method::GET, p) if let Some(body) = app_module(p) => asset(body, "text/javascript; charset=utf-8"),
 		(&Method::GET, "/api/snapshot") => {
 			let snapshot = state.snapshot.borrow().clone();
 			json(StatusCode::OK, snapshot.as_bytes().to_vec())
@@ -675,6 +675,35 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
 		.headers_mut()
 		.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 	response
+}
+
+/// The ES modules of the control panel page, served at `/app/<name>.js`.
+fn app_module(path: &str) -> Option<&'static [u8]> {
+	macro_rules! modules {
+		($($name:literal),* $(,)?) => {
+			match path.strip_prefix("/app/")? {
+				$(concat!($name, ".js") => Some(include_bytes!(concat!("../assets/app/", $name, ".js")).as_slice()),)*
+				_ => None,
+			}
+		};
+	}
+	modules!(
+		"main",
+		"util",
+		"state",
+		"api",
+		"router",
+		"session",
+		"health",
+		"clients",
+		"apps",
+		"settings",
+		"logs",
+		"notifications",
+		"banner",
+		"guide",
+		"theme",
+	)
 }
 
 fn asset(body: &'static [u8], content_type: &'static str) -> Response<Full<Bytes>> {
