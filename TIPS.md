@@ -187,7 +187,7 @@ Give the application a profile:
 ```toml
 [[application]]
 title = "Steam (Alice)"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 steam_integration = true
 profile = "alice"
 ```
@@ -200,7 +200,7 @@ To list the profile's own games, add a Steam scanner with the same profile:
 [[application_scanner]]
 type = "steam"
 library = "~/.local/share/Steam"
-command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 profile = "alice"
 ```
 
