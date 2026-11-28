@@ -181,6 +181,7 @@ impl Application {
 				stdout: &config.stdout,
 				stderr: &config.stderr,
 				host_gamepads: config.host_gamepads,
+				steam_integration: config.steam_integration,
 				launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 				profile_home,
 			},

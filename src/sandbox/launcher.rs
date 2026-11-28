@@ -52,6 +52,14 @@ const CONTAINER_MANAGER: &str = "moonshine";
 const INFO_FD: RawFd = 3;
 const EXE_FD: RawFd = 5;
 const MANAGER_FD: RawFd = 6;
+const SESSION_SELECT_FD: RawFd = 8;
+
+/// The folder in the sandbox with Moonshine's helpers for Steam. It comes first in `PATH`.
+const STEAM_HELPERS: &str = "/run/moonshine/bin";
+
+/// Steam started with `-steamos3` runs `steamos-session-select` for "Switch to Desktop" in its power
+/// menu. Moonshine's version shuts Steam down, which ends the session.
+const STEAMOS_SESSION_SELECT: &str = include_str!("../../dist/steamos-session-select");
 
 /// What to start in the sandbox.
 pub(crate) struct LaunchSpec<'a> {
@@ -71,6 +79,8 @@ pub(crate) struct LaunchSpec<'a> {
 	pub stderr: &'a Option<String>,
 	/// Whether the application also gets the computer's own controllers.
 	pub host_gamepads: bool,
+	/// Whether Steam gets Moonshine's `steamos-session-select`, first in `PATH`.
+	pub steam_integration: bool,
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
@@ -140,6 +150,14 @@ impl SandboxedApplication {
 		let (manager_read, manager_write) = pipe()?;
 		write_all(&manager_write, CONTAINER_MANAGER.as_bytes())?;
 		drop(manager_write);
+		let session_select = match spec.steam_integration {
+			true => {
+				let (read, write) = pipe()?;
+				write_all(&write, STEAMOS_SESSION_SELECT.as_bytes())?;
+				Some(read)
+			},
+			false => None,
+		};
 
 		let init_spec = InitSpec {
 			command: spec.command.to_vec(),
@@ -179,6 +197,7 @@ impl SandboxedApplication {
 			home: home.clone(),
 			profile_home: spec.profile_home.clone(),
 			working_directory: spec.working_directory.clone(),
+			steam_helpers: spec.steam_integration,
 		};
 		let mut args = bwrap_args(&plan);
 		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -193,19 +212,25 @@ impl SandboxedApplication {
 				command.env(key, value);
 			}
 		}
+		if spec.steam_integration {
+			command.env("PATH", steam_path(&spec.envs));
+		}
 		command
 			.stdin(Stdio::null())
 			.stdout(standard_io(spec.stdout, spec.name, Priority::Info)?)
 			.stderr(standard_io(spec.stderr, spec.name, Priority::Error)?);
 
 		// Give bwrap its fds at fixed numbers.
-		let fds = [
+		let mut fds = vec![
 			(info_write.as_raw_fd(), INFO_FD),
 			(go_read.as_raw_fd(), GO_FD),
 			(ready_write.as_raw_fd(), READY_FD),
 			(exe.as_raw_fd(), EXE_FD),
 			(manager_read.as_raw_fd(), MANAGER_FD),
 		];
+		if let Some(read) = &session_select {
+			fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
+		}
 		// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
 		unsafe {
 			command.pre_exec(move || dup_to_fixed(&fds));
@@ -217,7 +242,7 @@ impl SandboxedApplication {
 			.spawn()
 			.map_err(|e| tracing::error!("Failed to start bwrap: {e}"))?;
 		// The child has its copies now.
-		drop((info_write, go_read, ready_write, exe, manager_read));
+		drop((info_write, go_read, ready_write, exe, manager_read, session_select));
 
 		// 2. The init's host PID.
 		let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
@@ -358,6 +383,8 @@ pub(super) struct MountPlan {
 	pub home: PathBuf,
 	pub profile_home: Option<PathBuf>,
 	pub working_directory: Option<String>,
+	/// Whether to add Moonshine's `steamos-session-select` in [`STEAM_HELPERS`].
+	pub steam_helpers: bool,
 }
 
 /// The bwrap arguments, without the command.
@@ -409,6 +436,15 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			None => push(&[&"--bind", entry, entry]),
 		}
 	}
+	if plan.steam_helpers {
+		push(&[
+			&"--perms",
+			&"0755",
+			&"--ro-bind-data",
+			&SESSION_SELECT_FD.to_string(),
+			&format!("{STEAM_HELPERS}/steamos-session-select"),
+		]);
+	}
 	if plan.profile_home.is_some() {
 		// The X11 sockets, for Xwayland, in the private /tmp.
 		push(&[&"--bind", &"/tmp/.X11-unix", &"/tmp/.X11-unix"]);
@@ -431,6 +467,17 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		push(&[&"--chdir", &plan.home]);
 	}
 	args
+}
+
+/// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
+fn steam_path(envs: &[String]) -> String {
+	let path = envs
+		.iter()
+		.rev()
+		.find_map(|entry| entry.strip_prefix("PATH="))
+		.filter(|path| !path.is_empty())
+		.unwrap_or("/usr/local/bin:/usr/bin:/bin");
+	format!("{STEAM_HELPERS}:{path}")
 }
 
 /// The host's devices for the sandbox, and the configured extra devices that exist.
@@ -720,6 +767,37 @@ mod tests {
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("--dev") < pos("/dev/dri"));
 		assert!(pos("--tmpfs") < pos("/run/user"));
+	}
+
+	#[test]
+	fn steam_integration_adds_steamos_session_select() {
+		let plain = args(&MountPlan::default());
+		assert!(!plain.iter().any(|x| x.starts_with(STEAM_HELPERS)));
+
+		let a = args(&MountPlan {
+			steam_helpers: true,
+			..Default::default()
+		});
+		let target = format!("{STEAM_HELPERS}/steamos-session-select");
+		assert!(has(&a, &["--perms", "0755", "--ro-bind-data", "8", &target]));
+		// After the tmpfs on /run, which would hide it.
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("--tmpfs") < pos(&target));
+		assert!(STEAMOS_SESSION_SELECT.starts_with("#!/bin/sh"));
+	}
+
+	#[test]
+	fn steam_path_puts_the_helpers_first() {
+		let envs = [
+			"PATH=/usr/bin".to_string(),
+			"HOME=/h".into(),
+			"PATH=/opt/bin:/usr/bin".into(),
+		];
+		assert_eq!(steam_path(&envs), format!("{STEAM_HELPERS}:/opt/bin:/usr/bin"));
+		assert_eq!(
+			steam_path(&["PATH=".to_string()]),
+			format!("{STEAM_HELPERS}:/usr/local/bin:/usr/bin:/bin")
+		);
 	}
 
 	#[test]

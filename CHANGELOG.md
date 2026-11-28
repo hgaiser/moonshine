@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Let Steam quit from its power menu with Steam integration on. Moonshine now installs `/usr/lib/moonshine/steamos-session-select` and puts it first in Steam's PATH, so "Switch to Desktop" shuts Steam down and ends the session.
+- Let Steam quit from its power menu with Steam integration on. Moonshine now gives Steam its own `steamos-session-select`, first in PATH in the sandbox, so "Switch to Desktop" shuts Steam down and ends the session.
 
 ## [v0.19.2] - 26-11-2026
 

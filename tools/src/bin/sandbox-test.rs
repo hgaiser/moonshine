@@ -27,6 +27,10 @@ struct Args {
 	#[arg(long)]
 	host_gamepads: bool,
 
+	/// Add Moonshine's `steamos-session-select` first in `PATH` (`steam_integration = true`).
+	#[arg(long)]
+	steam_integration: bool,
+
 	/// A pre command (a shell command line). Can be given more than once.
 	#[arg(long)]
 	pre: Vec<String>,
@@ -90,6 +94,7 @@ fn main() -> std::process::ExitCode {
 		SESSION,
 		&args.command,
 		args.host_gamepads,
+		args.steam_integration,
 		&pre,
 		&post,
 	)) {

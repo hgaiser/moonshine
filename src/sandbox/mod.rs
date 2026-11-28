@@ -163,6 +163,7 @@ pub async fn run_test_sandbox(
 	session_name: &str,
 	command: &[String],
 	host_gamepads: bool,
+	steam_integration: bool,
 	pre_commands: &[Vec<String>],
 	post_commands: &[Vec<String>],
 ) -> Result<(), ()> {
@@ -182,6 +183,7 @@ pub async fn run_test_sandbox(
 			stdout: &inherit,
 			stderr: &inherit,
 			host_gamepads,
+			steam_integration,
 			launch_timeout: std::time::Duration::from_millis(200),
 			profile_home: None,
 		},

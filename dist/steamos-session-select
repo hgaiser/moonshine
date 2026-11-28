@@ -1,5 +1,7 @@
 #!/bin/sh
 # Shut Steam down when it asks to switch to the desktop session.
+# Moonshine embeds this script and mounts it in the sandbox of each
+# application with steam_integration = true.
 #
 # Steam waits for this script, so start the shutdown in the background
 # instead of waiting for it.
