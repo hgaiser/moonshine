@@ -27,6 +27,8 @@ pub struct Snapshot {
 	pub restart_needed: Vec<String>,
 	/// The profiles on disk and in the configuration.
 	pub profiles: Vec<ProfileInfo>,
+	/// Whether the page opens its guide at start.
+	pub show_guide: bool,
 }
 
 /// A profile: a home folder of its own for applications in the sandbox.
@@ -295,6 +297,10 @@ pub enum Action {
 	Restart,
 	DeleteProfile {
 		name: String,
+	},
+	/// Set whether the page opens its guide at start.
+	SetGuide {
+		enabled: bool,
 	},
 }
 

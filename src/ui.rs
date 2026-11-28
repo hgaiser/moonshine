@@ -1550,6 +1550,7 @@ impl Backend for UiBackend {
 			settings: self.settings(&config),
 			restart_needed: self.restart_needed(&config),
 			profiles,
+			show_guide: self.client_manager.persistent_state().show_guide().unwrap_or(true),
 		}
 	}
 
@@ -1726,6 +1727,14 @@ impl Backend for UiBackend {
 			},
 			Action::SaveSettings { values } => self.save_settings(values).await,
 			Action::DeleteProfile { name } => self.delete_profile(&name).await,
+			Action::SetGuide { enabled } => {
+				self.client_manager
+					.persistent_state()
+					.set_show_guide(enabled)
+					.map_err(|()| "Failed to save the guide setting. Check the logs.".to_string())?;
+				// No message: the page shows the change itself.
+				Ok(String::new())
+			},
 			Action::RunHealthCheck => {
 				{
 					let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);

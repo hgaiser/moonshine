@@ -2,11 +2,12 @@ import { $, $$, esc } from "./util.js";
 import { snap } from "./state.js";
 import { route } from "./router.js";
 import { toggleBell } from "./notifications.js";
+import { act } from "./api.js";
 
 // A tour for new users: the page goes dark except one part, and a card tells what that part does.
-// It opens by itself until the user turns it off.
+// It opens by itself until the user turns it off. The server keeps that choice, so it holds for
+// every browser.
 export const guide = (() => {
-  const KEY = "moonshine-guide";
   const STEPS = [
     { page: "home", sel: "nav.rail", title: "Pages", text: "The control panel has five pages. Select a page here to open it." },
     { page: "home", sel: "#session", title: "Stream", text: "This panel shows which device streams which application. While a device streams, live graphs show the latency, bitrate and frame rate. You can also stop the stream here." },
@@ -20,8 +21,6 @@ export const guide = (() => {
     { page: "config", sel: "#settings > :first-child", title: "Settings", text: "Each setting shows when a change takes effect: now, at the next stream, or after a restart. Select Save to write your changes to config.toml." },
     { page: "logs", sel: "#report", title: "Logs", text: "This page shows the latest messages from Moonshine. If you find a bug, download the report and attach it to the issue." }
   ];
-  const get = () => { try { return localStorage.getItem(KEY); } catch (e) { return null; } };
-  const put = v => { try { localStorage.setItem(KEY, v); } catch (e) { /* storage blocked */ } };
   // The steps for this server: a step with `when` shows only when its condition is true.
   let steps = STEPS;
   let ui = null, i = 0, raf = 0, last = "", from = "", inerted = [], focusBack = null;
@@ -96,7 +95,7 @@ export const guide = (() => {
     inerted.forEach(el => { el.inert = true; });
     document.body.appendChild(root);
     steps = STEPS.filter(s => !s.when || s.when());
-    ui = { root, hole: $(".guide-hole", root), card: $(".guide-card", root), off: get() !== "on" };
+    ui = { root, hole: $(".guide-hole", root), card: $(".guide-card", root), off: !snap.show_guide };
     document.addEventListener("keydown", onKey, true);
     show(0);
     raf = requestAnimationFrame(track);
@@ -104,7 +103,7 @@ export const guide = (() => {
 
   function close() {
     if (!ui) return;
-    put(ui.off ? "off" : "on");
+    if (ui.off === snap.show_guide) act("set_guide", { enabled: !ui.off });
     cancelAnimationFrame(raf);
     document.removeEventListener("keydown", onKey, true);
     ui.root.remove(); ui = null;
@@ -114,5 +113,5 @@ export const guide = (() => {
   }
 
   // At start, wait for the first data so the panels have their size.
-  return { start() { if (get() !== "off") requestAnimationFrame(open); } };
+  return { start() { if (snap.show_guide) requestAnimationFrame(open); } };
 })();
