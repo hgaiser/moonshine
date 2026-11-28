@@ -2451,7 +2451,6 @@ dependencies = [
  "x509-parser",
  "yaml_serde",
  "zbus",
- "zvariant",
 ]
 
 [[package]]

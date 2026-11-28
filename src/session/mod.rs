@@ -7,6 +7,7 @@ use manager::SessionShutdownReason;
 use tokio::sync::watch;
 
 use crate::gpu::GpuContext;
+use crate::sandbox::SandboxConfig;
 use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioChannels;
@@ -147,6 +148,7 @@ pub(crate) struct InitializedSession {
 	control_stream: ControlStream,
 	hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	stop: ShutdownManager<SessionShutdownReason>,
+	sandbox: SandboxConfig,
 }
 
 impl InitializedSession {
@@ -162,6 +164,7 @@ impl InitializedSession {
 		gpu: GpuContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: StatsSender,
+		sandbox: SandboxConfig,
 	) -> Result<Self, ()> {
 		// Create HDR metadata watch channel.
 		let (hdr_metadata_tx, hdr_metadata_rx) = watch::channel(HdrModeState::new(context.hdr));
@@ -185,7 +188,10 @@ impl InitializedSession {
 			stats_tx,
 		)
 		.await?;
-		let control_stream = ControlStream::new(control_config, address, handles.input, stop.clone())?;
+		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
+		// them.
+		let device_tag = crate::sandbox::device_tag(&session_name);
+		let control_stream = ControlStream::new(control_config, address, handles.input, device_tag, stop.clone())?;
 
 		Ok(Self {
 			context,
@@ -196,6 +202,7 @@ impl InitializedSession {
 			control_stream,
 			hdr_metadata_rx,
 			stop,
+			sandbox,
 		})
 	}
 
@@ -214,6 +221,7 @@ impl InitializedSession {
 			control_stream,
 			hdr_metadata_rx,
 			stop,
+			sandbox,
 		} = self;
 
 		let launched_compositor = compositor.launch()?;
@@ -223,7 +231,6 @@ impl InitializedSession {
 		let application = Application::spawn(
 			context.application.clone(),
 			ApplicationContext {
-				unit_name: format!("{session_name}-session.service"),
 				pulse_socket_path,
 				xdisplay: ready.xdisplay,
 				wayland_display: ready.wayland_display.clone(),
@@ -237,6 +244,8 @@ impl InitializedSession {
 						context.refresh_rate.to_string(),
 					),
 				]),
+				sandbox,
+				session_name,
 			},
 			stop,
 		)

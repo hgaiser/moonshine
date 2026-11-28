@@ -10,6 +10,10 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Close a desktop Lutris before streaming a Lutris game](#close-a-desktop-lutris-before-streaming-a-lutris-game)
   - [Run Flatpak Steam inside Moonshine's compositor](#run-flatpak-steam-inside-moonshines-compositor)
   - [Run Flatpak Bottles inside Moonshine's compositor](#run-flatpak-bottles-inside-moonshines-compositor)
+- **Controllers and profiles**
+  - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
+  - [Requirements of the sandbox](#requirements-of-the-sandbox)
+  - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
   - [Use Gamescope with the client's resolution](#use-gamescope-with-the-clients-resolution)
@@ -44,6 +48,9 @@ pre_command = [
 
 Steam allows only one instance for each user. If Steam runs on your desktop, Moonshine's launch goes to that instance, and Big Picture opens on the desktop instead of in the stream ([#134](https://github.com/hgaiser/moonshine/issues/134)).
 This closes your desktop Steam when a stream starts.
+
+Pre and post commands run outside the [sandbox](#keep-the-streams-gamepads-away-from-the-desktop), so they can see the desktop's Steam. You can also give the application a [profile](#use-another-steam-account-in-the-stream): then the two Steam clients do not see each other, and the desktop's Steam can stay open.
+Moonshine logs a warning when it starts a Steam application without a profile while Steam runs on the desktop.
 
 ### Close a desktop Lutris before streaming a Lutris game
 
@@ -127,6 +134,86 @@ umu_command = [
 #### Details
 
 The cause is the same as for Flatpak Steam: without `dbus-run-session`, the game opens on your desktop.
+
+## Controllers and profiles
+
+### Keep the stream's gamepads away from the desktop
+
+#### How to
+
+Moonshine starts every application in a sandbox, so a game sees only the stream's gamepads. To also keep the stream's gamepads away from the desktop:
+
+1. Check that the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` are installed. The packages install them. For a build from source, see [Building from source](README.md#building-from-source).
+2. Run Moonshine as the service. The service runs Moonshine in the `moonshine` group, and the rule gives the stream's gamepads to that group.
+3. Run `moonshine healthcheck`. The "Sandbox" and "Gamepad isolation" checks must pass.
+
+To give an application the computer's own controllers too, set `host_gamepads = true` on it, or turn on "The computer's own controllers" in the control panel.
+
+#### Details
+
+Moonshine creates a virtual gamepad for each controller of the client. Without isolation, these are normal devices: every program of the user can open them, and the computer's own controllers reach the stream's game too ([#38](https://github.com/hgaiser/moonshine/issues/38), [#240](https://github.com/hgaiser/moonshine/issues/240)).
+
+These parts work together:
+
+- **The sandbox.** The application runs in a bubblewrap sandbox. It gets the computer's devices, but its `/dev/input` starts empty, and it does not get `/dev/uhid` or the `hidraw` nodes of controllers. A small helper process mounts each gamepad of the stream into it when the client connects the controller, and removes it again. So the game sees only the stream's gamepads. SDL and Steam find them as normal controllers ("Xbox One Controller", "DualSense Wireless Controller").
+- **The uinput proxy.** In the sandbox, `/dev/uinput` is a proxy that Moonshine serves (a CUSE device). Steam Input creates its virtual controllers through it. Moonshine marks these devices as the stream's, so they come into the sandbox, and not to the desktop.
+- **The udev rules.** The stream's gamepads get a name that ends in "(sandbox)", and the proxy's devices get a `phys` that starts with "moonshine/". The rule removes the `uaccess` tag from them, so logind does not give them to the user at the desktop, and it gives them to the `moonshine` group. The game in the sandbox inherits that group from Moonshine.
+
+Limits:
+
+- When you run Moonshine yourself (not as the service), your user must be in the `moonshine` group. Then the desktop's games also get the stream's gamepads.
+- Without access to `/dev/cuse` (the `moonshine` group and the `cuse` kernel module), applications in the sandbox cannot create input devices, and Steam Input cannot make its virtual controllers. Moonshine logs a warning.
+- The sandbox is not a security boundary. The application still has your files and your session bus.
+
+### Requirements of the sandbox
+
+Moonshine needs bubblewrap (`bwrap`), and bubblewrap needs unprivileged user namespaces. Moonshine does not start when it cannot make a sandbox, and a sandbox in it (Steam's games run in one). `moonshine healthcheck` shows the cause.
+
+- **Ubuntu 23.10 and later** restrict user namespaces with AppArmor. The `.deb` installs an AppArmor profile for Moonshine (`/etc/apparmor.d/moonshine`). For another installation, install `dist/moonshine.apparmor` as `/etc/apparmor.d/moonshine`, change `/usr/bin/moonshine` in it to the path of your binary, and load it with `sudo apparmor_parser -r /etc/apparmor.d/moonshine`.
+- **Other distributions** allow user namespaces by default. If yours does not, set `kernel.unprivileged_userns_clone = 1` (Debian before 11) or raise `user.max_user_namespaces`.
+
+The sandbox has some effects on applications:
+
+- Programs that need setuid or file capabilities do not work in it, because bubblewrap sets `NO_NEW_PRIVS`. Examples are `sudo`, `pkexec`, snap applications, and the capabilities of `gamescope`. Pre and post commands run outside the sandbox, so they can use `sudo` and `pkexec`.
+- AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
+- When Moonshine stops, the application in the sandbox stops too.
+
+### Use another Steam account in the stream
+
+#### How to
+
+Give the application a profile:
+
+```toml
+[[application]]
+title = "Steam (Alice)"
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+steam_integration = true
+profile = "alice"
+```
+
+The first stream starts a new Steam: it downloads its files (about 3 GB) and asks for a login. Log in in the stream. Steam keeps the login in the profile.
+
+To list the profile's own games, add a Steam scanner with the same profile:
+
+```toml
+[[application_scanner]]
+type = "steam"
+library = "~/.local/share/Steam"
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+profile = "alice"
+```
+
+The other scanners also have a `profile`, for example for a Heroic with another Epic account. See [SCANNERS.md](SCANNERS.md#profiles).
+
+The control panel shows the profiles on the Applications page, with their size. You can delete a profile there. That deletes its folder, with its login, its settings, its games, and saved games that are not in the cloud.
+
+#### Details
+
+A profile is a home folder of its own: `~/.local/share/moonshine/profiles/<name>`. The sandbox mounts it over your home folder, with its own `/tmp` and `/dev/shm`. So the profile's Steam and the desktop's Steam do not see each other, and person A can stream with their own account while person B uses Steam on the desktop.
+
+- A profile has its own Steam library. Each profile downloads its games again.
+- Steam lets one account play one game at a time. Two clients at the same time need two accounts.
 
 ## Games
 
@@ -235,16 +322,16 @@ stdout = "journal"
 stderr = "journal"
 ```
 
-Then read the log of the session unit. Add `-f` to follow it while you launch again:
+Then read the application's lines: they have the application's title as their identifier. Add `-f` to follow them while you launch again:
 
 ```sh
-journalctl --user -u moonshine-session.service -e
+journalctl -t Steam -e
 ```
 
 #### Details
 
 `stdout` and `stderr` are also available on `[[application_scanner]]` tables.
-They accept every systemd `StandardOutput`/`StandardError` value, for example `file:/path/to/log.txt` or `append:/path/to/log.txt`.
+They accept these values: `null` (the default), `journal`, `inherit` (Moonshine's own output), `file:/path/to/log.txt`, `append:/path/to/log.txt` and `truncate:/path/to/log.txt`. Without systemd's journal, `journal` is Moonshine's own output.
 
 ### Watch per-frame timings from another program
 

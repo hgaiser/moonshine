@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod gpu;
 pub mod healthcheck;
 pub mod rtsp;
+pub mod sandbox;
 pub mod session;
 pub(crate) mod state;
 pub mod stats_socket;

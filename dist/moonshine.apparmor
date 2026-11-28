@@ -1,0 +1,32 @@
+# AppArmor profile for Moonshine (installed as /etc/apparmor.d/moonshine).
+#
+# Moonshine starts every application in a bubblewrap sandbox, which needs unprivileged user
+# namespaces. Ubuntu (23.10 and later) allows them only for programs with a profile that permits
+# `userns`. This profile permits everything: it exists only to allow user namespaces.
+#
+# bwrap and the applications run under this profile too (`ix`). Without that, Ubuntu's own
+# bwrap profile (bwrap-userns-restrict) would take the capabilities that a sandbox in the sandbox
+# needs, such as the one Steam's games run in (pressure-vessel).
+#
+# Put local changes in /etc/apparmor.d/local/moonshine.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile moonshine /usr/bin/moonshine flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow file ix /**,
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+
+  include if exists <local/moonshine>
+}

@@ -6,7 +6,7 @@
 // AudioWorklet). Input goes to the server as Moonlight input packets, so the server handles it as
 // it handles Moonlight's.
 //
-// app.js opens a stream with `window.MoonshineStream.open(...)`.
+// play.js opens a stream with `window.MoonshineStream.open(...)`.
 
 import { FrameShards, parseVideoDatagram } from "/fec.js";
 

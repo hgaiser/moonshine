@@ -10,7 +10,7 @@
 #   All arguments are passed directly to moonshine.
 #
 # The script sets:
-# - XDG_RUNTIME_DIR: Required for Wayland socket creation and systemd-run --user.
+# - XDG_RUNTIME_DIR: Required for Wayland socket creation and the user's systemd instance.
 # - DBUS_SESSION_BUS_ADDRESS: Required for applications to connect to D-Bus.
 #
 
@@ -24,14 +24,14 @@ USERNAME=$(id -un)
 # Set XDG_RUNTIME_DIR if not already set.
 # This is required for:
 # - Wayland socket creation (ListeningSocketSource::new_auto)
-# - systemd-run --user (to connect to user's systemd instance)
+# - the user's systemd instance (the base of the applications' environment)
 # - PulseAudio and other application sockets
 if [ -z "$XDG_RUNTIME_DIR" ]; then
     export XDG_RUNTIME_DIR="/run/user/${USER_UID}"
 fi
 
 # Set DBUS_SESSION_BUS_ADDRESS if not already set.
-# This is required for applications launched via systemd-run --user
+# This is required for the applications
 # to connect to the D-Bus session bus.
 if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"

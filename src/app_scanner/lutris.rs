@@ -38,6 +38,11 @@ pub struct LutrisApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 fn default_pga_db() -> PathBuf {
@@ -54,22 +59,15 @@ fn is_valid_slug(slug: &str) -> bool {
 
 /// Fingerprint of the Lutris database.
 pub(crate) fn source_fingerprint(config: &LutrisApplicationScannerConfig) -> SourceFingerprint {
-	let binding = config.pga_db.to_string_lossy();
-	let Ok(expanded) = shellexpand::full(&binding) else {
+	let Ok(db_path) = super::resolve_path(&config.pga_db, config.profile.as_deref()) else {
 		return SourceFingerprint::default();
 	};
 
-	fingerprint(&[PathBuf::from(expanded.as_ref())], usize::MAX, |_| true)
+	fingerprint(&[db_path], usize::MAX, |_| true)
 }
 
 pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-	let db_path = &config.pga_db;
-
-	let binding = db_path.to_string_lossy();
-	let expanded = shellexpand::full(&binding)
-		.map_err(|e| tracing::warn!("Failed to expand Lutris database path {:?}: {e}", db_path))?;
-
-	let db_path = PathBuf::from(expanded.as_ref());
+	let db_path = super::resolve_path(&config.pga_db, config.profile.as_deref())?;
 
 	if !db_path.exists() {
 		tracing::warn!(
@@ -139,6 +137,8 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 		}
 
 		let application = ApplicationConfig {
+			profile: config.profile.clone(),
+			host_gamepads: false,
 			title: name,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),

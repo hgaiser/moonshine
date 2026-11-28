@@ -1,0 +1,225 @@
+//! The sandbox that every application runs in, built with bubblewrap (`bwrap`).
+//!
+//! An application:
+//!
+//! - sees only the gamepads of its own session: its `/dev/input` starts empty, and a helper
+//!   process mounts each pad of the session into it while the application runs;
+//! - runs in its own PID namespace under a small init process, so stopping the session stops every
+//!   process of the application, also the ones that forked into the background;
+//! - can have a profile: its own home folder, so that for example Steam in the stream can use
+//!   another account than Steam on the desktop.
+//!
+//! The sandbox is not a security boundary. The application can still write to the user's files
+//! (outside a profile) and talk to the session bus. It stops well-behaved games from taking pads
+//! that are not theirs.
+//!
+//! See `spikes/bwrap/README.md` in the repository for the tests behind this design.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+mod device_helper;
+mod devices;
+mod host_commands;
+mod hostdev;
+mod init;
+mod launcher;
+pub mod profiles;
+mod uinput_proxy;
+
+pub(crate) use devices::announce as announce_nodes;
+pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
+
+/// The name suffix of the sandbox's pads. The udev rule (`72-moonshine-isolation.rules`) matches
+/// the input nodes by this name: inputtino does not set `phys` for uinput pads, and the DualSense
+/// driver leaves `phys` empty on its input devices (the HID device keeps it, in `HID_PHYS`).
+pub(crate) const NAME_SUFFIX: &str = " (sandbox)";
+
+/// The argument that makes the Moonshine binary run the sandbox's init process.
+const INIT_ARG: &str = "__moonshine-sandbox-init";
+
+/// The argument that makes the Moonshine binary run the device helper process.
+const DEVICES_ARG: &str = "__moonshine-sandbox-devices";
+
+/// The `[sandbox]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+	/// The old switch for the sandbox. Applications always run in a sandbox now; Moonshine warns
+	/// when a configuration still sets it.
+	#[serde(default, rename = "enabled", skip_serializing)]
+	pub deprecated_enabled: Option<bool>,
+
+	/// More device nodes or folders to make visible in the sandbox's `/dev`, for example
+	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub devices: Vec<PathBuf>,
+}
+
+/// Run a sandbox helper process if this process was started as one, and exit.
+///
+/// Moonshine starts itself again for two helpers: the init process inside the sandbox, and the
+/// helper that mounts the session's pads into it. Call this first in `main`, before any thread
+/// starts (so before a tokio runtime): the device helper must be single-threaded to enter the sandbox's
+/// namespaces. If the process was not started as a helper, this returns and does nothing.
+///
+/// A program that uses Moonshine as a library and turns the sandbox on must call it too.
+pub fn run_helper_if_requested() {
+	let mut args = std::env::args_os().skip(1);
+	let Some(first) = args.next() else {
+		return;
+	};
+	let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+	if first == INIT_ARG {
+		std::process::exit(init::run(&rest));
+	}
+	if first == DEVICES_ARG {
+		std::process::exit(device_helper::run(&rest));
+	}
+}
+
+/// Check that bubblewrap can create a sandbox, and a sandbox in it (Steam's games need that). On
+/// success, returns the path of `bwrap`. On failure, returns what is wrong and how to fix it.
+/// Blocking: it runs `bwrap`.
+pub fn check() -> Result<PathBuf, String> {
+	let bwrap = which::which("bwrap").map_err(|_| {
+		"bubblewrap (bwrap) is not installed. Moonshine starts every application in a bubblewrap sandbox: install the bubblewrap package.".to_string()
+	})?;
+	// On Ubuntu 26.04, AppArmor allows the outer sandbox but takes the capabilities that the inner one
+	// needs. On Ubuntu 24.04, it does not allow the outer one.
+	let output = std::process::Command::new(&bwrap)
+		.args([
+			"--unshare-user",
+			"--unshare-pid",
+			"--bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
+		])
+		.arg(&bwrap)
+		.args(["--unshare-user", "--dev-bind", "/", "/", "true"])
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::piped())
+		.output()
+		.map_err(|e| format!("Cannot run bubblewrap ({}): {e}", bwrap.display()))?;
+	if !output.status.success() {
+		return Err(format!(
+			"bubblewrap cannot create a sandbox, or a sandbox in it (Steam's games need that): {}. Unprivileged user namespaces must be allowed. On Ubuntu, install Moonshine's AppArmor profile: see TIPS.md.",
+			String::from_utf8_lossy(&output.stderr).trim()
+		));
+	}
+	Ok(bwrap)
+}
+
+/// Whether a Steam client runs outside any sandbox: a process in Moonshine's own PID namespace has
+/// `~/.steam/steam.pipe` open (the check `steam.sh` uses). A client in a sandbox has its own PID
+/// namespace. Blocking: it reads `/proc`.
+pub(crate) fn host_steam_client_running() -> bool {
+	let Some(pipe) = dirs::home_dir().map(|home| home.join(".steam/steam.pipe")) else {
+		return false;
+	};
+	let Ok(own_namespace) = std::fs::read_link("/proc/self/ns/pid") else {
+		return false;
+	};
+	let Ok(processes) = std::fs::read_dir("/proc") else {
+		return false;
+	};
+	processes.filter_map(Result::ok).any(|process| {
+		let path = process.path();
+		if !process
+			.file_name()
+			.to_string_lossy()
+			.chars()
+			.all(|c| c.is_ascii_digit())
+		{
+			return false;
+		}
+		if std::fs::read_link(path.join("ns/pid")).ok().as_ref() != Some(&own_namespace) {
+			return false;
+		}
+		std::fs::read_dir(path.join("fd")).is_ok_and(|fds| {
+			fds.filter_map(Result::ok)
+				.any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == pipe))
+		})
+	})
+}
+
+/// The pads of a session are tagged with this `phys` prefix, so the udev rule and the device task
+/// can recognize them.
+pub(crate) fn device_tag(session_name: &str) -> String {
+	format!("moonshine/{session_name}/")
+}
+
+/// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
+/// environment and output), and wait until it exits. For tests and tools such as
+/// `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
+#[doc(hidden)]
+pub async fn run_test_sandbox(
+	session_name: &str,
+	command: &[String],
+	host_gamepads: bool,
+	steam_integration: bool,
+	pre_commands: &[Vec<String>],
+	post_commands: &[Vec<String>],
+) -> Result<(), ()> {
+	let config = SandboxConfig::default();
+	let inherit = Some("inherit".to_string());
+	let stop = async_shutdown::ShutdownManager::new();
+	let application = SandboxedApplication::spawn(
+		LaunchSpec {
+			sandbox: &config,
+			name: session_name,
+			session_name,
+			command,
+			envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
+			working_directory: None,
+			pre_commands,
+			post_commands,
+			stdout: &inherit,
+			stderr: &inherit,
+			host_gamepads,
+			steam_integration,
+			launch_timeout: std::time::Duration::from_millis(200),
+			profile_home: None,
+		},
+		stop.clone(),
+	)
+	.await?;
+	stop.wait_shutdown_triggered().await;
+	drop(application);
+	Ok(())
+}
+
+/// A virtual pad tagged for the sandbox of `session_name`, for tests and tools such as
+/// `moonshine-bench`. The pad is removed when this is dropped.
+#[doc(hidden)]
+pub struct TestGamepad(#[allow(dead_code)] inputtino::Joypad);
+
+#[doc(hidden)]
+impl TestGamepad {
+	/// An Xbox pad (uinput) or, with `playstation`, a DualSense (uhid, with a `hidraw` node).
+	pub fn new(session_name: &str, index: u8, playstation: bool) -> Result<Self, String> {
+		let phys = format!("{}{index}", device_tag(session_name));
+		let uniq = format!("00:11:22:33:{index:02x}");
+		let pad = if playstation {
+			let name = format!("Moonshine PS5 controller{NAME_SUFFIX}");
+			let definition = inputtino::DeviceDefinition::new(&name, 0x054C, 0x0CE6, 0x8111, &phys, &uniq);
+			inputtino::Joypad::PS5(inputtino::PS5Joypad::new(&definition).map_err(|e| e.to_string())?)
+		} else {
+			let name = format!("Moonshine XOne controller{NAME_SUFFIX}");
+			let definition = inputtino::DeviceDefinition::new(&name, 0x045e, 0x02dd, 0x0100, &phys, &uniq);
+			let pad = inputtino::XboxOneJoypad::new(&definition).map_err(|e| e.to_string())?;
+			if let Ok(nodes) = pad.get_nodes() {
+				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+				announce_nodes(&device_tag(session_name), &nodes);
+			}
+			inputtino::Joypad::XboxOne(pad)
+		};
+		Ok(Self(pad))
+	}
+}

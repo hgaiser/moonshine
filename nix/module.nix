@@ -50,9 +50,9 @@ in
       type = lib.types.str;
       example = "alice";
       description = ''
-        User to run moonshine as. Streamed applications are launched as
-        transient units inside this user's systemd instance, so it should be
-        the user whose Steam library / applications you want to stream.
+        User to run moonshine as. Streamed applications run as this user, in
+        a sandbox, so it should be the user whose Steam library / applications
+        you want to stream.
         Lingering is enabled for this user automatically.
       '';
     };
@@ -183,6 +183,8 @@ in
     boot.kernelModules = [
       "uinput"
       "uhid"
+      # Moonshine's uinput proxy for applications in the sandbox.
+      "cuse"
     ];
 
     # Keep the user's systemd instance and its session D-Bus alive from boot,
@@ -193,29 +195,33 @@ in
     systemd.services.moonshine = {
       description = "Moonshine game streaming server (Moonlight protocol)";
       wantedBy = [ "multi-user.target" ];
-      # The user manager owns the runtime dir, session bus, and the transient
-      # units moonshine launches apps as (moonshine-session.service).
+      # The user manager owns the runtime dir and the session bus, and its
+      # environment is the base of the applications' environment.
       requires = [ "user@${toString cfg.uid}.service" ];
       after = [ "user@${toString cfg.uid}.service" ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
-      path = [ pkgs.xwayland ];
+      # bubblewrap: Moonshine starts every application in a sandbox.
+      path = [
+        pkgs.xwayland
+        pkgs.bubblewrap
+      ];
       environment = {
         MOONSHINE_LOG = cfg.logFilter;
         # What the user manager would have provided, set by hand as in
         # upstream's start-moonshine.sh: the Wayland socket goes in the
-        # runtime dir, and apps are launched via the user manager's D-Bus API.
+        # runtime dir, and the apps get the session bus.
         XDG_RUNTIME_DIR = runtimeDir;
         DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
       };
       serviceConfig = {
         User = cfg.user;
         # /dev/dri render nodes are video-group on NixOS. The `input` group is
-        # deliberately NOT granted here: it only helps moonshine's own access
-        # to /dev/uinput, not the streamed games, which moonshine launches via
-        # the user's systemd manager and which get only the user's real groups.
+        # deliberately NOT granted here: the games in the sandbox inherit the
+        # service's groups, and `input` would give them every input device.
         # Headless users who want gamepads must add the user to `input`.
-        # `moonshine` lets the service keep the computer awake while streaming.
+        # `moonshine` gives the service and its games the stream's gamepads and
+        # /dev/cuse (the uinput proxy), and lets it keep the computer awake.
         SupplementaryGroups = [
           "video"
           "moonshine"

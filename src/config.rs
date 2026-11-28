@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
+pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::ApplicationConfig;
 use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StreamConfig;
@@ -60,6 +61,10 @@ pub struct Config {
 	/// The web control panel.
 	#[serde(default)]
 	pub ui: UiConfig,
+
+	/// The application sandbox: only the session's own gamepads, and profiles.
+	#[serde(default)]
+	pub sandbox: SandboxConfig,
 }
 
 /// The `[ui]` table: the web control panel.
@@ -161,6 +166,13 @@ impl Config {
 			config
 		};
 
+		if config.sandbox.deprecated_enabled.is_some() {
+			tracing::warn!(
+				"`[sandbox] enabled` has no effect: applications always run in a sandbox. Remove it from {}.",
+				path.display()
+			);
+		}
+
 		config.resolve_paths()?;
 		Ok(config)
 	}
@@ -231,12 +243,14 @@ impl Default for Config {
 				stderr: None,
 				launch_timeout_secs: 2,
 				env: Default::default(),
+				profile: None,
 			})],
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),
+			sandbox: SandboxConfig::default(),
 		}
 	}
 }

@@ -39,6 +39,11 @@ pub struct HeroicApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// Directory Heroic writes its per store library caches into.
@@ -196,11 +201,9 @@ struct HeroicInstalledGame {
 /// Covers the store library caches, the sideload library, and every store's
 /// installed games manifest.
 pub(crate) fn source_fingerprint(config: &HeroicApplicationScannerConfig) -> SourceFingerprint {
-	let binding = config.config_dir.to_string_lossy();
-	let Ok(expanded) = shellexpand::full(&binding) else {
+	let Ok(config_dir) = super::resolve_path(&config.config_dir, config.profile.as_deref()) else {
 		return SourceFingerprint::default();
 	};
-	let config_dir = PathBuf::from(expanded.as_ref());
 
 	fingerprint(&[config_dir], usize::MAX, |path| {
 		let filename = path.file_name().and_then(|filename| filename.to_str());
@@ -211,13 +214,7 @@ pub(crate) fn source_fingerprint(config: &HeroicApplicationScannerConfig) -> Sou
 }
 
 pub(crate) fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-	let config_dir = &config.config_dir;
-
-	let binding = config_dir.to_string_lossy();
-	let expanded = shellexpand::full(&binding)
-		.map_err(|e| tracing::warn!("Failed to expand Heroic configuration path {:?}: {e}", config_dir))?;
-
-	let config_dir = PathBuf::from(expanded.as_ref());
+	let config_dir = super::resolve_path(&config.config_dir, config.profile.as_deref())?;
 
 	if !config_dir.exists() {
 		tracing::warn!(
@@ -267,6 +264,8 @@ pub(crate) fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) 
 			let boxart = find_boxart(&config_dir, &game);
 
 			let application = ApplicationConfig {
+				profile: config.profile.clone(),
+				host_gamepads: false,
 				title: game.title,
 				pre_command: config.pre_command.clone(),
 				post_command: config.post_command.clone(),
@@ -406,6 +405,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

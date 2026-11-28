@@ -52,6 +52,11 @@ pub struct BottlesApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// Name of the file Bottles stores its Library in, inside the data directory.
@@ -167,11 +172,9 @@ struct UmuGameConfig {
 /// That is the library (`library.yml`) and each bottle's `bottle.yml`, whose presence tells
 /// whether the bottle still exists.
 pub(crate) fn source_fingerprint(config: &BottlesApplicationScannerConfig) -> SourceFingerprint {
-	let binding = config.data_dir.to_string_lossy();
-	let Ok(expanded) = shellexpand::full(&binding) else {
+	let Ok(data_dir) = super::resolve_path(&config.data_dir, config.profile.as_deref()) else {
 		return SourceFingerprint::default();
 	};
-	let data_dir = PathBuf::from(expanded.as_ref());
 
 	fingerprint(&[data_dir.join(LIBRARY_YML), data_dir.join(BOTTLES_DIR)], 2, |path| {
 		path.file_name()
@@ -182,13 +185,7 @@ pub(crate) fn source_fingerprint(config: &BottlesApplicationScannerConfig) -> So
 pub(crate) fn scan_bottles_applications(
 	config: &BottlesApplicationScannerConfig,
 ) -> Result<Vec<ApplicationConfig>, ()> {
-	let data_dir = &config.data_dir;
-
-	let binding = data_dir.to_string_lossy();
-	let expanded = shellexpand::full(&binding)
-		.map_err(|e| tracing::warn!("Failed to expand Bottles data directory path {:?}: {e}", data_dir))?;
-
-	let data_dir = PathBuf::from(expanded.as_ref());
+	let data_dir = super::resolve_path(&config.data_dir, config.profile.as_deref())?;
 
 	let library_path = data_dir.join(LIBRARY_YML);
 	if !library_path.exists() {
@@ -462,6 +459,8 @@ fn build_application(
 	boxart: Option<PathBuf>,
 ) -> ApplicationConfig {
 	ApplicationConfig {
+		profile: config.profile.clone(),
+		host_gamepads: false,
 		title: title.to_string(),
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),
@@ -525,6 +524,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

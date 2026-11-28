@@ -27,6 +27,14 @@ struct StateData {
 	paired_certs: HashSet<String>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	devices: BTreeMap<String, DeviceRecord>,
+	/// Whether the control panel opens its guide at start. Kept here, not in the browser, so one
+	/// choice holds for every browser.
+	#[serde(default = "show_guide_default")]
+	show_guide: bool,
+}
+
+fn show_guide_default() -> bool {
+	true
 }
 
 impl StateData {
@@ -36,6 +44,7 @@ impl StateData {
 			clients: Default::default(),
 			paired_certs: Default::default(),
 			devices: Default::default(),
+			show_guide: show_guide_default(),
 		}
 	}
 }
@@ -197,6 +206,30 @@ impl PersistentState {
 			self.save()?;
 		}
 		Ok(true)
+	}
+
+	/// Whether the control panel opens its guide at start.
+	pub(crate) fn show_guide(&self) -> Result<bool, ()> {
+		let data = self
+			.data
+			.read()
+			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		Ok(data.show_guide)
+	}
+
+	/// Set whether the control panel opens its guide at start, and save when it changed.
+	pub(crate) fn set_show_guide(&self, show: bool) -> Result<(), ()> {
+		let changed = {
+			let mut data = self
+				.data
+				.write()
+				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+			std::mem::replace(&mut data.show_guide, show) != show
+		};
+		if changed {
+			self.save()?;
+		}
+		Ok(())
 	}
 
 	/// Forget a paired certificate. Returns whether it was paired.

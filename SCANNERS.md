@@ -10,6 +10,7 @@ See the [README](README.md#configuration) for the rest of the configuration.
 - [Heroic](#heroic)
 - [Bottles](#bottles)
 - [Faugus](#faugus)
+- [Profiles](#profiles)
 
 Commands are resolved against Moonshine's own `PATH`.
 Under the packaged systemd service, this is systemd's default `PATH`, not the `PATH` of your login shell.
@@ -26,6 +27,8 @@ type = "steam"
 library = "$HOME/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
+
+Set [`profile`](#profiles) to read the Steam of a profile.
 
 ## Desktop entries
 
@@ -138,3 +141,19 @@ command = [
 - Games that use the Faugus Steam runner are skipped. That runner gives the game to Steam and exits shortly after. The Steam scanner launches those games.
 - Box art comes from the cover of the game in Faugus, when available. Otherwise the banner is used, and then the icon.
 - The default data directory is the first that contains a `games.json` of: `~/.local/share/faugus-launcher`, `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher`, `~/.config/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/config/faugus-launcher`. Older Faugus releases kept their library in the `config` directories. Set `data_dir` to use a different one.
+
+## Profiles
+
+Every scanner has an optional `profile`: the name of a [profile](TIPS.md#use-another-steam-account-in-the-stream).
+The scanner then reads the launcher's data in the profile's home folder, and the applications that it finds start with that profile.
+
+```toml
+[[application_scanner]]
+type = "heroic"
+command = ["heroic", "--no-gui", "heroic://launch?appName={app_name}&runner={runner}"]
+profile = "alice"
+```
+
+- A path in your home folder (with `~`, `$HOME`, or written out) then means the same path in the profile's home folder. Other paths do not change.
+- Start the launcher once with the same profile (an `[[application]]` with that `profile`), and install games there. A new profile is empty.
+- The default paths come from your own home folder. If the profile uses another installation of the launcher (for example the Flatpak), set the path.

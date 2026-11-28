@@ -298,6 +298,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
 	}
+	check_sandbox(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -905,6 +906,66 @@ fn check_inhibit(report: &mut HealthReport) {
 	);
 }
 
+/// Where the gamepad isolation rule can be installed.
+const ISOLATION_RULE_PATHS: &[&str] = &[
+	"/usr/lib/udev/rules.d/72-moonshine-isolation.rules",
+	"/etc/udev/rules.d/72-moonshine-isolation.rules",
+	"/run/udev/rules.d/72-moonshine-isolation.rules",
+];
+
+/// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
+/// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
+/// `moonshine` group that rule gives them to.
+fn check_sandbox(report: &mut HealthReport) {
+	let start = Instant::now();
+	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;
+
+	let bwrap = match crate::sandbox::check() {
+		Ok(bwrap) => bwrap,
+		Err(e) => {
+			report.add_failed("Sandbox", format!("  {e}"), elapsed(start));
+			return;
+		},
+	};
+	report.add_passed(
+		"Sandbox",
+		format!("bubblewrap works ({})", bwrap.display()),
+		elapsed(start),
+	);
+
+	let start = Instant::now();
+	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule 72-moonshine-isolation.rules is not installed. Games in the sandbox see only the stream's gamepads, but the desktop's user also gets them.\n  Install dist/72-moonshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`.".into(),
+			elapsed(start),
+		);
+		return;
+	}
+	let in_group = group_gid("moonshine").is_some_and(|gid| {
+		// SAFETY: getgroups with a buffer that is large enough (asked first).
+		let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+		let mut groups = vec![0 as libc::gid_t; count.max(0) as usize];
+		let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+		groups.truncate(count.max(0) as usize);
+		// SAFETY: plain syscalls.
+		groups.contains(&gid) || unsafe { libc::getegid() } == gid || unsafe { libc::getgid() } == gid
+	});
+	if in_group {
+		report.add_passed(
+			"Gamepad isolation",
+			"The rule is installed, and Moonshine runs in the moonshine group".into(),
+			elapsed(start),
+		);
+	} else {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule gives the stream's gamepads to the moonshine group, but Moonshine does not run in it, so games cannot open them.\n  The service runs with the group. When you run Moonshine yourself, add your user to it: `sudo usermod -aG moonshine $USER` (then the desktop's games also get the stream's gamepads).".into(),
+			elapsed(start),
+		);
+	}
+}
+
 fn check_kcmp(report: &mut HealthReport) {
 	/// Explains the fallback when `kcmp(2)` is unavailable.
 	const FALLBACK: &str = "  The DMA-BUF import cache compares inode numbers instead (needs Linux 5.3 or later).";
@@ -1016,7 +1077,7 @@ fn check_uinput(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1045,7 +1106,7 @@ fn check_uhid(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)

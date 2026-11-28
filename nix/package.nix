@@ -200,13 +200,12 @@ rustPlatform.buildRustPackage {
     # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
     # picked up by services.udev.packages.
     install -Dm644 dist/60-moonshine.rules $out/lib/udev/rules.d/60-moonshine.rules
+    # Gives the sandbox's pads to the moonshine group, not the seat's user.
+    install -Dm644 dist/72-moonshine-isolation.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules
 
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.
     install -Dm755 dist/moonshine-gamescope $out/bin/moonshine-gamescope
-
-    # Steam's "Switch to Desktop" with Steam integration now shuts Steam down
-    install -Dm755 dist/steamos-session-select $out/lib/moonshine/steamos-session-select
 
     # Polkit rule that lets the 'moonshine' group hold a block-type sleep
     # inhibitor (used by the suspend-inhibit tip in TIPS.md). The group itself

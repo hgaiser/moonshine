@@ -25,6 +25,26 @@ pub struct Snapshot {
 	pub settings: Vec<Setting>,
 	/// Labels of saved settings that take effect after a restart.
 	pub restart_needed: Vec<String>,
+	/// The profiles on disk and in the configuration.
+	pub profiles: Vec<ProfileInfo>,
+	/// Whether the page opens its guide at start.
+	pub show_guide: bool,
+}
+
+/// A profile: a home folder of its own for applications in the sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProfileInfo {
+	pub name: String,
+	/// The profile's folder.
+	pub path: String,
+	/// Whether the folder exists. A profile in the configuration gets its folder at its first launch.
+	pub exists: bool,
+	/// Bytes on disk, when known. Moonshine measures the profiles in the background.
+	pub size: Option<u64>,
+	/// The applications and scanners that use the profile.
+	pub used_by: Vec<String>,
+	/// Whether the running session uses the profile.
+	pub in_use: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -136,6 +156,12 @@ pub struct ApplicationForm {
 	pub post_command: String,
 	/// Environment variables, one `NAME=value` for each line.
 	pub env: String,
+	/// The profile (its own home folder), or empty for none.
+	#[serde(default)]
+	pub profile: String,
+	/// Whether the application also gets the computer's own controllers.
+	#[serde(default)]
+	pub host_gamepads: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -168,6 +194,9 @@ pub struct ScannerForm {
 	pub pre_command: String,
 	pub post_command: String,
 	pub env: String,
+	/// Steam only: the profile whose Steam the scanner reads, or empty for none.
+	#[serde(default)]
+	pub profile: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -266,6 +295,13 @@ pub enum Action {
 	},
 	RunHealthCheck,
 	Restart,
+	DeleteProfile {
+		name: String,
+	},
+	/// Set whether the page opens its guide at start.
+	SetGuide {
+		enabled: bool,
+	},
 }
 
 /// The video stream as negotiated with the client.

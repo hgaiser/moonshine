@@ -146,6 +146,7 @@ impl InputHandler {
 		compositor: CompositorInput,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
+		device_tag: String,
 	) -> Result<Self, ()> {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 
@@ -159,7 +160,7 @@ impl InputHandler {
 				let local = tokio::task::LocalSet::new();
 				local
 					.run_until(async move {
-						run_gamepad_handler(gamepad_rx, stop_session_manager, gamepad_config).await;
+						run_gamepad_handler(gamepad_rx, stop_session_manager, gamepad_config, device_tag).await;
 					})
 					.await;
 			});
@@ -291,8 +292,9 @@ impl GamepadSlot {
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
 		config: &GamepadConfig,
 		timer_wake: Arc<Notify>,
+		device_tag: &str,
 	) -> Result<Self, ()> {
-		let gamepad = Gamepad::new(info, feedback_tx.clone()).await?;
+		let gamepad = Gamepad::new(info, feedback_tx.clone(), device_tag).await?;
 		Ok(Self {
 			gamepad,
 			remap: HoldToHome::new(config),
@@ -373,6 +375,7 @@ async fn run_gamepad_handler(
 	mut command_rx: mpsc::Receiver<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
+	device_tag: String,
 ) {
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -405,7 +408,7 @@ async fn run_gamepad_handler(
 
 				if needs_create
 					&& let Ok(new_slot) =
-						GamepadSlot::new(&gamepad, feedback_tx, &gamepad_config, timer_wake.clone()).await
+						GamepadSlot::new(&gamepad, feedback_tx, &gamepad_config, timer_wake.clone(), &device_tag).await
 				{
 					let mut gamepads = gamepads.lock().await;
 					gamepads[idx] = Some(new_slot);
@@ -501,6 +504,7 @@ async fn run_gamepad_handler(
 						feedback_tx.clone(),
 						&gamepad_config,
 						timer_wake.clone(),
+						&device_tag,
 					)
 					.await
 					{

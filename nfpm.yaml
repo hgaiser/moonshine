@@ -22,10 +22,14 @@ contents:
     dst: /usr/bin/start-moonshine.sh
   - src: ./dist/moonshine-gamescope
     dst: /usr/bin/moonshine-gamescope
-  - src: ./dist/steamos-session-select
-    dst: /usr/lib/moonshine/steamos-session-select
   - src: ./dist/60-moonshine.rules
     dst: /usr/lib/udev/rules.d/60-moonshine.rules
+  - src: ./dist/72-moonshine-isolation.rules
+    dst: /usr/lib/udev/rules.d/72-moonshine-isolation.rules
+  - src: ./dist/moonshine.apparmor
+    dst: /etc/apparmor.d/moonshine
+    type: config|noreplace
+    packager: deb
   - src: ./dist/moonshine-modules.conf
     dst: /usr/lib/modules-load.d/moonshine.conf
   - src: ./dist/moonshine@.service
@@ -65,6 +69,8 @@ overrides:
       - libgcc-s1
       - libwayland-client0
       - xwayland
+      # Moonshine starts every application in a bubblewrap sandbox.
+      - bubblewrap
   rpm:
     depends:
       - glibc
@@ -76,3 +82,5 @@ overrides:
       - libgcc
       - libwayland-client
       - xorg-x11-server-Xwayland
+      # Moonshine starts every application in a bubblewrap sandbox.
+      - bubblewrap

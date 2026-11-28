@@ -43,6 +43,11 @@ pub struct FaugusApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// The library, inside the data directory.
@@ -146,21 +151,16 @@ impl FaugusGame {
 
 /// Fingerprint of the files the scan reads: the library and the art directories.
 pub(crate) fn source_fingerprint(config: &FaugusApplicationScannerConfig) -> SourceFingerprint {
-	let binding = config.data_dir.to_string_lossy();
-	let Ok(expanded) = shellexpand::full(&binding) else {
+	let Ok(data_dir) = super::resolve_path(&config.data_dir, config.profile.as_deref()) else {
 		return SourceFingerprint::default();
 	};
-	let data_dir = PathBuf::from(expanded.as_ref());
 
 	let sources = [GAMES_JSON, COVERS_DIR, BANNERS_DIR, ICONS_DIR].map(|name| data_dir.join(name));
 	fingerprint(&sources, 1, |_| true)
 }
 
 pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-	let binding = config.data_dir.to_string_lossy();
-	let expanded = shellexpand::full(&binding)
-		.map_err(|e| tracing::warn!("Failed to expand Faugus data directory {:?}: {e}", config.data_dir))?;
-	let data_dir = PathBuf::from(expanded.as_ref());
+	let data_dir = super::resolve_path(&config.data_dir, config.profile.as_deref())?;
 
 	let games_json = data_dir.join(GAMES_JSON);
 	if !games_json.exists() {
@@ -209,6 +209,8 @@ pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) 
 		let boxart = find_boxart(&data_dir, &game);
 
 		applications.push(ApplicationConfig {
+			profile: config.profile.clone(),
+			host_gamepads: false,
 			title: game.title,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
@@ -299,6 +301,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 
