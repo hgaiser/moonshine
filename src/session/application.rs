@@ -39,9 +39,9 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
 
-	/// Where the application's output goes, with systemd's `StandardOutput` names: "null" (the
-	/// default), "journal", "inherit" (Moonshine's own output), "file:<path>", "append:<path>"
-	/// or "truncate:<path>".
+	/// Where the application's output goes, with systemd's `StandardOutput` names: `null` (the
+	/// default), `journal`, `inherit` (Moonshine's own output), `file:<path>`, `append:<path>`
+	/// or `truncate:<path>`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
