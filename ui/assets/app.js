@@ -576,7 +576,7 @@ function openScannerSheet(s) {
       </div>
       ${kind === "desktop" ? `<label class="switch"><input type="checkbox" id="f-term" ${f.include_terminal ? "checked" : ""}><span>Include terminal apps</span></label>` : ""}
       ${kind === "faugus" ? `<label class="switch"><input type="checkbox" id="f-hidden" ${f.include_hidden ? "checked" : ""}><span>Include hidden games</span></label><span class="help">Games on Faugus' Steam runner are not listed: add a Steam scanner for those.</span>` : ""}
-      ${moreOptions(f, kind === "steam" ? profileField(f, "Read the Steam of this profile, and start its games with the profile. In the path, ~ is then the profile's home folder.") : "")}
+      ${moreOptions(f, profileField(f, "Read the launcher's data in this profile, and start the applications it finds with the profile. A path in your home folder then means the same path in the profile's home folder."))}
       <span class="err" id="f-err"></span>
       <div class="sheet-actions">
         ${s ? `<button type="button" class="btn danger" id="f-del" style="margin-right:auto">Remove scanner</button>` : ""}

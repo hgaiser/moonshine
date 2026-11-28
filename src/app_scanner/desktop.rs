@@ -55,6 +55,11 @@ pub struct DesktopApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 const SUPPORTED_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "ico"];
@@ -68,7 +73,7 @@ pub(crate) fn scan_desktop_applications(
 	let mut icon_resolver = IconResolver::new(config.resolve_icons);
 
 	for directory in &config.directories {
-		let Some(directory) = expand_path(directory) else {
+		let Ok(directory) = super::resolve_path(directory, config.profile.as_deref()) else {
 			continue;
 		};
 
@@ -117,7 +122,7 @@ pub(crate) fn source_fingerprint(config: &DesktopApplicationScannerConfig) -> So
 	let directories: Vec<PathBuf> = config
 		.directories
 		.iter()
-		.filter_map(|directory| expand_path(directory))
+		.filter_map(|directory| super::resolve_path(directory, config.profile.as_deref()).ok())
 		.collect();
 
 	fingerprint(&directories, usize::MAX, |path| {
@@ -161,7 +166,7 @@ fn parse_desktop_application(
 	let boxart = icon_resolver.resolve(entry.icon().map(str::trim).filter(|icon| !icon.is_empty()), path);
 
 	Ok(Some(ApplicationConfig {
-		profile: None,
+		profile: config.profile.clone(),
 		host_gamepads: false,
 		title,
 		boxart,
@@ -718,6 +723,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 10,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

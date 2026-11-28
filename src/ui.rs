@@ -695,13 +695,11 @@ impl UiBackend {
 			}
 		}
 		for scanner in &config.application_scanners {
-			if let ApplicationScannerConfig::Steam(steam) = scanner
-				&& let Some(name) = &steam.profile
-			{
+			if let Some(name) = scanner.profile() {
 				used_by
-					.entry(name.clone())
+					.entry(name.to_string())
 					.or_default()
-					.push("Steam scanner".to_string());
+					.push(format!("{} scanner", scanner_name(scanner)));
 			}
 		}
 		let on_disk: BTreeMap<String, PathBuf> = profiles::list().into_iter().map(|p| (p.name, p.path)).collect();
@@ -769,7 +767,7 @@ impl UiBackend {
 			|| config
 				.application_scanners
 				.iter()
-				.any(|s| matches!(s, ApplicationScannerConfig::Steam(c) if c.profile.as_deref() == Some(name)));
+				.any(|scanner| scanner.profile() == Some(name));
 		Ok(if used {
 			format!("Deleted the profile \"{name}\". Its applications start with a new, empty profile.")
 		} else {
@@ -1336,6 +1334,15 @@ fn default_scanner(kind: &str) -> Option<ApplicationScannerConfig> {
 		.ok()
 }
 
+/// The name of a scanner's kind, as the control panel shows it.
+fn scanner_name(config: &ApplicationScannerConfig) -> &'static str {
+	let kind = scanner_kind(config);
+	SCANNER_KINDS
+		.iter()
+		.find(|spec| spec.kind == kind)
+		.map_or(kind, |spec| spec.name)
+}
+
 fn scanner_kind(config: &ApplicationScannerConfig) -> &'static str {
 	match config {
 		ApplicationScannerConfig::Steam(_) => "steam",
@@ -1391,10 +1398,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		pre_command: command_lines(pre),
 		post_command: command_lines(post),
 		env: env_lines(env),
-		profile: match config {
-			ApplicationScannerConfig::Steam(c) => c.profile.clone().unwrap_or_default(),
-			_ => String::new(),
-		},
+		profile: config.profile().unwrap_or_default().to_string(),
 	}
 }
 
@@ -1410,10 +1414,20 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	if paths.is_empty() {
 		return Err("Type the folder or file that the scanner reads.".to_string());
 	}
-	if let Some(missing) = paths.iter().find(|path| !path_exists(path)) {
-		return Err(format!(
-			"Moonshine cannot find {missing}. Install the launcher, or type the place where it keeps its data."
-		));
+	let profile = parse_profile(&form.profile)?;
+	// With a profile, the scanner reads the path in the profile's home folder.
+	let exists = |path: &str| {
+		crate::app_scanner::resolve_path(Path::new(path.trim()), profile.as_deref()).is_ok_and(|path| path.exists())
+	};
+	if let Some(missing) = paths.iter().find(|path| !exists(path)) {
+		return Err(match &profile {
+			Some(name) => format!(
+				"Moonshine cannot find {missing} in the profile \"{name}\". Start the launcher once with this profile, or type the place where it keeps its data."
+			),
+			None => format!(
+				"Moonshine cannot find {missing}. Install the launcher, or type the place where it keeps its data."
+			),
+		});
 	}
 
 	let mut value = serde_json::to_value(&base).map_err(|e| format!("Failed to edit the scanner: {e}"))?;
@@ -1433,12 +1447,10 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	value["post_command"] = serde_json::to_value(parse_command_lines(&form.post_command, "after-exit command")?)
 		.map_err(|e| e.to_string())?;
 	value["env"] = serde_json::to_value(parse_env(&form.env)?).map_err(|e| e.to_string())?;
-	if kind == "steam" {
-		value["profile"] = match parse_profile(&form.profile)? {
-			Some(name) => Value::from(name),
-			None => Value::Null,
-		};
-	}
+	value["profile"] = match profile {
+		Some(name) => Value::from(name),
+		None => Value::Null,
+	};
 	serde_json::from_value(value).map_err(|e| format!("The scanner settings are not valid: {e}"))
 }
 
@@ -2198,7 +2210,7 @@ mod tests {
 			);
 		}
 
-		// The Steam scanner keeps its profile; other scanners have none.
+		// Every scanner keeps its profile.
 		let library = tempfile::tempdir().unwrap();
 		let base = default_scanner("steam").unwrap();
 		let form = ScannerForm {
@@ -2213,6 +2225,26 @@ mod tests {
 			panic!("expected a Steam scanner, got {parsed:?}");
 		};
 		assert_eq!(steam.profile.as_deref(), Some("alice"));
+
+		let config_dir = tempfile::tempdir().unwrap();
+		let base = default_scanner("heroic").unwrap();
+		let form = ScannerForm {
+			kind: "heroic".to_string(),
+			path: config_dir.path().display().to_string(),
+			profile: "alice".to_string(),
+			..scanner_form(&base)
+		};
+		let parsed = apply_scanner_form(&form, base.clone()).unwrap();
+		assert_eq!(parsed.profile(), Some("alice"));
+		assert_eq!(scanner_form(&parsed).profile, "alice");
+
+		// A path in the home folder must exist in the profile's home folder.
+		let form = ScannerForm {
+			path: "~/.config/heroic-not-in-the-profile".to_string(),
+			..form
+		};
+		let error = apply_scanner_form(&form, base).unwrap_err();
+		assert!(error.contains("in the profile \"alice\""), "{error}");
 	}
 
 	#[test]

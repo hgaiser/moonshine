@@ -205,6 +205,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		})
 	}
 

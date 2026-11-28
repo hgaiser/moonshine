@@ -42,37 +42,22 @@ pub struct SteamApplicationScannerConfig {
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
 
-	/// The profile of the scanned applications (see `ApplicationConfig::profile`).
-	/// The library is then the profile's Steam: `~` and `$HOME` in `library`
-	/// mean the profile's home folder.
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile: Option<String>,
 }
 
-/// The library path with `~` and variables expanded. With a profile, `~` and `$HOME` are the
-/// profile's home folder.
-fn library_path(config: &SteamApplicationScannerConfig) -> Result<String, ()> {
-	let library_str = config.library.to_string_lossy();
-	if let Some(profile) = &config.profile {
-		let home = crate::sandbox::profiles::profile_dir(profile).map_err(|e| tracing::warn!("{e}"))?;
-		let home = home.to_string_lossy();
-		let relative = ["~/", "$HOME/", "${HOME}/"]
-			.iter()
-			.find_map(|prefix| library_str.strip_prefix(prefix));
-		if let Some(relative) = relative {
-			return Ok(format!("{home}/{relative}"));
-		}
-	}
-	shellexpand::full(&library_str)
-		.map(|library| library.into_owned())
-		.map_err(|e| tracing::warn!("Failed to expand library path {:?}: {e}", config.library))
+/// The library path with `~` and variables expanded, in the profile's home folder with a profile.
+fn library_path(config: &SteamApplicationScannerConfig) -> Result<PathBuf, ()> {
+	super::resolve_path(&config.library, config.profile.as_deref())
 }
 
 pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
 	let library_root = library_path(config)?;
 
 	// Create SteamDir from the expanded path.
-	let steam_dir = SteamDir::from_dir(Path::new(&library_root))
+	let steam_dir = SteamDir::from_dir(&library_root)
 		.map_err(|e| tracing::warn!("Failed to locate Steam directory at {:?}: {e}", library_root))?;
 
 	// Iterate over all libraries.
@@ -175,7 +160,7 @@ pub(crate) fn source_fingerprint(config: &SteamApplicationScannerConfig) -> Sour
 	let Ok(library) = library_path(config) else {
 		return SourceFingerprint::default();
 	};
-	let Ok(steam_dir) = SteamDir::from_dir(Path::new(&*library)) else {
+	let Ok(steam_dir) = SteamDir::from_dir(&library) else {
 		return SourceFingerprint::default();
 	};
 
@@ -250,10 +235,10 @@ mod tests {
 		let library = library_path(&config).unwrap();
 		assert!(
 			library.ends_with("moonshine/profiles/alice/.local/share/Steam"),
-			"{library}"
+			"{library:?}"
 		);
 		config.library = "/mnt/games/Steam".into();
-		assert_eq!(library_path(&config).unwrap(), "/mnt/games/Steam");
+		assert_eq!(library_path(&config).unwrap(), PathBuf::from("/mnt/games/Steam"));
 	}
 
 	fn write_library_folders(steam_dir: &Path) {

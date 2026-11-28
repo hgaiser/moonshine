@@ -204,6 +204,8 @@ command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{gam
 profile = "alice"
 ```
 
+The other scanners also have a `profile`, for example for a Heroic with another Epic account. See [SCANNERS.md](SCANNERS.md#profiles).
+
 The control panel shows the profiles on the Applications page, with their size. You can delete a profile there. That deletes its folder, with its login, its settings, its games, and saved games that are not in the cloud.
 
 #### Details
