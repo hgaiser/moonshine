@@ -876,13 +876,13 @@ const guide = (() => {
       <div class="guide-step">${i + 1} / ${steps.length}</div>
       <h2 id="guide-title">${esc(s.title)}</h2>
       <p id="guide-text">${esc(s.text)}</p>
-      <label class="switch guide-off"><input type="checkbox" id="guide-off" ${ui.off ? "checked" : ""}><span>Do not show the guide at start</span></label>
+      <label class="switch guide-off"><input type="checkbox" id="guide-on" ${ui.off ? "" : "checked"}><span>Show the guide at start</span></label>
       <div class="guide-actions">
         <button class="btn sm ghost" data-g="close">Close</button><span class="grow"></span>
         ${i ? '<button class="btn sm" data-g="back">Back</button>' : ""}
         <button class="btn sm primary" data-g="next">${i === steps.length - 1 ? "Done" : "Next"}</button>
       </div>`;
-    $("#guide-off").onchange = e => { ui.off = e.target.checked; };
+    $("#guide-on").onchange = e => { ui.off = !e.target.checked; };
     $$("[data-g]", ui.card).forEach(b => b.onclick = () => ({ close, back: () => show(i - 1), next })[b.dataset.g]());
     $('[data-g="next"]', ui.card).focus();
   }
