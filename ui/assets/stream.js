@@ -9,6 +9,7 @@
 // play.js opens a stream with `window.MoonshineStream.open(...)`.
 
 import { FrameShards, parseVideoDatagram } from "/fec.js";
+import { OnScreenPad } from "/stream-pad.js";
 
 const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6 };
 const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5 };
@@ -269,7 +270,7 @@ class Player {
     this.closed = false;
     this.held = new Set();
     this.buttons = new Set();
-    this.pads = new Map(); // gamepad.index -> { slot, state }
+    this.pads = new Map(); // gamepad.index (or "screen", the on-screen controller) -> { slot, state }
     this.stats = { frames: 0, lost: 0, recovered: 0, bytes: 0, decodeMs: [], rtt: null, since: performance.now(), keyRequests: 0, recoveries: 0 };
     this.totals = { frames: 0, audioPackets: 0 };
     this.frames = new Map();
@@ -309,6 +310,7 @@ class Player {
         <span class="stream-title"></span>
         <button class="btn sm" data-act="fullscreen" title="Ctrl+Alt+Shift+X">Full screen</button>
         <button class="btn sm" data-act="touch" hidden></button>
+        <button class="btn sm" data-act="pad" aria-pressed="false">Controller</button>
         <button class="btn sm" data-act="stats">Statistics</button>
         <button class="btn sm" data-act="disconnect" title="Ctrl+Alt+Shift+Q">Disconnect</button>
         <button class="btn sm danger" data-act="stop">Stop session</button>
@@ -332,12 +334,50 @@ class Player {
       if (action === "fullscreen") this.toggleFullscreen();
       if (action === "stats") this.statsBox.hidden = !this.statsBox.hidden;
       if (action === "touch") this.setTouchMode(this.touchMode === "trackpad" ? "direct" : "trackpad");
+      if (action === "pad") this.setScreenPad(!this.screenPad.visible);
       if (action === "disconnect") this.close("You disconnected. The session keeps running for a while; join it again from the control panel.");
       if (action === "stop") { this.send(CLIENT.stop); this.close("The session stopped."); }
     });
     this.setStatus("Connecting…");
     if (isTouchDevice()) this.root.querySelector('[data-act="touch"]').hidden = false;
     this.setTouchMode(this.touchMode);
+    this.screenPad = new OnScreenPad(root, (flags, lt, rt, axes) => {
+      const entry = this.pads.get("screen");
+      if (entry) this.sendPadUpdate(entry.slot, flags, lt, rt, axes);
+    });
+    root.querySelector(".stream-edge").before(this.screenPad.root);
+  }
+
+  /// Show or hide the on-screen controller. Shown, it is a gamepad in the first free slot, as a
+  /// physical pad; hidden, it disconnects.
+  setScreenPad(show) {
+    const button = this.root.querySelector('[data-act="pad"]');
+    if (!show) {
+      this.screenPad.hide();
+      this.root.classList.remove("pad-on");
+      const entry = this.pads.get("screen");
+      if (entry) {
+        this.pads.delete("screen");
+        this.sendPadUpdate(entry.slot, 0, 0, 0, [0, 0, 0, 0]);
+      }
+      button.setAttribute("aria-pressed", "false");
+      return;
+    }
+    if (this.pads.has("screen")) return;
+    const slot = this.freeSlot();
+    if (slot === null) { this.hint("Four gamepads are connected already. The on-screen controller cannot connect."); return; }
+    this.pads.set("screen", { slot, state: "" });
+    this.screenPad.show();
+    this.root.classList.add("pad-on");
+    this.sendArrival({ id: "on-screen controller", vibrationActuator: navigator.vibrate ? {} : null }, slot);
+    button.setAttribute("aria-pressed", "true");
+  }
+
+  /// The first gamepad slot that no pad uses, or null.
+  freeSlot() {
+    const used = new Set([...this.pads.values()].map(p => p.slot));
+    for (let slot = 0; slot < 4; slot++) if (!used.has(slot)) return slot;
+    return null;
   }
 
   /// "trackpad": touch moves the mouse like a laptop's touchpad. "direct": touches go to the
@@ -491,6 +531,7 @@ class Player {
       setInterval(() => this.renderStats(), 500),
     ];
     this.pollGamepads();
+    if (this.options.controller) this.setScreenPad(true);
     this.setStatus("Waiting for the first frame…");
     this.send(CLIENT.start);
     this.view.focus();
@@ -862,6 +903,8 @@ class Player {
     for (const vk of this.held) this.sendInput(keyPacket(false, vk, 0));
     this.held.clear();
     this.releaseButtons();
+    this.screenPad?.release();
+    this.stopVibration();
   }
 
   releaseButtons() {
@@ -879,7 +922,10 @@ class Player {
     const scale = Math.min(rect.width / this.streamWidth, rect.height / this.streamHeight);
     const width = this.streamWidth * scale, height = this.streamHeight * scale;
     const x = (e.clientX - rect.left - (rect.width - width) / 2) / scale;
-    const y = (e.clientY - rect.top - (rect.height - height) / 2) / scale;
+    // The picture is centered, or at the bottom of its element in portrait with the on-screen
+    // controller (CSS object-position).
+    const [, alignY = "50%"] = getComputedStyle(this.view).objectPosition.split(" ");
+    const y = (e.clientY - rect.top - (rect.height - height) * (parseFloat(alignY) / 100 || 0)) / scale;
     return { x: Math.max(0, Math.min(this.streamWidth - 1, x)), y: Math.max(0, Math.min(this.streamHeight - 1, y)) };
   }
 
@@ -1075,10 +1121,8 @@ class Player {
       seen.add(pad.index);
       let entry = this.pads.get(pad.index);
       if (!entry) {
-        const used = new Set([...this.pads.values()].map(p => p.slot));
-        let slot = 0;
-        while (used.has(slot)) slot++;
-        if (slot >= 4) continue;
+        const slot = this.freeSlot();
+        if (slot === null) continue;
         entry = { slot, state: "" };
         this.pads.set(pad.index, entry);
         this.sendArrival(pad, slot);
@@ -1086,7 +1130,7 @@ class Player {
       this.sendPadState(pad, entry);
     }
     for (const [index, entry] of this.pads) {
-      if (!seen.has(index)) {
+      if (index !== "screen" && !seen.has(index)) {
         this.pads.delete(index);
         this.sendPadUpdate(entry.slot, 0, 0, 0, [0, 0, 0, 0]);
       }
@@ -1145,11 +1189,31 @@ class Player {
     const slot = view.getUint16(8, true), low = view.getUint16(10, true), high = view.getUint16(12, true);
     for (const [index, entry] of this.pads) {
       if (entry.slot !== slot) continue;
+      if (index === "screen") { this.vibrate(low, high); return; }
       const actuator = navigator.getGamepads()[index]?.vibrationActuator;
       if (!actuator) return;
       if (!low && !high) actuator.reset?.();
       else actuator.playEffect?.("dual-rumble", { duration: 5000, strongMagnitude: low / 65535, weakMagnitude: high / 65535 }).catch(() => {});
     }
+  }
+
+  /// Rumble for the on-screen controller. navigator.vibrate has no strength, so a stronger rumble
+  /// is on for a larger part of each 50 ms. Android only; iOS has no vibration API.
+  vibrate(low, high) {
+    if (!navigator.vibrate) return;
+    const strength = Math.max(low, high) / 65535;
+    const on = Math.round(strength * 50);
+    if (on < 5) { this.stopVibration(); return; }
+    // The server repeats the rumble while it lasts, as for the physical pads (5 s at most).
+    const pattern = on >= 45 ? [5000] : Array.from({ length: 100 }, (_, i) => (i % 2 ? 50 - on : on));
+    navigator.vibrate(pattern);
+    this.vibrating = true;
+  }
+
+  stopVibration() {
+    if (!this.vibrating) return;
+    this.vibrating = false;
+    navigator.vibrate?.(0);
   }
 
   // -- Statistics and end --
@@ -1183,6 +1247,7 @@ class Player {
     if (this.closed) return;
     this.closed = true;
     try { this.releaseAll(); } catch { /* The connection is gone. */ }
+    this.stopVibration();
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
     this.writer?.close().catch(() => {});
@@ -1237,7 +1302,7 @@ window.MoonshineStream = {
   /// hdr, codec ("hevc", "h264" or "av1"; omit it to let Moonshine select), rawMouse (false: the
   /// captured mouse keeps this device's acceleration), fullscreen (try full
   /// screen at once: call `open` in a user gesture), stats (show the statistics at once),
-  /// onClose(message, failed).
+  /// controller (show the on-screen controller at once), onClose(message, failed).
   open(options) {
     current?.close("Another stream started.");
     current = new Player(options);

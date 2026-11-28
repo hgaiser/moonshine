@@ -157,6 +157,7 @@ function render(snap, pick = null, keep = null) {
       ${rejoin ? "" : `<div class="field"><label for="s-codec">Video codec</label><select id="s-codec"><option value="auto">Automatic</option></select><span class="help" id="s-codec-help"></span></div>`}
       ${rejoin ? "" : `<div class="field"><label for="s-audio">Audio</label><select id="s-audio"><option value="auto">Automatic (${audioName(autoChannels)})</option>${AUDIO.map(([n, l]) => `<option value="${n}" ${n === audioMode ? "selected" : ""}>${l}</option>`).join("")}</select><span class="help">This device has ${speakers} audio channel${speakers === 1 ? "" : "s"}. Automatic selects the most channels that it takes. The browser mixes more channels down to fit.</span></div>`}
       <div class="field"><label for="s-mouse">Captured mouse</label><select id="s-mouse"><option value="raw" ${mouse === "raw" ? "selected" : ""}>Raw (for games)</option><option value="accelerated" ${mouse === "accelerated" ? "selected" : ""}>Accelerated (as on this device)</option></select><span class="help">The first click in the stream captures the mouse. Raw motion has no acceleration, for exact aim in games. Accelerated motion moves as the pointer of this device, for desktop work.</span></div>
+      <div class="field"><label class="switch"><input type="checkbox" id="s-pad" ${last.controller ? "checked" : ""}><span>Show the on-screen controller</span></label><span class="help">A gamepad on top of the stream, for a touch screen. Touches next to its controls go to the stream as before. The Controller button in the stream bar shows or hides it during the stream.</span></div>
       <div class="field"><label class="switch"><input type="checkbox" id="s-stats" ${last.stats ? "checked" : ""}><span>Show statistics</span></label><span class="help">Statistics on top of the stream: frame rate, bitrate, decode time, round trip and loss. Ctrl+Alt+Shift+S shows or hides them during the stream.</span></div>
       ${rejoin ? "" : `<div class="field"><label class="switch"><input type="checkbox" id="s-own" ${own ? "checked" : ""}><span>Remember these options for this application</span></label><span class="help">The next stream of this application uses these options again. Without this, it uses the options of the last stream.</span></div>`}
     </div></details>
@@ -244,6 +245,7 @@ function render(snap, pick = null, keep = null) {
     const app = apps.find(a => String(a.id) === $("#s-app")?.value);
     const fullscreen = Boolean($("#s-full")?.checked);
     const stats = Boolean($("#s-stats")?.checked);
+    const controller = Boolean($("#s-pad")?.checked);
     const mouseMode = $("#s-mouse")?.value === "accelerated" ? "accelerated" : "raw";
     const bitrateKbps = Math.round(Number($("#s-rate").value || 20) * 1000);
     const custom = bitrateKbps !== autoBitrate(width, height, fps());
@@ -254,7 +256,7 @@ function render(snap, pick = null, keep = null) {
     delete choices.hdr; // The old HDR switch.
     delete choices.audio; // The old fixed audio choice.
     if (rejoin) {
-      Object.assign(choices, { stats, bitrate, mouse: mouseMode });
+      Object.assign(choices, { stats, bitrate, mouse: mouseMode, controller });
     } else {
       const index = Number($("#s-size")?.value || 0);
       const options = {
@@ -266,6 +268,7 @@ function render(snap, pick = null, keep = null) {
         audioMode: $("#s-audio")?.value === "auto" ? "auto" : Number($("#s-audio")?.value),
         stats,
         mouse: mouseMode,
+        controller,
       };
       choices.app = app ? app.id : null;
       // Options for this application only, or the options for the next stream of any application.
@@ -293,6 +296,7 @@ function render(snap, pick = null, keep = null) {
       rawMouse: mouseMode === "raw",
       fullscreen,
       stats,
+      controller,
       onClose: (text, failed) => {
         message = text || null;
         playing = false;

@@ -407,6 +407,10 @@ async fn handle<B: Backend>(
 		(&Method::GET, "/play" | "/play/") => asset(include_bytes!("../assets/play.html"), "text/html; charset=utf-8"),
 		(&Method::GET, "/play.js") => asset(include_bytes!("../assets/play.js"), "text/javascript; charset=utf-8"),
 		(&Method::GET, "/fec.js") => asset(include_bytes!("../assets/fec.js"), "text/javascript; charset=utf-8"),
+		(&Method::GET, "/stream-pad.js") => asset(
+			include_bytes!("../assets/stream-pad.js"),
+			"text/javascript; charset=utf-8",
+		),
 		(&Method::GET, "/stream-audio.js") => asset(
 			include_bytes!("../assets/stream-audio.js"),
 			"text/javascript; charset=utf-8",
