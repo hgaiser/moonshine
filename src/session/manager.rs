@@ -482,7 +482,7 @@ impl SessionManager {
 			Err(()) => {
 				let mut guard = self.inner.lock().await;
 				guard.reset_session();
-				tracing::error!("Failed to launch session, waiting for new session.");
+				tracing::warn!("Failed to launch session, waiting for new session.");
 				Err(())
 			},
 		}

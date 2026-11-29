@@ -12,15 +12,10 @@
 //!
 //! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
 //! [`STOP_WAIT`].
-//!
-//! Output: bwrap's stderr is a pipe to Moonshine, which logs each line as an error. bwrap and the
-//! init write their setup errors there, so these are never lost. The application's stderr (the
-//! `stderr` setting) goes to the init on [`APP_STDERR_FD`], and the init gives it to the
-//! application as its stderr.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,7 +29,7 @@ use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::HostCommands;
 use super::hostdev::Entry;
-use super::init::{APP_STDERR_FD, GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
+use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
 use super::uinput_proxy::UinputProxy;
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::manager::SessionShutdownReason;
@@ -220,12 +215,10 @@ impl SandboxedApplication {
 		if spec.steam_integration {
 			command.env("PATH", steam_path(&spec.envs));
 		}
-		let (setup_read, setup_write) = pipe()?;
-		let app_stderr = output_fd(spec.stderr, spec.name, Priority::Error)?;
 		command
 			.stdin(Stdio::null())
 			.stdout(standard_io(spec.stdout, spec.name, Priority::Info)?)
-			.stderr(Stdio::from(setup_write));
+			.stderr(standard_io(spec.stderr, spec.name, Priority::Error)?);
 
 		// Give bwrap its fds at fixed numbers.
 		let mut fds = vec![
@@ -234,7 +227,6 @@ impl SandboxedApplication {
 			(ready_write.as_raw_fd(), READY_FD),
 			(exe.as_raw_fd(), EXE_FD),
 			(manager_read.as_raw_fd(), MANAGER_FD),
-			(app_stderr.as_raw_fd(), APP_STDERR_FD),
 		];
 		if let Some(read) = &session_select {
 			fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
@@ -250,29 +242,16 @@ impl SandboxedApplication {
 			.spawn()
 			.map_err(|e| tracing::error!("Failed to start bwrap: {e}"))?;
 		// The child has its copies now.
-		drop((
-			info_write,
-			go_read,
-			ready_write,
-			exe,
-			manager_read,
-			session_select,
-			app_stderr,
-		));
-		// Drop the command too: it holds the write end of the setup pipe, which must close for the
-		// log task to end.
-		drop(command);
-		let setup_log = log_setup_errors(setup_read);
+		drop((info_write, go_read, ready_write, exe, manager_read, session_select));
 
 		// 2. The init's host PID.
 		let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
 			Ok(Ok(pid)) => pid,
 			Ok(Err(())) | Err(_) => {
-				let _ = child.kill().await;
-				finish_setup_log(setup_log).await;
 				tracing::error!(
 					"bwrap did not start the sandbox. Check that unprivileged user namespaces are allowed."
 				);
+				let _ = child.kill().await;
 				return Err(());
 			},
 		};
@@ -288,9 +267,8 @@ impl SandboxedApplication {
 			tokio::time::timeout(SETUP_TIMEOUT, read_ready(ready_read)).await,
 			Ok(true)
 		) {
-			let _ = child.kill().await;
-			finish_setup_log(setup_log).await;
 			tracing::error!("The sandbox's init did not start.");
+			let _ = child.kill().await;
 			return Err(());
 		}
 
@@ -342,17 +320,17 @@ impl SandboxedApplication {
 
 		// Like the systemd launcher: an application that exits right away failed to launch.
 		if let Ok(status) = tokio::time::timeout(spec.launch_timeout, &mut early_rx).await {
-			finish_setup_log(setup_log).await;
 			let status = match status {
 				Ok(Ok(status)) => describe_exit(status),
 				Ok(Err(e)) => format!("an unknown status ({e})"),
 				Err(_) => "an unknown status".to_string(),
 			};
+			// bwrap's and the init's own errors go to the application's stderr too.
 			let hint = match spec.stderr.as_deref() {
 				None | Some("null") => " Set `stderr = \"journal\"` for the application to see its output.",
-				Some(_) => "",
+				Some(_) => " See the application's stderr output for the reason.",
 			};
-			tracing::error!(
+			tracing::warn!(
 				"The application exited within {} s of its launch, with {status}.{hint}",
 				spec.launch_timeout.as_secs_f32()
 			);
@@ -561,41 +539,21 @@ pub(super) enum Priority {
 	Info = 6,
 }
 
-/// Map a systemd `StandardOutput`/`StandardError` value to a file for a process. The journal
-/// values connect to journald's stream socket, with `identifier` as the lines' `SYSLOG_IDENTIFIER`.
+/// Map a systemd `StandardOutput`/`StandardError` value to a file for bwrap. The journal values
+/// connect to journald's stream socket, with `identifier` as the lines' `SYSLOG_IDENTIFIER`.
 pub(super) fn standard_io(value: &Option<String>, identifier: &str, priority: Priority) -> Result<Stdio, ()> {
-	output_fd(value, identifier, priority).map(Stdio::from)
-}
-
-/// Like [`standard_io`], as an fd. `inherit` is a copy of Moonshine's own stdout (for
-/// [`Priority::Info`]) or stderr (for [`Priority::Error`]).
-fn output_fd(value: &Option<String>, identifier: &str, priority: Priority) -> Result<OwnedFd, ()> {
-	let inherit = || {
-		let own = match priority {
-			Priority::Info => std::io::stdout().as_fd().try_clone_to_owned(),
-			Priority::Error => std::io::stderr().as_fd().try_clone_to_owned(),
-		};
-		own.map_err(|e| tracing::error!("Failed to copy Moonshine's own output: {e}"))
+	let Some(value) = value.as_deref() else {
+		return Ok(Stdio::null());
 	};
-	let open = |path: &str, append: bool, truncate: bool| -> Result<OwnedFd, ()> {
+	let open = |path: &str, append: bool, truncate: bool| -> Result<Stdio, ()> {
 		std::fs::OpenOptions::new()
 			.create(true)
 			.write(true)
 			.append(append)
 			.truncate(truncate)
 			.open(path)
-			.map(OwnedFd::from)
+			.map(Stdio::from)
 			.map_err(|e| tracing::error!("Cannot open the output file {path}: {e}"))
-	};
-	let null = || {
-		std::fs::OpenOptions::new()
-			.write(true)
-			.open("/dev/null")
-			.map(OwnedFd::from)
-			.map_err(|e| tracing::error!("Cannot open /dev/null: {e}"))
-	};
-	let Some(value) = value.as_deref() else {
-		return null();
 	};
 	if let Some(path) = value.strip_prefix("file:") {
 		return open(path, false, false);
@@ -607,7 +565,7 @@ fn output_fd(value: &Option<String>, identifier: &str, priority: Priority) -> Re
 		return open(path, false, true);
 	}
 	if value == "null" {
-		return null();
+		return Ok(Stdio::null());
 	}
 	// systemd sends "kmsg" and "syslog" to the journal too.
 	if ["journal", "kmsg", "syslog"]
@@ -615,7 +573,7 @@ fn output_fd(value: &Option<String>, identifier: &str, priority: Priority) -> Re
 		.any(|prefix| value.starts_with(prefix))
 	{
 		match journal_stream(identifier, priority) {
-			Ok(stream) => return Ok(OwnedFd::from(stream)),
+			Ok(stream) => return Ok(Stdio::from(OwnedFd::from(stream))),
 			Err(e) => {
 				tracing::debug!("Cannot connect to the journal ({e}); the output goes to Moonshine's own output.")
 			},
@@ -623,35 +581,13 @@ fn output_fd(value: &Option<String>, identifier: &str, priority: Priority) -> Re
 	} else if value != "inherit" {
 		tracing::debug!("Output \"{value}\" in the sandbox goes to Moonshine's own output.");
 	}
-	inherit()
-}
-
-/// Log each line that bwrap and the init write to their stderr (the setup pipe) as an error. The
-/// task ends when every process in the sandbox has closed the pipe.
-fn log_setup_errors(read: OwnedFd) -> tokio::task::JoinHandle<()> {
-	tokio::task::spawn_blocking(move || {
-		use std::io::BufRead;
-		for line in std::io::BufReader::new(std::fs::File::from(read)).lines() {
-			match line {
-				Ok(line) if line.trim().is_empty() => {},
-				Ok(line) => tracing::error!("Sandbox: {}", line.trim_end()),
-				Err(_) => break,
-			}
-		}
-	})
-}
-
-/// Wait a short time for the setup log to end, so that its lines come before the error that
-/// follows. The sandbox is gone or going at this point, so the pipe closes soon.
-async fn finish_setup_log(setup_log: tokio::task::JoinHandle<()>) {
-	let _ = tokio::time::timeout(Duration::from_millis(500), setup_log).await;
+	Ok(Stdio::inherit())
 }
 
 /// The exit status of bwrap (which is the init's, which is the application's), for the log.
 fn describe_exit(status: std::process::ExitStatus) -> String {
 	use std::os::unix::process::ExitStatusExt;
 	match (status.code(), status.signal()) {
-		(Some(code @ 0), _) => format!("exit code {code}"),
 		(Some(code @ 125), _) => format!("exit code {code} (the sandbox's init failed)"),
 		(Some(code @ 127), _) => format!("exit code {code} (the command could not be started)"),
 		(Some(code), _) if code > 128 => format!("exit code {code} (signal {})", code - 128),
