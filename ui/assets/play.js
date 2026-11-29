@@ -43,14 +43,24 @@ let playing = false;
 let shown = null; // What the form shows: redrawn only when this changes, to keep the user's choices.
 let picked = null; // The application that the user selected in the form.
 
+const OFFLINE = "offline"; // `shown` while Moonshine does not answer.
+
 async function load() {
   if (playing) return;
   let snap;
   try {
-    snap = await (await fetch("/api/snapshot")).json();
+    const res = await fetch("/api/snapshot");
+    // A reverse proxy in front of a stopped Moonshine answers with its own HTML error page.
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    snap = await res.json();
   } catch (e) {
-    shown = null;
-    show(`<p class="err">The control panel did not answer (${esc(e.message)}). It tries again.</p>`);
+    console.warn("Moonshine did not answer:", e);
+    if (shown === OFFLINE) return;
+    shown = OFFLINE;
+    show(`<div class="play-offline" role="status">
+      <span class="play-wait"><i></i>Waiting for Moonshine…</span>
+      <p class="muted">Moonshine does not answer. Check that it runs. This page connects again when it starts.</p>
+    </div>`);
     return;
   }
   const state = JSON.stringify([snap.server?.browser_streaming, snap.session && [snap.session.application, snap.session.device, snap.session.phase, snap.session.browser_rejoin, snap.session.width, snap.session.height, snap.session.fps], (snap.library || []).map(a => a.id), message]);

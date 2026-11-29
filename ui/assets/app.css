@@ -286,6 +286,12 @@ a.btn { text-decoration: none; }
 .field textarea { font-family: var(--font-mono); font-size: 12.5px; resize: vertical; min-height: 60px; }
 .sheet-actions { display: flex; justify-content: end; gap: 8px; flex-wrap: wrap; }
 .err { color: var(--bad); font-size: 12.5px; }
+.play-offline { display: grid; justify-items: start; gap: 10px; }
+.play-offline .muted { margin: 0; }
+.play-wait { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border-radius: 99px; background: var(--warn-soft); color: var(--warn); font-size: 12.5px; font-weight: 600; }
+.play-wait i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: play-wait 1.6s ease-in-out infinite; }
+@keyframes play-wait { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .play-wait i { animation: none; } }
 
 /* Settings */
 .settings { display: grid; gap: 16px; }
