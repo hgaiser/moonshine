@@ -1747,8 +1747,10 @@ impl Backend for UiBackend {
 				let config = self.current();
 				let gpu = self.gpu.clone();
 				tokio::spawn(async move {
-					let report =
-						tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config), &gpu)).await;
+					let report = tokio::task::spawn_blocking(move || {
+						healthcheck::run_healthcheck(Some(&config), &gpu, healthcheck::PortCheck::Skip)
+					})
+					.await;
 					let mut health = health.lock().unwrap_or_else(PoisonError::into_inner);
 					match report {
 						Ok(report) => *health = health_info(&report),

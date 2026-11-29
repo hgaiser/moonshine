@@ -79,9 +79,11 @@ async fn run() -> Result<(), ()> {
 
 	// Standalone healthcheck subcommand — run checks and exit.
 	if let Some(Command::Healthcheck) = args.command {
-		let report = tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config), &gpu))
-			.await
-			.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
+		let report = tokio::task::spawn_blocking(move || {
+			healthcheck::run_healthcheck(Some(&config), &gpu, healthcheck::PortCheck::Probe)
+		})
+		.await
+		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
 		healthcheck::print_health_report(&report);
 		std::process::exit(if report.all_fatal_passed { 0 } else { 1 });
 	}
@@ -116,7 +118,7 @@ async fn run() -> Result<(), ()> {
 		let report = tokio::task::spawn_blocking({
 			let cfg = config.clone();
 			let gpu = gpu.clone();
-			move || healthcheck::run_healthcheck(Some(&cfg), &gpu)
+			move || healthcheck::run_healthcheck(Some(&cfg), &gpu, healthcheck::PortCheck::Probe)
 		})
 		.await
 		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;

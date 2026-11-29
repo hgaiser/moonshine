@@ -257,9 +257,18 @@ fn run_gpu_checks(report: &mut HealthReport, gpu_config: &Option<String>, gpu: &
 	}
 }
 
+/// Whether the port check binds the configured ports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PortCheck {
+	/// Bind each port to find conflicts. Use this before the server listens.
+	Probe,
+	/// Do not bind. Use this while the server runs: it holds the ports itself.
+	Skip,
+}
+
 /// Run all checks. The GPU probes use `gpu`'s Vulkan objects, the ones the
 /// sessions use.
-pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthReport {
+pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortCheck) -> HealthReport {
 	let started = Instant::now();
 
 	let gpu_config = config.map(|c| c.compositor.gpu.clone()).unwrap_or(None);
@@ -288,7 +297,10 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 	// --- Ports (requires config) ---
 
 	if let Some(config) = config {
-		check_ports(&mut report, config);
+		match ports {
+			PortCheck::Probe => check_ports(&mut report, config),
+			PortCheck::Skip => report_ports_in_use(&mut report, config),
+		}
 	}
 
 	check_uinput(&mut report);
@@ -1016,6 +1028,21 @@ fn check_kcmp(report: &mut HealthReport) {
 // ---------------------------------------------------------------------------
 // Ports
 // ---------------------------------------------------------------------------
+
+/// Report the configured ports as held by the running server. Binding them
+/// again would always fail.
+fn report_ports_in_use(report: &mut HealthReport, config: &Config) {
+	let message = format!(
+		"Moonshine is listening: HTTP({}), HTTPS({}), RTSP({}), Video UDP({}), Audio UDP({}), Control UDP({})",
+		config.webserver.port,
+		config.webserver.port_https,
+		config.stream.port,
+		config.stream.video.port,
+		config.stream.audio.port,
+		config.stream.control.port,
+	);
+	report.add_passed("Ports", message, 0);
+}
 
 fn check_ports(report: &mut HealthReport, config: &Config) {
 	let start = Instant::now();
