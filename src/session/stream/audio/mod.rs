@@ -17,6 +17,8 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 use self::encoder::AudioEncoder;
+use self::microphone::Microphone;
+pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
 use self::pulse_server::PulseServer;
 
 /// Where the audio stream sends its packets.
@@ -36,9 +38,15 @@ pub(crate) struct AudioHandle {
 	sink: Arc<watch::Sender<AudioSink>>,
 	/// Set while the sink is a browser: the encoder then does not encrypt.
 	plain: Arc<AtomicBool>,
+	/// The microphone source, when it is on.
+	microphone: Option<MicrophoneHandle>,
 }
 
 impl AudioHandle {
+	pub fn microphone(&self) -> Option<&MicrophoneHandle> {
+		self.microphone.as_ref()
+	}
+
 	pub fn set_sink(&self, sink: AudioSink) {
 		self.plain
 			.store(matches!(sink, AudioSink::Browser(_)), Ordering::Relaxed);
@@ -55,7 +63,9 @@ const OPUS_PAYLOAD_TYPE: u8 = 97;
 mod buffer;
 mod encoder;
 mod log;
+mod microphone;
 mod pulse_server;
+mod record;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,11 +73,18 @@ mod pulse_server;
 pub struct AudioStreamConfig {
 	/// Port to use for streaming audio data.
 	pub port: u16,
+
+	/// Give the applications a microphone source. A browser stream sends the browser's microphone
+	/// to it while an application records; the browser asks for permission first.
+	pub microphone: bool,
 }
 
 impl Default for AudioStreamConfig {
 	fn default() -> Self {
-		Self { port: 48000 }
+		Self {
+			port: 48000,
+			microphone: true,
+		}
 	}
 }
 
@@ -323,6 +340,7 @@ pub(crate) struct AudioStream {
 	pulse_socket: UnixListener,
 	pub pulse_socket_path: PathBuf,
 	udp_socket: tokio::net::UdpSocket,
+	microphone: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -365,6 +383,7 @@ impl AudioStream {
 			pulse_socket,
 			pulse_socket_path,
 			udp_socket,
+			microphone: config.microphone,
 			stop,
 		})
 	}
@@ -387,9 +406,16 @@ impl AudioStream {
 		// Create packet channel and spawn handler — gated behind start.
 		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(10);
 		let (sink_tx, sink_rx) = watch::channel(AudioSink::GameStream);
+		let (microphone, microphone_handle) = if self.microphone {
+			let (microphone, handle) = Microphone::new();
+			(Some(microphone), Some(handle))
+		} else {
+			(None, None)
+		};
 		let handle = AudioHandle {
 			sink: Arc::new(sink_tx),
 			plain: Arc::new(AtomicBool::new(false)),
+			microphone: microphone_handle,
 		};
 		spawn_handle_audio_packets(packet_rx, self.udp_socket, start.waiter(), self.stop.clone(), sink_rx);
 
@@ -400,11 +426,11 @@ impl AudioStream {
 		// Spawn PulseServer immediately (no gating — it just mixes audio, no network impact).
 		PulseServer::spawn(
 			self.pulse_socket,
-			self.pulse_socket_path.clone(),
 			context.audio_config.channels,
 			context.packet_duration_ms,
 			frame_tx,
 			frame_recycle_rx,
+			microphone,
 			self.stop.clone(),
 		)
 		.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?;

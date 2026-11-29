@@ -4,9 +4,12 @@ use std::time;
 use pulseaudio::protocol::{self as pulse, ClientInfoList};
 
 use crate::session::stream::audio::buffer::PlaybackBuffer;
+use crate::session::stream::audio::microphone::MICROPHONE_RATE;
 use crate::session::stream::audio::pulse_server::{
-	Client, ClientWriter, Error, PlaybackStream, SINK_NAME, ServerState, StreamState, pop_missing,
+	Client, ClientWriter, Error, PlaybackStream, RecordStream, SINK_NAME, SOURCE_INDEX, SOURCE_NAME, ServerState,
+	StreamState, microphone_spec, pop_missing,
 };
+use crate::session::stream::audio::record::RecordBuffer;
 use crate::session::stream::audio::{AudioChannels, log};
 
 pub(super) fn handle_command(
@@ -85,13 +88,108 @@ pub(super) fn handle_command(
 			write_reply(client, seq, &server.sinks, client.protocol_version)?;
 			Ok(())
 		},
-		pulse::Command::GetSourceInfo(_) => {
-			pulse::write_error(
-				&mut ClientWriter(&mut client.outgoing),
-				seq,
-				&pulse::PulseError::NoEntity,
-			)?;
+		pulse::Command::GetSourceInfo(params) => {
+			if server.microphone && is_microphone(params.index, params.name.as_deref()) {
+				let info = server.source_info(client_records(client));
+				write_reply(client, seq, &info, client.protocol_version)?;
+			} else {
+				write_error(client, seq, pulse::PulseError::NoEntity)?;
+			}
 			Ok(())
+		},
+		pulse::Command::LookupSource(name) => {
+			if server.microphone && is_microphone(None, Some(&name)) {
+				write_reply(client, seq, &pulse::LookupReply(SOURCE_INDEX), client.protocol_version)?;
+			} else {
+				write_error(client, seq, pulse::PulseError::NoEntity)?;
+			}
+			Ok(())
+		},
+		pulse::Command::CreateRecordStream(params) => create_record_stream(client, server, seq, params),
+		pulse::Command::DeleteRecordStream(channel) => {
+			if let Some(stream) = client.record_streams.remove(&channel) {
+				client.log_record_stream_closed(channel, &stream, "deleted by client");
+			}
+			ack(client, seq)
+		},
+		pulse::Command::CorkRecordStream(params) => {
+			if let Some(stream) = client.record_streams.get_mut(&params.channel) {
+				stream.corked = params.cork;
+			}
+			ack(client, seq)
+		},
+		pulse::Command::FlushRecordStream(channel) => {
+			if let Some(stream) = client.record_streams.get_mut(&channel) {
+				stream.buffer.clear();
+			}
+			ack(client, seq)
+		},
+		pulse::Command::GetRecordLatency(pulse::LatencyParams { channel, now }) => {
+			if let Some(stream) = client.record_streams.get(&channel) {
+				let reply = pulse::RecordLatency {
+					sink_usec: 0,
+					source_usec: 1_000_000 / server.clock_rate_hz as u64,
+					playing: !stream.corked,
+					local_time: now,
+					remote_time: time::SystemTime::now(),
+					write_offset: (stream.sent_bytes + stream.buffer.len() as u64) as i64,
+					read_offset: stream.sent_bytes as i64,
+				};
+				write_reply(client, seq, &reply, client.protocol_version)?;
+			} else {
+				write_error(client, seq, pulse::PulseError::NoEntity)?;
+			}
+			Ok(())
+		},
+		pulse::Command::SetRecordStreamBufferAttr(params) => {
+			if let Some(stream) = client.record_streams.get_mut(&params.index) {
+				stream.buffer_attr = params.buffer_attr;
+				configure_record_buffer(&mut stream.buffer_attr, &stream.buffer.spec(), server.tick_frames);
+				let buffer_attr = stream.buffer_attr;
+				write_reply(
+					client,
+					seq,
+					&pulse::SetRecordStreamBufferAttrReply {
+						buffer_attr,
+						configured_source_latency: 1_000_000 / server.clock_rate_hz as u64,
+					},
+					client.protocol_version,
+				)?;
+			} else {
+				write_error(client, seq, pulse::PulseError::NoEntity)?;
+			}
+			Ok(())
+		},
+		pulse::Command::UpdateRecordStreamProplist(_)
+		| pulse::Command::RemoveRecordStreamProplist(_)
+		| pulse::Command::SetRecordStreamName(_) => ack(client, seq),
+		pulse::Command::SetSourceVolume(params) => {
+			if server.microphone && is_microphone(params.device_index, params.device_name.as_deref()) {
+				server.source_volume = average_linear(&params.volume);
+			}
+			ack(client, seq)
+		},
+		pulse::Command::SetSourceMute(params) => {
+			if server.microphone && is_microphone(params.device_index, params.device_name.as_deref()) {
+				server.source_muted = params.mute;
+			}
+			ack(client, seq)
+		},
+		pulse::Command::SetSourceOutputVolume(params) => {
+			for stream in client.record_streams.values_mut() {
+				if stream.stream_index == params.index {
+					stream.volume = average_linear(&params.volume);
+				}
+			}
+			ack(client, seq)
+		},
+		pulse::Command::SetSourceOutputMute(params) => {
+			for stream in client.record_streams.values_mut() {
+				if stream.stream_index == params.index {
+					stream.muted = params.mute;
+				}
+			}
+			ack(client, seq)
 		},
 		pulse::Command::GetSourceOutputInfoList => {
 			let reply: pulse::SourceOutputInfoList = Vec::new();
@@ -99,7 +197,11 @@ pub(super) fn handle_command(
 			Ok(())
 		},
 		pulse::Command::GetSourceInfoList => {
-			let reply: pulse::SourceInfoList = Vec::new();
+			let reply: pulse::SourceInfoList = if server.microphone {
+				vec![server.source_info(client_records(client))]
+			} else {
+				Vec::new()
+			};
 			write_reply(client, seq, &reply, client.protocol_version)?;
 			Ok(())
 		},
@@ -496,6 +598,184 @@ pub(super) fn handle_command(
 	}
 }
 
+fn create_record_stream(
+	client: &mut Client,
+	server: &mut ServerState,
+	seq: u32,
+	params: pulse::RecordStreamParams,
+) -> Result<(), Error> {
+	if !server.microphone {
+		tracing::info!("An application wants to record, but the microphone is off ([stream.audio] microphone).");
+		return write_error(client, seq, pulse::PulseError::NoEntity);
+	}
+	let monitor = params
+		.source_name
+		.as_deref()
+		.and_then(|name| name.to_str().ok())
+		.is_some_and(|name| name.ends_with(".monitor") || name == "@DEFAULT_MONITOR@");
+	if monitor || params.direct_on_input_index.is_some() {
+		// Only the microphone exists: no app can record what the session plays. Such a request
+		// must not open the client's microphone.
+		tracing::info!(
+			"Rejected a record stream of the session's playback (source {:?}, sink input {:?}).",
+			params.source_name,
+			params.direct_on_input_index
+		);
+		return write_error(client, seq, pulse::PulseError::NoEntity);
+	}
+
+	let mut spec = params.sample_spec;
+	if spec.format == pulse::SampleFormat::Invalid
+		&& let Some(format) = params.formats.iter().find_map(|f| sample_spec_from_format(f).ok())
+	{
+		spec = format;
+	}
+	let source = microphone_spec();
+	if params.flags.fix_format {
+		spec.format = source.format;
+	}
+	if params.flags.fix_rate {
+		spec.sample_rate = source.sample_rate;
+	}
+	let channel_map = if params.flags.fix_channels || params.channel_map.num_channels() != spec.channels {
+		if !params.flags.fix_channels && spec.channels != 1 {
+			// An app that gives no usable map for its channels: copy the microphone into all.
+			let mut map = pulse::ChannelMap::empty();
+			for _ in 0..spec.channels {
+				map.push(pulse::ChannelPosition::Mono);
+			}
+			map
+		} else {
+			spec.channels = 1;
+			pulse::ChannelMap::mono()
+		}
+	} else {
+		params.channel_map
+	};
+
+	if !is_supported_format(spec.format) {
+		tracing::warn!(
+			"Rejected a record stream with the unsupported sample format {:?}.",
+			spec.format
+		);
+		return write_error(client, seq, pulse::PulseError::NotSupported);
+	}
+	let buffer = match RecordBuffer::new(spec, server.tick_frames) {
+		Ok(buffer) => buffer,
+		Err(e) => {
+			tracing::warn!("Rejected a record stream: {e}");
+			return write_error(client, seq, pulse::PulseError::NotSupported);
+		},
+	};
+
+	let mut buffer_attr = params.buffer_attr;
+	configure_record_buffer(&mut buffer_attr, &spec, server.tick_frames);
+
+	let channel = server.next_record_channel_index;
+	server.next_record_channel_index += 1;
+	let stream_index = server.next_stream_index;
+	server.next_stream_index += 1;
+
+	log::pulse_create_record_stream_cmd(
+		client.stream_owner(channel),
+		&params.props,
+		spec,
+		params.source_name.as_deref(),
+		params.flags,
+		buffer_attr,
+	);
+
+	let application = log::prop_string(&params.props, pulse::Prop::ApplicationName);
+	client.record_streams.insert(
+		channel,
+		RecordStream {
+			stream_index,
+			buffer_attr,
+			buffer,
+			corked: params.flags.start_corked,
+			volume: params.cvolume.as_ref().map(average_linear).unwrap_or(1.0),
+			muted: params.flags.start_muted == Some(true),
+			sent_bytes: 0,
+			application,
+			opened_at: time::Instant::now(),
+		},
+	);
+
+	let reply = pulse::CreateRecordStreamReply {
+		channel,
+		stream_index,
+		buffer_attr,
+		sample_spec: spec,
+		channel_map,
+		stream_latency: 1_000_000 / server.clock_rate_hz as u64,
+		sink_index: SOURCE_INDEX,
+		sink_name: Some(CString::new(SOURCE_NAME).unwrap()),
+		suspended: false,
+		format: pulse::FormatInfo {
+			encoding: pulse::FormatEncoding::Pcm,
+			props: pulse::Props::new(),
+		},
+	};
+	write_reply(client, seq, &reply, client.protocol_version)
+}
+
+/// Whether a source index or name (none: the default) names the microphone.
+fn is_microphone(index: Option<u32>, name: Option<&CStr>) -> bool {
+	match (index, name) {
+		(Some(index), _) => index == SOURCE_INDEX,
+		(None, None) => true,
+		(None, Some(name)) => name.to_bytes() == SOURCE_NAME.as_bytes() || name.to_bytes() == b"@DEFAULT_SOURCE@",
+	}
+}
+
+/// Whether one of the client's record streams records now.
+fn client_records(client: &Client) -> bool {
+	client.record_streams.values().any(|s| !s.corked)
+}
+
+/// Mirrors PulseAudio's record buffer defaults: the app gets audio in fragments of
+/// `fragment_size`, and at most `max_length` waits for it.
+fn configure_record_buffer(attr: &mut pulse::stream::BufferAttr, spec: &pulse::SampleSpec, tick_frames: usize) {
+	let frame_size = (spec.channels as usize * spec.format.bytes_per_sample()) as u32;
+	let len_10ms = frame_size * spec.sample_rate / 100;
+	// One clock tick of the stream: no fragment can come sooner.
+	let tick = (frame_size as u64 * tick_frames as u64 * spec.sample_rate as u64 / MICROPHONE_RATE as u64)
+		.max(frame_size as u64) as u32;
+
+	if attr.max_length == u32::MAX || attr.max_length == 0 {
+		attr.max_length = len_10ms * 200;
+	} else {
+		attr.max_length = attr.max_length.next_multiple_of(frame_size).min(len_10ms * 200);
+	}
+
+	if attr.fragment_size == u32::MAX || attr.fragment_size == 0 {
+		attr.fragment_size = len_10ms * 2;
+	}
+	attr.fragment_size = attr
+		.fragment_size
+		.next_multiple_of(frame_size)
+		.max(tick.next_multiple_of(frame_size))
+		.min(attr.max_length);
+}
+
+fn write_error(client: &mut Client, seq: u32, error: pulse::PulseError) -> Result<(), Error> {
+	pulse::write_error(&mut ClientWriter(&mut client.outgoing), seq, &error)?;
+	Ok(())
+}
+
+fn ack(client: &mut Client, seq: u32) -> Result<(), Error> {
+	pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
+	Ok(())
+}
+
+fn average_linear(volume: &pulse::ChannelVolume) -> f32 {
+	let channels = volume.channels();
+	if channels.is_empty() {
+		return 1.0;
+	}
+	channels.iter().map(|v| v.to_linear()).sum::<f32>() / channels.len() as f32
+}
+
 fn is_supported_format(format: pulse::SampleFormat) -> bool {
 	matches!(
 		format,
@@ -685,7 +965,7 @@ fn cvolume_to_linear(cv: &pulse::ChannelVolume, out_channels: AudioChannels) -> 
 		.collect()
 }
 
-fn linear_to_cvolume(vol: &[f32]) -> pulse::ChannelVolume {
+pub(super) fn linear_to_cvolume(vol: &[f32]) -> pulse::ChannelVolume {
 	let mut cv = pulse::ChannelVolume::empty();
 	for &v in vol {
 		cv.push(pulse::Volume::from_linear(v));

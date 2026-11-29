@@ -1,5 +1,6 @@
-// AudioWorklet for the browser stream: a ring buffer between the Opus decoder and the speakers.
-// It keeps the buffer near a small target, so audio stays in sync with the low-latency video:
+// AudioWorklets for the browser stream.
+//
+// stream-audio: a ring buffer between the Opus decoder and the speakers. It keeps the buffer near a small target, so audio stays in sync with the low-latency video:
 // when too much is buffered it drops the oldest samples, and when it runs empty it plays silence.
 "use strict";
 
@@ -55,3 +56,33 @@ class StreamAudio extends AudioWorkletProcessor {
 }
 
 registerProcessor("stream-audio", StreamAudio);
+
+// stream-mic: collects the microphone in blocks of `frames` samples (mono) for the Opus encoder.
+class StreamMic extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.frames = options.processorOptions.frames;
+    this.block = new Float32Array(this.frames);
+    this.filled = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0]?.[0];
+    if (!input) return true;
+    let offset = 0;
+    while (offset < input.length) {
+      const count = Math.min(input.length - offset, this.frames - this.filled);
+      this.block.set(input.subarray(offset, offset + count), this.filled);
+      this.filled += count;
+      offset += count;
+      if (this.filled === this.frames) {
+        this.port.postMessage(this.block, [this.block.buffer]);
+        this.block = new Float32Array(this.frames);
+        this.filled = 0;
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor("stream-mic", StreamMic);

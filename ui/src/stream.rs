@@ -16,6 +16,12 @@
 //! | 1 video | type u8, flags u8 (bit 0 key frame, bit 1 recovery frame), frame u32, block u8, blocks u8, shard index u8, data shards u8, parity shards u8, reserved u8, first data shard u16, frame length u32, timestamp u64 (µs), shard |
 //! | 2 audio | type u8, sequence u32, timestamp u64 (µs), Opus packet |
 //!
+//! Datagrams from the browser:
+//!
+//! | Type | Layout |
+//! |------|--------|
+//! | 3 microphone | type u8, sequence u32, Opus packet (mono) |
+//!
 //! A video frame is cut into shards of one size (the last one padded with zeros), in blocks of
 //! at most 255 shards. Each block has its data shards (index `0..data`), then its Reed-Solomon
 //! parity shards (index `data..data + parity`), as `fec-rs` (Moonlight's code) makes them. A block
@@ -37,6 +43,7 @@
 //! | server | 3 ended | the reason, UTF-8 |
 //! | server | 4 pong | the browser time f64 from the ping, server time u64 (µs) |
 //! | server | 5 error | what went wrong, UTF-8 |
+//! | server | 6 microphone | 1 when an application records, 0 when none does (u8); then the application's name, UTF-8. The browser opens its microphone only while one records. Sent at the start and on each change |
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -137,6 +144,8 @@ pub enum ClientEvent {
 	RequestKeyFrame,
 	/// The frames from `first` were lost; `last` is the newest frame the browser saw.
 	InvalidateReferenceFrames { first: u32, last: u32 },
+	/// An Opus packet from the browser's microphone, with its sequence number.
+	Microphone { sequence: u32, data: Vec<u8> },
 	/// Stop the session.
 	Stop,
 }
@@ -148,6 +157,8 @@ pub enum ServerEvent {
 	Feedback(Vec<u8>),
 	/// The stream ended, with the reason.
 	Ended(String),
+	/// The name of an application that records from the microphone, or `None` when none does.
+	Microphone(Option<String>),
 }
 
 /// A stream of items from the backend.
@@ -196,6 +207,7 @@ const MAX_BLOCK_SHARDS: usize = 255;
 
 const DATAGRAM_VIDEO: u8 = 1;
 const DATAGRAM_AUDIO: u8 = 2;
+const DATAGRAM_MICROPHONE: u8 = 3;
 
 const CLIENT_START: u8 = 1;
 const CLIENT_INPUT: u8 = 2;
@@ -209,6 +221,7 @@ const SERVER_FEEDBACK: u8 = 2;
 const SERVER_ENDED: u8 = 3;
 const SERVER_PONG: u8 = 4;
 const SERVER_ERROR: u8 = 5;
+const SERVER_MICROPHONE: u8 = 6;
 
 /// What the page needs to open WebTransport.
 #[derive(Debug, Serialize)]
@@ -615,6 +628,13 @@ async fn run(
 						break;
 					}
 				},
+				Some(ServerEvent::Microphone(application)) => {
+					let mut payload = vec![u8::from(application.is_some())];
+					payload.extend_from_slice(application.unwrap_or_default().as_bytes());
+					if write_message(&mut send, SERVER_MICROPHONE, &payload).await.is_err() {
+						break;
+					}
+				},
 				Some(ServerEvent::Ended(reason)) => {
 					let _ = write_message(&mut send, SERVER_ENDED, reason.as_bytes()).await;
 					let _ = send.finish().await;
@@ -629,6 +649,13 @@ async fn run(
 				payload.extend_from_slice(&webtransport.micros(Instant::now()).to_le_bytes());
 				if write_message(&mut send, SERVER_PONG, &payload).await.is_err() {
 					break;
+				}
+			},
+			datagram = connection.receive_datagram() => {
+				let Ok(datagram) = datagram else { break };
+				if let Some(event) = microphone_packet(&datagram) {
+					// Never wait here: the video and audio go out in this loop.
+					let _ = link.commands.try_send(event);
 				}
 			},
 			_ = &mut reader => break,
@@ -822,6 +849,22 @@ async fn read_commands(mut recv: RecvStream, commands: mpsc::Sender<ClientEvent>
 			break;
 		}
 	}
+}
+
+/// A microphone packet from a browser datagram.
+fn microphone_packet(datagram: &[u8]) -> Option<ClientEvent> {
+	let (&kind, rest) = datagram.split_first()?;
+	if kind != DATAGRAM_MICROPHONE {
+		return None;
+	}
+	let (sequence, data) = rest.split_first_chunk::<4>()?;
+	if data.is_empty() {
+		return None;
+	}
+	Some(ClientEvent::Microphone {
+		sequence: u32::from_le_bytes(*sequence),
+		data: data.to_vec(),
+	})
 }
 
 async fn read_message(recv: &mut RecvStream) -> Option<(u8, Vec<u8>)> {

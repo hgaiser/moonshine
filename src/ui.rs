@@ -214,6 +214,15 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::Restart,
 	),
 	setting(
+		"microphone",
+		&["stream", "audio", "microphone"],
+		GENERAL,
+		"Microphone",
+		"Applications can record from the microphone of a browser stream. The browser asks for permission when an application starts to record.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
 		"keyboard_layout",
 		&["compositor", "keyboard", "layout"],
 		INPUT,
@@ -1986,6 +1995,7 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 		let event = match events.recv().await? {
 			BrowserEvent::Feedback(packet) => ServerEvent::Feedback(packet),
 			BrowserEvent::Ended(reason) => ServerEvent::Ended(reason),
+			BrowserEvent::Microphone(application) => ServerEvent::Microphone(application),
 		};
 		Some((event, events))
 	});
@@ -2002,6 +2012,7 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 				ClientEvent::InvalidateReferenceFrames { first, last } => {
 					BrowserCommand::InvalidateReferenceFrames { first, last }
 				},
+				ClientEvent::Microphone { sequence, data } => BrowserCommand::Microphone { sequence, data },
 				ClientEvent::Stop => BrowserCommand::Stop,
 			};
 			if commands.send(command).await.is_err() {

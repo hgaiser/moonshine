@@ -1,7 +1,8 @@
 // The browser stream: a Moonshine client in the control panel.
 //
 // WebTransport carries the stream (see ui/src/stream.rs for the protocol): video and audio as
-// datagrams, control messages and input on one bidirectional stream. WebCodecs decodes the video
+// datagrams, control messages and input on one bidirectional stream. While an application in the
+// session records, the microphone goes to the server too (Opus, in datagrams). WebCodecs decodes the video
 // (shown in a <video> element, or drawn on a canvas) and the audio (played through an
 // AudioWorklet). Input goes to the server as Moonlight input packets, so the server handles it as
 // it handles Moonlight's.
@@ -12,8 +13,8 @@ import { FrameShards, parseVideoDatagram } from "/fec.js";
 import { OnScreenPad } from "/stream-pad.js";
 
 const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6 };
-const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5 };
-const DATAGRAM = { video: 1, audio: 2 };
+const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5, microphone: 6 };
+const DATAGRAM = { video: 1, audio: 2, microphone: 3 };
 
 // A frame that is still incomplete this long after a newer frame arrived is lost. The server sends
 // a frame's datagrams before the next frame's, so only reordering on the way delays them. Short,
@@ -27,6 +28,9 @@ const RECOVERY_TIMEOUT_MS = 250;
 const RECOVERY_ERROR_MS = 1000;
 // The audio buffer target.
 const AUDIO_TARGET_S = 0.03;
+// The microphone: Opus packets of 10 ms, with in-band FEC against lost packets.
+const MICROPHONE_PACKET_S = 0.01;
+const MICROPHONE_BITRATE = 32000;
 
 // Moonlight input packet types.
 const INPUT = {
@@ -583,6 +587,10 @@ class Player {
       const sent = new DataView(payload.buffer, payload.byteOffset).getFloat64(0, true);
       this.stats.rtt = performance.now() - sent;
     } else if (kind === SERVER.feedback) this.onFeedback(payload);
+    else if (kind === SERVER.microphone) {
+      if (payload[0] === 1) this.startMicrophone(new TextDecoder().decode(payload.subarray(1)));
+      else this.stopMicrophone();
+    }
   }
 
   async readDatagrams(reader) {
@@ -839,6 +847,103 @@ class Player {
     try {
       this.audioDecoder.decode(new EncodedAudioChunk({ type: "key", timestamp, data: d.subarray(13) }));
     } catch { /* A bad packet: skip it. */ }
+  }
+
+  // -- Microphone --
+
+  /// An application in the session records: open the microphone. The browser asks for
+  /// permission the first time.
+  async startMicrophone(application) {
+    if (this.closed || (this.mic && !this.mic.stopped)) return;
+    if (typeof AudioEncoder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      this.hint(`${application} wants to use the microphone, but this browser cannot send it.`);
+      return;
+    }
+    const mic = this.mic = { stopped: false, sequence: 0, timestamp: 0 };
+    try {
+      mic.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (mic.stopped || this.closed) return this.releaseMicrophone(mic);
+
+      // The stream's AudioContext runs at 48 kHz. A browser that cannot connect a microphone at
+      // another rate to it (Firefox) gets an AudioContext of its own.
+      let context = this.audioContext, source;
+      try {
+        source = context.createMediaStreamSource(mic.stream);
+      } catch {
+        context = mic.context = new AudioContext({ latencyHint: "interactive" });
+        source = context.createMediaStreamSource(mic.stream);
+      }
+      if (context.state === "suspended") context.resume().catch(() => {});
+      // Adds the module again only on a new AudioContext; the stream's has it already.
+      if (context !== this.audioContext || !this.audioNode) await context.audioWorklet.addModule("/stream-audio.js");
+
+      const config = {
+        codec: "opus", sampleRate: context.sampleRate, numberOfChannels: 1, bitrate: MICROPHONE_BITRATE,
+        opus: { frameDuration: MICROPHONE_PACKET_S * 1e6, useinbandfec: true, packetlossperc: 10 },
+      };
+      if (!(await AudioEncoder.isConfigSupported(config)).supported) {
+        throw new Error(`this browser cannot encode the microphone (${context.sampleRate} Hz) as Opus`);
+      }
+      if (mic.stopped || this.closed) return this.releaseMicrophone(mic);
+      mic.encoder = new AudioEncoder({
+        output: chunk => this.sendMicrophone(mic, chunk),
+        error: e => { this.hint(`The microphone encoder failed: ${e.message}`); this.stopMicrophone(); },
+      });
+      mic.encoder.configure(config);
+
+      mic.source = source;
+      mic.node = new AudioWorkletNode(context, "stream-mic", {
+        numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: "explicit",
+        processorOptions: { frames: Math.round(context.sampleRate * MICROPHONE_PACKET_S) },
+      });
+      mic.node.port.onmessage = e => this.encodeMicrophone(mic, context.sampleRate, e.data);
+      // A node runs only when it leads to the speakers: a silent gain node takes its output.
+      mic.sink = new GainNode(context, { gain: 0 });
+      source.connect(mic.node).connect(mic.sink).connect(context.destination);
+    } catch (e) {
+      this.releaseMicrophone(mic);
+      if (this.mic === mic) this.mic = null;
+      this.hint(`${application} wants to use the microphone, but it did not open: ${e.message}`);
+    }
+  }
+
+  encodeMicrophone(mic, sampleRate, samples) {
+    if (mic.stopped || mic.encoder?.state !== "configured") return;
+    const data = new AudioData({
+      format: "f32", sampleRate, numberOfFrames: samples.length, numberOfChannels: 1, timestamp: mic.timestamp, data: samples,
+    });
+    mic.timestamp += samples.length * 1e6 / sampleRate;
+    try { mic.encoder.encode(data); } catch { /* Closed meanwhile. */ }
+    data.close();
+  }
+
+  sendMicrophone(mic, chunk) {
+    if (mic.stopped || this.closed || !this.transport) return;
+    const datagram = new Uint8Array(5 + chunk.byteLength);
+    datagram[0] = DATAGRAM.microphone;
+    new DataView(datagram.buffer).setUint32(1, mic.sequence, true);
+    mic.sequence = (mic.sequence + 1) >>> 0;
+    chunk.copyTo(datagram.subarray(5));
+    this.datagramWriter ??= this.transport.datagrams.writable.getWriter();
+    this.datagramWriter.write(datagram).catch(() => {});
+  }
+
+  /// No application records any more: close the microphone, so the browser shows that it is off.
+  stopMicrophone() {
+    if (!this.mic) return;
+    this.releaseMicrophone(this.mic);
+    this.mic = null;
+  }
+
+  releaseMicrophone(mic) {
+    mic.stopped = true;
+    for (const track of mic.stream?.getTracks() || []) track.stop();
+    try { mic.source?.disconnect(); mic.node?.disconnect(); mic.sink?.disconnect(); } catch { /* Disconnected already. */ }
+    if (mic.node) mic.node.port.onmessage = null;
+    try { if (mic.encoder?.state !== "closed") mic.encoder?.close(); } catch { /* Closed already. */ }
+    mic.context?.close().catch(() => {});
   }
 
   // -- Input --
@@ -1260,6 +1365,7 @@ class Player {
     try { this.decoder?.close(); } catch { /* Closed already. */ }
     try { this.renderer?.close(); } catch { /* Closed already. */ }
     try { this.audioDecoder?.close(); } catch { /* Closed already. */ }
+    this.stopMicrophone();
     this.audioContext?.close().catch(() => {});
     if (document.pointerLockElement) document.exitPointerLock();
     navigator.keyboard?.unlock?.();

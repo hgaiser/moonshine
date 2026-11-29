@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::audio::{AudioSink, OpusStreamConfig};
+use crate::session::stream::audio::{AudioSink, MicrophonePacket, OpusStreamConfig};
 use crate::session::stream::video::{EncodedFrame, VideoFormat, VideoSink};
 use crate::session::{ActiveSession, SessionControls};
 
@@ -31,6 +31,8 @@ pub enum BrowserCommand {
 	/// The browser lost the frames from `first` (it saw frames up to `last`) and needs a
 	/// frame that does not refer to them.
 	InvalidateReferenceFrames { first: u32, last: u32 },
+	/// An Opus packet from the browser's microphone (mono, 48 kHz), with its sequence number.
+	Microphone { sequence: u32, data: Vec<u8> },
 	/// The user stopped the session.
 	Stop,
 }
@@ -42,6 +44,9 @@ pub enum BrowserEvent {
 	Feedback(Vec<u8>),
 	/// The stream ended. Holds the reason, for the user.
 	Ended(String),
+	/// Whether an application records from the microphone: its name, or `None` when none does.
+	/// Sent when the browser attaches, and on each change.
+	Microphone(Option<String>),
 }
 
 /// A browser's stream of a session.
@@ -198,6 +203,13 @@ async fn run_browser_client(
 ) {
 	let (feedback_tx, mut feedback_rx) = mpsc::channel(16);
 	let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+	let microphone = controls.audio.microphone().cloned();
+	let mut microphone_wanted = microphone.as_ref().map(|microphone| {
+		// The browser learns the current state at once: an application can record already.
+		let mut wanted = microphone.wanted();
+		wanted.mark_changed();
+		wanted
+	});
 
 	loop {
 		tokio::select! {
@@ -222,6 +234,11 @@ async fn run_browser_client(
 				Some(BrowserCommand::InvalidateReferenceFrames { first, last }) => {
 					controls.video.invalidate_reference_frames(first, last)
 				},
+				Some(BrowserCommand::Microphone { sequence, data }) => {
+					if let Some(microphone) = &microphone {
+						microphone.send(MicrophonePacket { sequence, data });
+					}
+				},
 				Some(BrowserCommand::Stop) => {
 					tracing::info!("The browser stopped the session.");
 					let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
@@ -231,6 +248,10 @@ async fn run_browser_client(
 			},
 			Some(feedback) = feedback_rx.recv() => {
 				let _ = events.try_send(BrowserEvent::Feedback(feedback.as_packet()));
+			},
+			Some(wanted) = microphone_changed(&mut microphone_wanted) => {
+				// A state, not a notice: wait for room rather than lose it.
+				let _ = events.send(BrowserEvent::Microphone(wanted)).await;
 			},
 		}
 	}
@@ -243,4 +264,15 @@ async fn run_browser_client(
 		controls.audio.set_sink(AudioSink::GameStream);
 		controls.video.set_sink(VideoSink::GameStream);
 	}
+}
+
+/// The next microphone state, or never when the session has no microphone (or the pulse server
+/// stopped).
+async fn microphone_changed(wanted: &mut Option<watch::Receiver<Option<String>>>) -> Option<Option<String>> {
+	if let Some(receiver) = wanted
+		&& receiver.changed().await.is_ok()
+	{
+		return Some(receiver.borrow_and_update().clone());
+	}
+	std::future::pending().await
 }

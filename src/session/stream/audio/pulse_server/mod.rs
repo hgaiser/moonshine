@@ -3,7 +3,6 @@ mod commands;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
 use std::time;
 
 use async_shutdown::ShutdownManager;
@@ -12,6 +11,8 @@ use mio::net::UnixListener;
 use pulseaudio::protocol::{self as pulse};
 
 use super::buffer::PlaybackBuffer;
+use super::microphone::{MICROPHONE_RATE, Microphone};
+use super::record::RecordBuffer;
 use super::{AudioChannels, SINK_SAMPLE_RATE, SinkSpec, log};
 use crate::session::manager::SessionShutdownReason;
 
@@ -30,6 +31,12 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 pub(crate) const DEFAULT_CLOCK_RATE_HZ: u32 = 200;
 
 const SINK_NAME: &str = "moonshine";
+
+/// The source that plays the client's microphone.
+const SOURCE_NAME: &str = "moonshine-microphone";
+
+/// The source's index (sources and sinks are numbered apart).
+const SOURCE_INDEX: u32 = 1;
 
 /// Pre-allocated zero-volume slice for muted streams (up to 8 channels).
 const ZERO_VOL: [f32; 8] = [0.0; 8];
@@ -74,6 +81,21 @@ struct PlaybackStream {
 	opened_at: time::Instant,
 }
 
+/// An app's record stream from the microphone source.
+struct RecordStream {
+	stream_index: u32,
+	buffer_attr: pulse::stream::BufferAttr,
+	buffer: RecordBuffer,
+	corked: bool,
+	volume: f32,
+	muted: bool,
+	/// Bytes sent to the app.
+	sent_bytes: u64,
+	/// The app's name, for the client.
+	application: Option<String>,
+	opened_at: time::Instant,
+}
+
 struct Client {
 	id: u32,
 	socket: mio::net::UnixStream,
@@ -83,6 +105,7 @@ struct Client {
 	outgoing: BytesMut,
 	writable_registered: bool,
 	playback_streams: BTreeMap<u32, PlaybackStream>,
+	record_streams: BTreeMap<u32, RecordStream>,
 }
 
 /// Outcome of attempting to flush a client's outgoing buffer.
@@ -111,6 +134,16 @@ impl Client {
 			stream.buffer.stream_spec(),
 			stream.opened_at.elapsed(),
 			stream.played_bytes,
+		);
+	}
+
+	fn log_record_stream_closed(&self, channel: u32, stream: &RecordStream, reason: &str) {
+		log::pulse_record_stream_closed(
+			self.stream_owner(channel),
+			reason,
+			stream.buffer.spec(),
+			stream.opened_at.elapsed(),
+			stream.sent_bytes,
 		);
 	}
 
@@ -159,6 +192,60 @@ struct ServerState {
 	sink_volume: Vec<f32>,
 	sink_muted: bool,
 	sink_spec: SinkSpec,
+	/// Whether the microphone source exists.
+	microphone: bool,
+	next_record_channel_index: u32,
+	source_volume: f32,
+	source_muted: bool,
+	/// Frames per clock tick, at the sink's and the microphone's rate.
+	tick_frames: usize,
+}
+
+impl ServerState {
+	/// The microphone source, as PulseAudio describes it.
+	fn source_info(&self, running: bool) -> pulse::SourceInfo {
+		let mut format_props = pulse::Props::new();
+		format_props.set(pulse::Prop::FormatChannels, c"1");
+		format_props.set(pulse::Prop::FormatChannelMap, c"mono");
+		format_props.set(pulse::Prop::FormatSampleFormat, c"float32le");
+		format_props.set(
+			pulse::Prop::FormatRate,
+			std::ffi::CString::new(MICROPHONE_RATE.to_string()).unwrap(),
+		);
+		pulse::SourceInfo {
+			index: SOURCE_INDEX,
+			name: std::ffi::CString::new(SOURCE_NAME).unwrap(),
+			description: Some(std::ffi::CString::new("Moonshine client microphone").unwrap()),
+			state: if running {
+				pulse::SourceState::Running
+			} else {
+				pulse::SourceState::Idle
+			},
+			sample_spec: microphone_spec(),
+			channel_map: pulse::ChannelMap::mono(),
+			cvolume: commands::linear_to_cvolume(&[self.source_volume]),
+			base_volume: pulse::Volume::NORM,
+			muted: self.source_muted,
+			flags: pulse::SourceFlags::DECIBEL_VOLUME,
+			// No ports: the `pulseaudio` crate writes a source's ports without the fields of
+			// protocol version 34 (availability group, type), which breaks clients.
+			ports: Vec::new(),
+			formats: vec![pulse::FormatInfo {
+				encoding: pulse::FormatEncoding::Pcm,
+				props: format_props,
+			}],
+			..Default::default()
+		}
+	}
+}
+
+/// What the microphone source produces.
+fn microphone_spec() -> pulse::SampleSpec {
+	pulse::SampleSpec {
+		format: pulse::SampleFormat::Float32Le,
+		channels: 1,
+		sample_rate: MICROPHONE_RATE,
+	}
 }
 
 pub(crate) struct PulseServer {
@@ -172,6 +259,10 @@ pub(crate) struct PulseServer {
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
+
+	microphone: Option<Microphone>,
+	/// One clock tick of microphone samples.
+	microphone_samples: Vec<f32>,
 
 	epoch: time::Instant,
 }
@@ -201,11 +292,11 @@ fn pop_missing(missing: &mut i64, requested: &mut usize, min_req: usize, in_preb
 impl PulseServer {
 	pub fn spawn(
 		listener: std::os::unix::net::UnixListener,
-		_socket_path: PathBuf,
 		sink_channels: AudioChannels,
 		packet_duration_ms: u32,
 		frame_tx: crossbeam_channel::Sender<AudioFrame>,
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
+		microphone: Option<Microphone>,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<(), Error> {
 		listener.set_nonblocking(true)?;
@@ -246,7 +337,9 @@ impl PulseServer {
 			server_version: Some(std::ffi::CString::new(env!("CARGO_PKG_VERSION")).unwrap()),
 			host_name: Some(std::ffi::CString::new("moonshine").unwrap()),
 			default_sink_name: Some(sink_name.clone()),
-			default_source_name: Some(std::ffi::CString::new("").unwrap()),
+			default_source_name: Some(
+				std::ffi::CString::new(if microphone.is_some() { SOURCE_NAME } else { "" }).unwrap(),
+			),
 			sample_spec: sink_spec.as_pulse_spec(),
 			channel_map: sink_channels.map(),
 			..Default::default()
@@ -290,7 +383,14 @@ impl PulseServer {
 				sink_volume: vec![1.0; sink_channels as usize],
 				sink_muted: false,
 				sink_spec,
+				microphone: microphone.is_some(),
+				next_record_channel_index: 0,
+				source_volume: 1.0,
+				source_muted: false,
+				tick_frames: (sink_spec.sample_rate / clock_rate_hz) as usize,
 			},
+			microphone_samples: vec![0.0; (MICROPHONE_RATE / clock_rate_hz) as usize],
+			microphone,
 			epoch: time::Instant::now(),
 		};
 
@@ -370,6 +470,7 @@ impl PulseServer {
 								outgoing: BytesMut::new(),
 								writable_registered: false,
 								playback_streams: BTreeMap::new(),
+								record_streams: BTreeMap::new(),
 							},
 						);
 					},
@@ -469,8 +570,23 @@ impl PulseServer {
 		if result.is_ok() {
 			self.flush_client(client_token);
 		}
+		self.update_microphone_wanted();
 
 		result
+	}
+
+	/// Tell the client whether an app records: one has a record stream that is not corked.
+	fn update_microphone_wanted(&mut self) {
+		let Some(microphone) = &mut self.microphone else { return };
+		let recording = self.clients.values().find_map(|client| {
+			client.record_streams.values().find(|s| !s.corked).map(|s| {
+				s.application
+					.clone()
+					.or_else(|| client_application(client))
+					.unwrap_or_else(|| "An application".to_string())
+			})
+		});
+		microphone.set_wanted(recording);
 	}
 
 	/// Flush a client's pending outgoing data, managing `WRITABLE` interest and
@@ -529,8 +645,12 @@ impl PulseServer {
 			for (channel, stream) in &client.playback_streams {
 				client.log_stream_closed(*channel, stream, "client disconnected");
 			}
+			for (channel, stream) in &client.record_streams {
+				client.log_record_stream_closed(*channel, stream, "client disconnected");
+			}
 			let _ = self.poll.registry().deregister(&mut client.socket);
 		}
+		self.update_microphone_wanted();
 	}
 
 	fn clock_tick(&mut self) -> Result<(), Error> {
@@ -653,6 +773,8 @@ impl PulseServer {
 			}
 		}
 
+		self.record_tick()?;
+
 		// Flush pending output for all clients. WouldBlock is handled gracefully
 		// (buffered + WRITABLE interest); a stuck client is dropped, never the
 		// whole server.
@@ -682,5 +804,162 @@ impl PulseServer {
 		}
 
 		Ok(())
+	}
+
+	/// Give one clock tick of the microphone to the record streams, in fragments of the size that
+	/// each app asked for.
+	fn record_tick(&mut self) -> Result<(), Error> {
+		let Some(microphone) = &mut self.microphone else {
+			return Ok(());
+		};
+		microphone.read(&mut self.microphone_samples);
+
+		let source_gain = if self.server_state.source_muted {
+			0.0
+		} else {
+			self.server_state.source_volume
+		};
+		for client in self.clients.values_mut() {
+			for (channel, stream) in client.record_streams.iter_mut() {
+				if stream.corked {
+					continue;
+				}
+				let gain = if stream.muted { 0.0 } else { source_gain * stream.volume };
+				stream.buffer.push(&self.microphone_samples, gain);
+				let fragment = stream.buffer_attr.fragment_size as usize;
+				while stream.buffer.len() >= fragment {
+					let chunk = stream.buffer.take(fragment);
+					pulse::write_memblock(&mut ClientWriter(&mut client.outgoing), *channel, &chunk, 0)?;
+					stream.sent_bytes += chunk.len() as u64;
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+/// The name that a client gave itself.
+fn client_application(client: &Client) -> Option<String> {
+	log::prop_string(client.props.as_ref()?, pulse::Prop::ApplicationName)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::process::Command;
+	use std::time::Duration;
+
+	use super::*;
+	use crate::session::stream::audio::microphone::MicrophonePacket;
+
+	/// A real PulseAudio client records the microphone: `parecord` (skipped when it is not
+	/// installed) records a tone that arrives as Opus packets, and the client learns that an
+	/// application records while it does.
+	#[test]
+	fn parecord_records_the_microphone() {
+		if Command::new("parecord").arg("--version").output().is_err() {
+			eprintln!("parecord is not installed; skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let socket = dir.path().join("native");
+		let output = dir.path().join("recording.raw");
+		let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+		let (frame_tx, _frame_rx) = crossbeam_channel::bounded(3);
+		let (_frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
+		let (microphone, handle) = Microphone::new();
+		let stop = ShutdownManager::new();
+		PulseServer::spawn(
+			listener,
+			AudioChannels::Stereo,
+			10,
+			frame_tx,
+			frame_recycle_rx,
+			Some(microphone),
+			stop.clone(),
+		)
+		.unwrap();
+
+		// The client: a 440 Hz tone, in packets of 10 ms.
+		let sender = handle.clone();
+		let feeding = std::thread::spawn(move || {
+			let mut encoder =
+				opus::Encoder::new(MICROPHONE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+			for sequence in 0..250u32 {
+				let pcm: Vec<f32> = (0..480)
+					.map(|n| {
+						let t = (sequence as usize * 480 + n) as f32 / MICROPHONE_RATE as f32;
+						0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+					})
+					.collect();
+				let data = encoder.encode_vec_float(&pcm, 1000).unwrap();
+				sender.send(MicrophonePacket { sequence, data });
+				std::thread::sleep(Duration::from_millis(10));
+			}
+		});
+
+		let pactl = |args: &[&str]| {
+			let output = Command::new("pactl")
+				.arg(format!("--server=unix:{}", socket.display()))
+				.args(args)
+				.output()
+				.unwrap();
+			String::from_utf8_lossy(&output.stdout).into_owned()
+		};
+		if Command::new("pactl").arg("--version").output().is_ok() {
+			assert!(pactl(&["info"]).contains(&format!("Default Source: {SOURCE_NAME}")));
+			assert!(pactl(&["list", "sources", "short"]).contains(SOURCE_NAME));
+		}
+
+		let wanted = handle.wanted();
+		assert_eq!(*wanted.borrow(), None);
+
+		// Recordings of the session's playback fail, and do not open the client's microphone.
+		for args in [
+			&["--device=@DEFAULT_MONITOR@"][..],
+			&["--device=moonshine.monitor"],
+			&["--monitor-stream=0"],
+		] {
+			let status = Command::new("parecord")
+				.arg(format!("--server=unix:{}", socket.display()))
+				.args(args)
+				.args(["--raw", "/dev/null"])
+				.stderr(std::process::Stdio::null())
+				.status()
+				.unwrap();
+			assert!(!status.success(), "parecord {args:?} recorded");
+			assert_eq!(*wanted.borrow(), None, "parecord {args:?} opened the microphone");
+		}
+
+		let mut recorder = Command::new("parecord")
+			.arg(format!("--server=unix:{}", socket.display()))
+			.args(["--raw", "--format=s16le", "--rate=16000", "--channels=1"])
+			.arg(&output)
+			.spawn()
+			.unwrap();
+		std::thread::sleep(Duration::from_millis(1500));
+		let recording = wanted.borrow().clone();
+		recorder.kill().unwrap();
+		recorder.wait().unwrap();
+		std::thread::sleep(Duration::from_millis(200));
+		let after = wanted.borrow().clone();
+		feeding.join().unwrap();
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+
+		assert!(recording.is_some(), "the client did not learn that parecord records");
+		assert_eq!(after, None, "parecord stopped, but the microphone stays wanted");
+
+		let bytes = std::fs::read(&output).unwrap();
+		let samples: Vec<f32> = bytes
+			.as_chunks::<2>()
+			.0
+			.iter()
+			.map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
+			.collect();
+		assert!(samples.len() > 8000, "only {} samples recorded", samples.len());
+		// The last half second: the jitter buffer has started, and the tone plays.
+		let tail = &samples[samples.len() - 8000..];
+		let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+		assert!(rms > 0.2, "the recording is too quiet (RMS {rms})");
 	}
 }

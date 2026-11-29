@@ -694,7 +694,10 @@ async fn run_benchmark(
 			port: 0,
 			..Default::default()
 		},
-		AudioStreamConfig { port: 0 },
+		AudioStreamConfig {
+			port: 0,
+			microphone: false,
+		},
 		ControlStreamConfig {
 			port: 0,
 			..Default::default()
