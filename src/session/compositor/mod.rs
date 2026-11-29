@@ -355,7 +355,7 @@ impl Compositor {
 		let ferriscope_ready = match ferriscope_handles.ready.recv_timeout(READY_TIMEOUT) {
 			Ok(ready) => ready,
 			Err(e) => {
-				tracing::warn!("Timed out waiting for compositor ready: {e}");
+				tracing::error!("Timed out waiting for the compositor to be ready: {e}");
 				let _ = compositor.stop();
 				return Err(());
 			},

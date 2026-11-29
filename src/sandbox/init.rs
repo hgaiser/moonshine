@@ -5,10 +5,14 @@
 //! 0. writes to [`READY_FD`] (bwrap's setup of the mounts is done when the init runs), and waits
 //!    for a byte on [`GO_FD`]: Moonshine sends it when the device helper has hidden the host's
 //!    `/dev`. End of file there means that Moonshine gave up, and the init exits;
-//! 1. runs the application, and reaps every process that is orphaned in the namespace;
+//! 1. runs the application, with [`APP_STDERR_FD`] as its stderr, and reaps every process that is
+//!    orphaned in the namespace;
 //! 2. when the application exits, or Moonshine sends SIGTERM: sends SIGTERM to every process in the
 //!    namespace, and SIGKILL after [`STOP_TIMEOUT`];
 //! 3. exits with the application's exit status. When PID 1 exits, the kernel kills anything left.
+//!
+//! The init's own stderr is a pipe to Moonshine, which logs each line as an error: its messages
+//! (and bwrap's) always reach Moonshine's log, whatever the application's `stderr` setting is.
 //!
 //! The pre and post commands run on the host (see `host_commands.rs`), not here.
 //!
@@ -30,6 +34,10 @@ pub(super) const READY_FD: RawFd = 7;
 /// The fd on which the init waits for Moonshine's go (a pipe from Moonshine).
 pub(super) const GO_FD: RawFd = 4;
 
+/// The fd with the application's stderr (from its `stderr` setting). The init itself keeps the
+/// setup pipe to Moonshine as its stderr.
+pub(super) const APP_STDERR_FD: RawFd = 9;
+
 /// What the init runs. Moonshine passes it as one JSON argument.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InitSpec {
@@ -48,6 +56,10 @@ pub(super) fn run(args: &[String]) -> i32 {
 		eprintln!("moonshine sandbox init: the command is empty");
 		return INIT_FAILED;
 	}
+
+	// Only the application gets the fd, as its stderr: not the processes that it starts.
+	// SAFETY: plain syscall on an fd that Moonshine gave to bwrap.
+	unsafe { libc::fcntl(APP_STDERR_FD, libc::F_SETFD, libc::FD_CLOEXEC) };
 
 	let signals = Signals::block();
 	if !handshake() {
@@ -152,6 +164,10 @@ fn spawn(command: &[String]) -> Option<i32> {
 			let mut empty: libc::sigset_t = std::mem::zeroed();
 			libc::sigemptyset(&mut empty);
 			libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+			// dup2 clears close-on-exec on the copy.
+			if libc::dup2(APP_STDERR_FD, libc::STDERR_FILENO) < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
 			Ok(())
 		});
 	}
