@@ -357,10 +357,9 @@ details.adv[open] > summary .adv-sum { display: none; }
 
 @media (max-width: 760px) {
   .shell { grid-template-columns: minmax(0, 1fr); gap: 16px; padding-block: 0 64px; }
-  nav.rail { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 8; flex-direction: row; overflow-x: auto; background: var(--bg); margin: 0 -16px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  nav.rail { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 8; flex-direction: row; overflow-x: auto; background: var(--bg); margin: 0 -16px; padding: 8px 16px; }
   nav.rail a { flex: none; }
   nav.rail a.rail-play { margin-bottom: 0; margin-right: 6px; }
-  nav.rail a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--accent); }
   .rail-foot { display: none; }
   .mast img { height: 160px; object-position: -40px center; }
   .wordmark { font-size: 24px; }
