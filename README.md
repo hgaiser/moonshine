@@ -38,7 +38,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 ## Requirements
 
 1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
-1. **systemd**. Required for launching and managing application processes. Almost all modern Linux distributions include it by default.
+1. **bubblewrap and unprivileged user namespaces**, for the [sandbox](#sandbox) that every application runs in. The packages install bubblewrap; `moonshine healthcheck` checks both.
 1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
 1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
 

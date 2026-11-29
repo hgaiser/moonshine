@@ -7,13 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.20.0] - 29-11-2026
+
 ### Added
 
-- A guide in the control panel for new users. It darkens the page except one part and tells what that part does. It opens by itself at start until you turn it off.
+- Stream in the browser from the control panel, in Chrome, Edge and Firefox. It uses UDP port 47990. (#281)
+- Add an on-screen controller to the browser stream.
+- Give applications the browser's microphone. The browser asks for access only when an application records.
+- Run every application in a bubblewrap sandbox that sees only its own stream's gamepads. Moonshine now needs bubblewrap and unprivileged user namespaces. (#288)
+- Keep the stream's gamepads away from the desktop's user with `72-moonshine-isolation.rules`. (#288)
+- Add `profile`, to give an application its own home folder. (#288)
+- Add a guide to the control panel for new users. (#283)
+
+### Changed
+
+- Use `-steamos3` in the Steam examples, so Steam runs its SteamOS helpers on the host. (#287, @maugsburger)
 
 ### Fixed
 
-- Let Steam quit from its power menu with Steam integration on. Moonshine now gives Steam its own `steamos-session-select`, first in PATH in the sandbox, so "Switch to Desktop" shuts Steam down and ends the session.
+- Let "Switch to Desktop" in Steam's power menu end the session. (#287, @maugsburger)
+- Start without waiting for the D-Bus session bus.
+- Do not probe the ports in `moonshine healthcheck` while the server runs.
 
 ## [v0.19.2] - 26-11-2026
 
