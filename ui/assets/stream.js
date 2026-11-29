@@ -271,7 +271,7 @@ class Player {
     this.held = new Set();
     this.buttons = new Set();
     this.pads = new Map(); // gamepad.index (or "screen", the on-screen controller) -> { slot, state }
-    this.stats = { frames: 0, lost: 0, recovered: 0, bytes: 0, decodeMs: [], rtt: null, since: performance.now(), keyRequests: 0, recoveries: 0 };
+    this.stats = { frames: 0, lost: 0, recovered: 0, bytes: 0, decodeMs: [], receiveMs: [], rtt: null, since: performance.now(), keyRequests: 0, recoveries: 0 };
     this.totals = { frames: 0, audioPackets: 0 };
     this.frames = new Map();
     this.next = null;
@@ -623,6 +623,7 @@ class Player {
     frame.last = performance.now();
     if (frame.shards.add(h)) {
       frame.complete = true;
+      this.stats.receiveMs.push(frame.last - frame.first);
       this.pump();
     }
   }
@@ -1221,12 +1222,16 @@ class Player {
   renderStats() {
     if (this.statsBox.hidden) { this.resetStats(); return; }
     const seconds = (performance.now() - this.stats.since) / 1000;
-    const decode = this.stats.decodeMs.length ? this.stats.decodeMs.reduce((a, b) => a + b, 0) / this.stats.decodeMs.length : NaN;
+    const average = values => values.length ? values.reduce((a, b) => a + b, 0) / values.length : NaN;
+    const decode = average(this.stats.decodeMs);
+    const receive = average(this.stats.receiveMs);
+    const receiveMax = this.stats.receiveMs.length ? Math.max(...this.stats.receiveMs) : NaN;
     this.statsBox.textContent = [
       `Video     ${this.params.width}×${this.params.height} ${this.codec || this.params.codec}${this.params.hdr ? " 10-bit" : ""}, ${this.useVideo ? "video element" : "canvas"}`,
       `Color     ${this.color || "–"}`,
       `Frames    ${(this.stats.frames / seconds).toFixed(1)} fps of ${this.params.fps}`,
       `Bitrate   ${(this.stats.bytes * 8 / seconds / 1e6).toFixed(1)} Mb/s`,
+      `Receive   ${Number.isFinite(receive) ? `${receive.toFixed(1)} ms (max ${receiveMax.toFixed(1)} ms)` : "–"}`,
       `Decode    ${Number.isFinite(decode) ? decode.toFixed(1) + " ms" : "–"}`,
       `Round trip ${this.stats.rtt !== null ? this.stats.rtt.toFixed(1) + " ms" : "–"}`,
       `Lost      ${this.stats.lost} frames, ${this.stats.recoveries} recovered without a key frame, ${this.stats.keyRequests} key frame requests`,
@@ -1236,7 +1241,7 @@ class Player {
   }
 
   resetStats() {
-    Object.assign(this.stats, { frames: 0, bytes: 0, decodeMs: [], since: performance.now() });
+    Object.assign(this.stats, { frames: 0, bytes: 0, decodeMs: [], receiveMs: [], since: performance.now() });
   }
 
   fail(message) {
