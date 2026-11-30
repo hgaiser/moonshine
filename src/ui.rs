@@ -1321,6 +1321,13 @@ const SCANNER_KINDS: &[ScannerKindSpec] = &[
 		default: r#"{"type":"heroic","command":["heroic","--no-gui","heroic://launch?appName={app_name}&runner={runner}"]}"#,
 	},
 	ScannerKindSpec {
+		kind: "epic",
+		name: "Epic Games Launcher",
+		description: "Games installed by the Epic Games Launcher.",
+		path_label: "Epic data folder",
+		default: r#"{"type":"epic","command":["epic-games-launcher","com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"]}"#,
+	},
+	ScannerKindSpec {
 		kind: "bottles",
 		name: "Bottles",
 		description: "Programs in your bottles.",
@@ -1358,6 +1365,7 @@ fn scanner_kind(config: &ApplicationScannerConfig) -> &'static str {
 		ApplicationScannerConfig::Desktop(_) => "desktop",
 		ApplicationScannerConfig::Lutris(_) => "lutris",
 		ApplicationScannerConfig::Heroic(_) => "heroic",
+		ApplicationScannerConfig::Epic(_) => "epic",
 		ApplicationScannerConfig::Bottles(_) => "bottles",
 		ApplicationScannerConfig::Faugus(_) => "faugus",
 	}
@@ -1385,6 +1393,7 @@ fn scanner_path(config: &ApplicationScannerConfig) -> String {
 			.join("\n"),
 		ApplicationScannerConfig::Lutris(config) => config.pga_db.display().to_string(),
 		ApplicationScannerConfig::Heroic(config) => config.config_dir.display().to_string(),
+		ApplicationScannerConfig::Epic(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Bottles(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Faugus(config) => config.data_dir.display().to_string(),
 	}
@@ -1396,6 +1405,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		ApplicationScannerConfig::Desktop(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Lutris(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Heroic(c) => (&c.pre_command, &c.post_command, &c.env),
+		ApplicationScannerConfig::Epic(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Bottles(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Faugus(c) => (&c.pre_command, &c.post_command, &c.env),
 	};

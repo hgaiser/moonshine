@@ -217,7 +217,7 @@ Scanners find installed applications, so you don't have to add them one by one:
 
 - **Steam**: installed Steam games (on by default).
 - **Desktop**: applications from `.desktop` files.
-- **Lutris**, **Heroic**, **Bottles** and **Faugus**: games from these launchers.
+- **Lutris**, **Heroic**, **Epic Games Launcher**, **Bottles** and **Faugus**: games from these launchers.
 
 ```toml
 [[application_scanner]]
