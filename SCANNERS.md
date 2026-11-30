@@ -104,6 +104,7 @@ command = ["epic-games-launcher", "com.epicgames.launcher://apps/{app_id}?action
 - The other fields are `{namespace}`, `{item_id}`, `{artifact_id}`, `{app_name}`, `{name}` and `{install_dir}`. The app name comes from the catalog; it is not the artifact id.
 - The deep link starts the game through the launcher, so it handles login, updates and cloud saves. `silent=true` keeps the launcher window from showing over the game.
 - Box art comes from the launcher's image cache, for art it has already downloaded.
+- Games installed as add-ons (DLC) and Fab content are skipped: the launcher starts add-ons through their base game.
 - The default data directory is `~/.local/share/com.epicgames.eglv2`. Set `data_dir` to use a different one.
 - This reads the data of the Linux launcher (EGL v2). The older Windows launcher under Wine keeps its installations elsewhere and is not scanned.
 - The Linux launcher is distributed as an AppImage. If you use that instead of a package, set `command` to the absolute path of the AppImage.

@@ -2298,4 +2298,28 @@ mod tests {
 		assert_eq!(config.command, ["faugus-launcher", "--game", "{game_id}"]);
 		assert!(scanner_form(&parsed).include_hidden);
 	}
+
+	#[test]
+	fn epic_scanner_forms_round_trip() {
+		let data_dir = tempfile::tempdir().unwrap();
+		let base = default_scanner("epic").unwrap();
+		let form = ScannerForm {
+			kind: "epic".to_string(),
+			path: data_dir.path().display().to_string(),
+			..scanner_form(&base)
+		};
+		let parsed = apply_scanner_form(&form, base).unwrap();
+		let ApplicationScannerConfig::Epic(config) = &parsed else {
+			panic!("expected an Epic scanner, got {parsed:?}");
+		};
+		assert_eq!(config.data_dir, data_dir.path());
+		assert_eq!(
+			config.command,
+			[
+				"epic-games-launcher",
+				"com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"
+			]
+		);
+		assert_eq!(scanner_form(&parsed).path, data_dir.path().display().to_string());
+	}
 }

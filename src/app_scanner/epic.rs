@@ -98,6 +98,18 @@ struct Installation {
 	#[serde(default)]
 	platform: Option<String>,
 
+	/// Set on add-ons (DLC), which the launcher launches through their base game.
+	#[serde(default)]
+	parent_installation_id: Option<String>,
+
+	/// Set on Fab content, which is not a launchable game.
+	#[serde(default)]
+	is_fab: bool,
+
+	/// The time the launcher wrote this line, used to pick the newest install.
+	#[serde(default)]
+	written_at: Option<String>,
+
 	#[serde(default)]
 	dir: Option<String>,
 }
@@ -126,6 +138,10 @@ struct CatalogItem {
 	/// The launcher names an installed game by its release `appId`, which is not the artifact id.
 	#[serde(default, rename = "releaseInfo")]
 	release_info: Vec<ReleaseInfo>,
+
+	/// Set on add-ons (DLC) to the item they belong to.
+	#[serde(default, rename = "mainGameItem")]
+	main_game_item: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,13 +172,20 @@ pub(crate) fn source_fingerprint(config: &EpicApplicationScannerConfig) -> Sourc
 	// The catalog is included as well: a catalog refresh can change a title
 	// without touching the installations log. The launcher keeps one per
 	// environment, so the cache directory is walked instead of a fixed path.
+	// The image cache is included too: the launcher downloads box art after the
+	// first scan, and the new art has to show up without waiting for an install.
 	fingerprint(
-		&[data_dir.join(INSTALLATIONS_FILE), data_dir.join("cache")],
+		&[
+			data_dir.join(INSTALLATIONS_FILE),
+			data_dir.join("cache"),
+			cache_images_dir(config),
+		],
 		2,
 		|path| {
 			path.file_name()
 				.and_then(|name| name.to_str())
 				.is_some_and(|name| name == INSTALLATIONS_FILE || name == CATALOG_FILE)
+				|| is_boxart(path)
 		},
 	)
 }
@@ -186,8 +209,18 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 	let mut applications = Vec::new();
 	let mut seen = HashSet::new();
 
-	for installation in installations.into_values() {
-		if !installation.complete {
+	// Read the log in a stable order, newest first, so the install that wins a
+	// duplicate is the same on every scan.
+	let mut installations: Vec<Installation> = installations.into_values().collect();
+	installations.sort_by(|left, right| {
+		right
+			.written_at
+			.cmp(&left.written_at)
+			.then_with(|| left.installation_id.cmp(&right.installation_id))
+	});
+
+	for installation in installations {
+		if !installation.complete || installation.parent_installation_id.is_some() || installation.is_fab {
 			continue;
 		}
 
@@ -200,6 +233,11 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 		};
 
 		let catalog_item = catalog.get(item_id);
+
+		// A catalog add-on is launched through its base game as well.
+		if catalog_item.is_some_and(|item| !item.main_game_item.is_null()) {
+			continue;
+		}
 
 		// The launcher names a release by its own app id (the `releaseInfo`
 		// entry for the installed platform), which is not the artifact id.
@@ -221,7 +259,10 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 
 		let install_dir = installation.dir.as_deref().unwrap_or_default();
 		let title = catalog_item
-			.and_then(|item| item.title.clone())
+			.and_then(|item| item.title.as_deref())
+			.map(str::trim)
+			.filter(|title| !title.is_empty())
+			.map(str::to_string)
 			.or_else(|| {
 				Path::new(install_dir)
 					.file_name()
@@ -422,6 +463,17 @@ fn cache_images_dir(config: &EpicApplicationScannerConfig) -> PathBuf {
 		.join("images")
 }
 
+/// Whether a path is an image the launcher caches box art in.
+fn is_boxart(path: &Path) -> bool {
+	path.extension()
+		.and_then(|extension| extension.to_str())
+		.is_some_and(|extension| {
+			BOXART_EXTENSIONS
+				.iter()
+				.any(|supported| supported.eq_ignore_ascii_case(extension))
+		})
+}
+
 /// Index the cached images by their file name, which is the md5 from the catalog.
 fn index_images(directory: &Path) -> HashMap<String, PathBuf> {
 	let mut images = HashMap::new();
@@ -432,13 +484,7 @@ fn index_images(directory: &Path) -> HashMap<String, PathBuf> {
 
 	for entry in entries.flatten() {
 		let path = entry.path();
-		let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
-			continue;
-		};
-		if !BOXART_EXTENSIONS
-			.iter()
-			.any(|supported| supported.eq_ignore_ascii_case(extension))
-		{
+		if !is_boxart(&path) {
 			continue;
 		}
 		let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -478,13 +524,18 @@ fn cached_image(images: &HashMap<String, PathBuf>, image: &KeyImage) -> Option<P
 
 #[cfg(test)]
 mod tests {
+	use std::env;
 	use std::fs;
+	use std::sync::Mutex;
 	use std::thread::sleep;
 	use std::time::Duration;
 
 	use tempfile::tempdir;
 
 	use super::*;
+
+	/// Serialises the tests that change `XDG_CACHE_HOME`.
+	static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
 	fn scanner_config(data_dir: PathBuf) -> EpicApplicationScannerConfig {
 		EpicApplicationScannerConfig {
@@ -657,6 +708,7 @@ mod tests {
 				},
 			],
 			release_info: vec![],
+			main_game_item: serde_json::Value::Null,
 		};
 
 		assert_eq!(find_boxart(&images, &item), Some(images_dir.join("aabbcc.jpg")));
@@ -682,6 +734,113 @@ mod tests {
 				data_dir.join("cache/prod").join(CATALOG_FILE),
 			]
 		);
+	}
+
+	#[test]
+	fn skips_add_ons_and_fab_content() {
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path();
+
+		write_installations(
+			data_dir,
+			&[
+				r#"{"installationId":"base","complete":true,"dir":"/games/Base","platform":"Windows","namespace":"ns","itemId":"base-item","artifactId":"base-art","writtenAt":"2026-01-01T00:00:00Z"}"#,
+				r#"{"installationId":"dlc","complete":true,"parentInstallationId":"base","dir":"/games/Base/DLC","platform":"Windows","namespace":"ns","itemId":"dlc-item","artifactId":"dlc-art","writtenAt":"2026-01-01T00:00:00Z"}"#,
+				r#"{"installationId":"fab","complete":true,"isFab":true,"dir":"/games/Fab","platform":"Windows","namespace":"ns","itemId":"fab-item","artifactId":"fab-art","writtenAt":"2026-01-01T00:00:00Z"}"#,
+				r#"{"installationId":"catalog-dlc","complete":true,"dir":"/games/CatalogDlc","platform":"Windows","namespace":"ns","itemId":"catalog-dlc-item","artifactId":"catalog-dlc-art","writtenAt":"2026-01-01T00:00:00Z"}"#,
+			],
+		);
+		write_catalog(
+			data_dir,
+			r#"{"items":{
+				"base-item":{"item":{"title":"Base Game"}},
+				"dlc-item":{"item":{"title":"Add-on"}},
+				"fab-item":{"item":{"title":"Fab Asset"}},
+				"catalog-dlc-item":{"item":{"title":"Other Add-on","mainGameItem":{"id":"base-item"}}}
+			}}"#,
+		);
+
+		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
+
+		assert_eq!(applications.len(), 1);
+		assert_eq!(applications[0].title, "Base Game");
+	}
+
+	#[test]
+	fn an_empty_catalog_title_falls_back_to_the_folder() {
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path();
+
+		write_installations(
+			data_dir,
+			&[
+				r#"{"installationId":"a","complete":true,"dir":"/games/NobodyWantsToDie","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
+			],
+		);
+		write_catalog(
+			data_dir,
+			r#"{"items":{"item":{"item":{"title":"   ","keyImages":[{"type":"DieselGameBoxTall","md5":"missing"}]}}}}"#,
+		);
+
+		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
+
+		assert_eq!(applications.len(), 1);
+		assert_eq!(applications[0].title, "NobodyWantsToDie");
+	}
+
+	#[test]
+	fn prefers_the_newest_installation_of_the_same_game() {
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path();
+
+		write_installations(
+			data_dir,
+			&[
+				r#"{"installationId":"old","complete":true,"dir":"/games/Old","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art","writtenAt":"2026-01-01T00:00:00Z"}"#,
+				r#"{"installationId":"new","complete":true,"dir":"/games/Newest","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art","writtenAt":"2026-02-01T00:00:00Z"}"#,
+			],
+		);
+
+		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
+
+		assert_eq!(applications.len(), 1);
+		assert_eq!(applications[0].title, "Newest");
+	}
+
+	#[test]
+	fn the_fingerprint_tracks_cached_box_art() {
+		let _lock = ENV_MUTEX.lock().unwrap();
+
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path().join("data");
+		let cache_home = tempdir.path().join("cache-home");
+
+		write_installations(
+			&data_dir,
+			&[
+				r#"{"installationId":"a","complete":true,"dir":"/games/Game","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
+			],
+		);
+
+		let previous = env::var_os("XDG_CACHE_HOME");
+		unsafe { env::set_var("XDG_CACHE_HOME", &cache_home) };
+
+		let config = scanner_config(data_dir);
+		let before = source_fingerprint(&config);
+
+		sleep(Duration::from_millis(10));
+		let images = cache_home.join("com.epicgames.eglv2/images");
+		fs::create_dir_all(&images).unwrap();
+		fs::write(images.join("aabbcc.jpg"), b"jpeg").unwrap();
+
+		let after = source_fingerprint(&config);
+
+		match previous {
+			Some(value) => unsafe { env::set_var("XDG_CACHE_HOME", value) },
+			None => unsafe { env::remove_var("XDG_CACHE_HOME") },
+		}
+
+		assert_ne!(before, after);
 	}
 
 	#[test]
@@ -714,6 +873,8 @@ mod tests {
 
 	#[test]
 	fn the_fingerprint_tracks_the_installations_log() {
+		let _lock = ENV_MUTEX.lock().unwrap();
+
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
 
