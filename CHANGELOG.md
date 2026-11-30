@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
 
+### Fixed
+
+- Show HDR in `moonshine-gamescope` and other nested compositors, and fix black HDR frames on NVIDIA in games made for DXGI, such as Indiana Jones and the Great Circle, by updating ferriscope to v0.3.0.
+
 ## [v0.20.0] - 29-11-2026
 
 ### Added
