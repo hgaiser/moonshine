@@ -229,6 +229,10 @@ in
         ExecStart = "${lib.getExe cfg.package} ${configFile}";
         Restart = "on-failure";
         RestartSec = 5;
+        # The sandbox gives each application a systemd user manager of its own,
+        # which must create its own cgroups. Moonshine runs in the `main` subgroup.
+        Delegate = true;
+        DelegateSubgroup = "main";
       };
     };
 

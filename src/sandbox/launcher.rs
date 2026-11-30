@@ -10,6 +10,10 @@
 //! 5. Send the init its go. It runs the application.
 //! 6. Start the device task, which adds the session's pads through the device helper.
 //!
+//! When systemd is installed and Moonshine's cgroup is delegated, bwrap starts in a cgroup of its
+//! own, with a private `$XDG_RUNTIME_DIR`, and the init starts a user manager there (see
+//! `user_manager.rs`).
+//!
 //! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
 //! [`STOP_WAIT`].
 
@@ -31,6 +35,7 @@ use super::host_commands::HostCommands;
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
 use super::uinput_proxy::UinputProxy;
+use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::manager::SessionShutdownReason;
 
@@ -94,6 +99,8 @@ pub(crate) struct SandboxedApplication {
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
 	uinput_proxy: Option<UinputProxy>,
+	/// The sandbox's cgroup, when it has a user manager. Removed after the sandbox stopped.
+	_cgroup: Option<SandboxCgroup>,
 	/// Dropped after the sandbox stopped (fields drop after `drop`).
 	_post_commands: PostCommands,
 }
@@ -159,8 +166,10 @@ impl SandboxedApplication {
 			false => None,
 		};
 
+		let user_manager = prepare_user_manager(&spec);
 		let init_spec = InitSpec {
 			command: spec.command.to_vec(),
+			user_manager: user_manager.as_ref().map(|(_, manager)| manager.clone()),
 		};
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
@@ -198,6 +207,9 @@ impl SandboxedApplication {
 			profile_home: spec.profile_home.clone(),
 			working_directory: spec.working_directory.clone(),
 			steam_helpers: spec.steam_integration,
+			private_runtime: user_manager
+				.as_ref()
+				.map(|(_, manager)| private_runtime(manager, &spec)),
 		};
 		let mut args = bwrap_args(&plan);
 		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -215,6 +227,16 @@ impl SandboxedApplication {
 		if spec.steam_integration {
 			command.env("PATH", steam_path(&spec.envs));
 		}
+		if let Some((_, manager)) = &user_manager {
+			// The bus of the sandbox's own manager, in the private runtime folder. These win over
+			// `spec.envs`: those have Moonshine's own environment, with the desktop's bus. The init
+			// gives the application the desktop's bus when the manager does not get ready.
+			command.env("XDG_RUNTIME_DIR", &manager.runtime_dir);
+			command.env(
+				"DBUS_SESSION_BUS_ADDRESS",
+				format!("unix:path={}/bus", manager.runtime_dir),
+			);
+		}
 		command
 			.stdin(Stdio::null())
 			.stdout(standard_io(spec.stdout, spec.name, Priority::Info)?)
@@ -231,12 +253,26 @@ impl SandboxedApplication {
 		if let Some(read) = &session_select {
 			fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
 		}
-		// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
+		let cgroup_procs = user_manager.as_ref().map(|(cgroup, _)| cgroup.procs_fd());
+		// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
 		unsafe {
-			command.pre_exec(move || dup_to_fixed(&fds));
+			command.pre_exec(move || {
+				// Into the sandbox's cgroup, before the fds move: the fixed numbers could replace
+				// this one. On a failure, the init sees that it is not in the cgroup, and starts the
+				// application without the user manager.
+				if let Some(fd) = cgroup_procs {
+					libc::write(fd, c"0".as_ptr().cast(), 1);
+				}
+				dup_to_fixed(&fds)
+			});
 		}
 
-		tracing::info!(command = ?spec.command, profile = ?spec.profile_home, "Launching application in a sandbox.");
+		tracing::info!(
+			command = ?spec.command,
+			profile = ?spec.profile_home,
+			user_manager = user_manager.is_some(),
+			"Launching application in a sandbox."
+		);
 		tracing::debug!(?args, "bwrap arguments");
 		let mut child = command
 			.spawn()
@@ -315,6 +351,7 @@ impl SandboxedApplication {
 			devices,
 			helper: Some(helper),
 			uinput_proxy,
+			_cgroup: user_manager.map(|(cgroup, _)| cgroup),
 			_post_commands: post_commands,
 		};
 
@@ -398,6 +435,18 @@ pub(super) struct MountPlan {
 	pub working_directory: Option<String>,
 	/// Whether to add Moonshine's `steamos-session-select` in [`STEAM_HELPERS`].
 	pub steam_helpers: bool,
+	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
+	pub private_runtime: Option<PrivateRuntime>,
+}
+
+/// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
+#[derive(Debug, Default)]
+pub(super) struct PrivateRuntime {
+	pub dir: PathBuf,
+	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
+	pub binds: Vec<PathBuf>,
+	/// The desktop's session bus, kept at [`user_manager::HOST_BUS`].
+	pub host_bus: Option<PathBuf>,
 }
 
 /// The bwrap arguments, without the command.
@@ -449,6 +498,15 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			None => push(&[&"--bind", entry, entry]),
 		}
 	}
+	if let Some(runtime) = &plan.private_runtime {
+		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
+		for path in &runtime.binds {
+			push(&[&"--bind", path, path]);
+		}
+		if let Some(bus) = &runtime.host_bus {
+			push(&[&"--bind", bus, &runtime.dir.join(user_manager::HOST_BUS)]);
+		}
+	}
 	if plan.steam_helpers {
 		push(&[
 			&"--perms",
@@ -482,14 +540,68 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	args
 }
 
+/// The last value of `key` in `KEY=value` entries. A later entry wins, as in `Command::env`.
+fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
+	envs.iter()
+		.rev()
+		.find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+		.filter(|value| !value.is_empty())
+}
+
+/// A cgroup and the init's spec for the sandbox's own user manager, when systemd is installed and
+/// Moonshine's cgroup is delegated.
+fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserManagerSpec)> {
+	let Some(systemd) = user_manager::find_systemd() else {
+		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
+		return None;
+	};
+	let runtime_dir = env_value(&spec.envs, "XDG_RUNTIME_DIR")
+		.map(PathBuf::from)
+		.or_else(dirs::runtime_dir)
+		.filter(|dir| dir.is_absolute());
+	let Some(runtime_dir) = runtime_dir else {
+		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
+		return None;
+	};
+	let cgroup = SandboxCgroup::create(spec.session_name)
+		.map_err(|e| user_manager::warn_unavailable(&e.message, e.denied))
+		.ok()?;
+	let fallback_bus = runtime_dir
+		.join("bus")
+		.exists()
+		.then(|| format!("unix:path={}", runtime_dir.join(user_manager::HOST_BUS).display()));
+	let manager = UserManagerSpec {
+		systemd: systemd.to_string_lossy().into_owned(),
+		runtime_dir: runtime_dir.to_string_lossy().into_owned(),
+		cgroup: cgroup.cgroup().to_owned(),
+		fallback_bus,
+	};
+	Some((cgroup, manager))
+}
+
+/// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
+/// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
+/// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
+fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateRuntime {
+	let dir = Path::new(&manager.runtime_dir);
+	let mut binds = vec![dir.join(spec.session_name)];
+	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
+		let socket = dir.join(display);
+		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
+		binds.push(socket);
+	}
+	binds.retain(|path| path.starts_with(dir) && path.exists());
+	binds.sort();
+	PrivateRuntime {
+		dir: dir.to_path_buf(),
+		binds,
+		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
+	}
+}
+
 /// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
 fn steam_path(envs: &[String]) -> String {
-	let path = envs
-		.iter()
-		.rev()
-		.find_map(|entry| entry.strip_prefix("PATH="))
-		.filter(|path| !path.is_empty())
-		.unwrap_or("/usr/local/bin:/usr/bin:/bin");
+	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
 	format!("{STEAM_HELPERS}:{path}")
 }
 
@@ -793,6 +905,47 @@ mod tests {
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("--dev") < pos("/dev/dri"));
 		assert!(pos("--tmpfs") < pos("/run/user"));
+	}
+
+	#[test]
+	fn a_user_manager_gets_a_private_runtime_folder() {
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			run_entries: vec![("/run/user".into(), None)],
+			private_runtime: Some(PrivateRuntime {
+				dir: "/run/user/1000".into(),
+				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
+				host_bus: Some("/run/user/1000/bus".into()),
+			}),
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(has(&a, &["--perms", "0700", "--tmpfs", "/run/user/1000"]));
+		assert!(has(
+			&a,
+			&["--bind", "/run/user/1000/moonshine", "/run/user/1000/moonshine"]
+		));
+		assert!(has(
+			&a,
+			&["--bind", "/run/user/1000/wayland-1", "/run/user/1000/wayland-1"]
+		));
+		assert!(has(
+			&a,
+			&["--bind", "/run/user/1000/bus", "/run/user/1000/.moonshine-host-bus"]
+		));
+		// Over the host's /run/user, and the session's sockets over the tmpfs.
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("/run/user") < pos("/run/user/1000"));
+		assert!(pos("/run/user/1000") < pos("/run/user/1000/wayland-1"));
+	}
+
+	#[test]
+	fn env_value_takes_the_last_entry() {
+		let envs = ["A=1".to_string(), "AB=2".into(), "A=3".into(), "B=".into()];
+		assert_eq!(env_value(&envs, "A"), Some("3"));
+		assert_eq!(env_value(&envs, "AB"), Some("2"));
+		assert_eq!(env_value(&envs, "B"), None);
+		assert_eq!(env_value(&envs, "C"), None);
 	}
 
 	#[test]

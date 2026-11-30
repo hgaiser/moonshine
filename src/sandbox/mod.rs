@@ -6,6 +6,8 @@
 //!   process mounts each pad of the session into it while the application runs;
 //! - runs in its own PID namespace under a small init process, so stopping the session stops every
 //!   process of the application, also the ones that forked into the background;
+//! - gets a systemd user manager and a session bus of its own, when systemd is installed and
+//!   Moonshine's cgroup is delegated (see `user_manager.rs`);
 //! - can have a profile: its own home folder, so that for example Steam in the stream can use
 //!   another account than Steam on the desktop.
 //!
@@ -27,6 +29,7 @@ mod init;
 mod launcher;
 pub mod profiles;
 mod uinput_proxy;
+mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
