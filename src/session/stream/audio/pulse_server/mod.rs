@@ -537,6 +537,17 @@ impl PulseServer {
 						let (seq, cmd) =
 							match pulse::Command::read_tag_prefixed(&mut Cursor::new(payload), client.protocol_version)
 							{
+								// No object has message handlers. Steam asks for some; PulseAudio
+								// answers an unknown object path with "no such entity".
+								Err(pulse::ProtocolError::Unimplemented(seq, pulse::CommandTag::SendObjectMessage)) => {
+									tracing::debug!("No handler for SendObjectMessage");
+									pulse::write_error(
+										&mut ClientWriter(&mut client.outgoing),
+										seq,
+										&pulse::PulseError::NoEntity,
+									)?;
+									continue;
+								},
 								Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
 									tracing::warn!("Unimplemented PA command: {:?}", cmd);
 									pulse::write_error(
