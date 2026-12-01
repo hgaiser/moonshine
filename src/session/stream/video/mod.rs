@@ -13,12 +13,14 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 mod gso_socket;
+mod pacing;
 mod packetizer;
 mod pipeline;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
 use gso_socket::UdpGsoSocket;
+use pacing::{PACED_MAX_GSO_SEGMENTS, pacing_bytes_per_sec};
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
 
@@ -457,8 +459,15 @@ pub struct VideoStreamContext {
 	/// Size of each encoded packet in bytes.
 	pub packet_size: usize,
 
-	/// Target bitrate for the video stream in bits per second.
+	/// Target bitrate for the video encoder in bits per second (after reserving
+	/// headroom for FEC, audio, and packet overhead).
 	pub bitrate: usize,
+
+	/// Total stream bitrate requested by the client in bits per second
+	/// (`x-ml-video.configuredBitrateKbps * 1000`), before subtracting FEC/audio overhead.
+	/// `None` when not specified (for example in benchmarks), in which case pacing derives the
+	/// stream rate from `bitrate` and `fec_percentage`.
+	pub configured_bitrate: Option<usize>,
 
 	/// Minimum number of FEC packets to include for each frame.
 	pub minimum_fec_packets: u32,
@@ -501,6 +510,8 @@ pub(crate) struct VideoStreamHandle {
 	resume_pending: Arc<AtomicBool>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
+	/// Whether outgoing video packets should be paced for the active client.
+	pacing_enabled: Arc<AtomicBool>,
 }
 
 impl VideoStreamHandle {
@@ -536,6 +547,11 @@ impl VideoStreamHandle {
 	/// from a new UDP port, and firing immediately would send the IDR to the old address.
 	pub fn request_reset(&self) {
 		self.resume_pending.store(true, Ordering::Relaxed);
+	}
+
+	/// Enable or disable video packet pacing for this stream. Takes effect on the next frame.
+	pub fn set_packet_pacing(&self, enabled: bool) {
+		self.pacing_enabled.store(enabled, Ordering::Relaxed);
 	}
 
 	/// The start signal, for external triggering (e.g. bench binary).
@@ -597,6 +613,7 @@ impl VideoStream {
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
+		packet_pacing: bool,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<VideoStreamHandle, ()> {
 		let Self {
@@ -633,17 +650,23 @@ impl VideoStream {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let pacing_enabled = Arc::new(AtomicBool::new(packet_pacing));
 
 		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
 		// channel never holds more than the in-flight limit.
 		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT);
 
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
+		let pacing = PacingControl {
+			enabled: pacing_enabled.clone(),
+			bytes_per_sec: pacing_bytes_per_sec(context.configured_bitrate, context.bitrate, config.fec_percentage),
+		};
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
 			socket,
+			pacing,
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
@@ -677,13 +700,52 @@ impl VideoStream {
 			invalidate_tx,
 			resume_pending,
 			sink: Arc::new(sink_tx),
+			pacing_enabled,
 		})
 	}
 }
 
+/// Minimum delay before retrying `timerfd` creation if enabling packet pacing failed transiently.
+const PACING_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Live packet pacing toggle and target wire rate for the video packet handler.
+struct PacingControl {
+	enabled: Arc<AtomicBool>,
+	bytes_per_sec: u64,
+}
+
+impl PacingControl {
+	fn is_enabled(&self) -> bool {
+		self.enabled.load(Ordering::Relaxed)
+	}
+
+	/// Apply `enabled` to `socket` and return whether pacing is now active on the socket.
+	fn apply(&self, socket: &mut UdpGsoSocket, enabled: bool) -> bool {
+		if enabled {
+			if let Some(active) = socket.set_pacing(Some(self.bytes_per_sec)) {
+				let rate_mbps = active as f64 * 8.0 / 1_000_000.0;
+				tracing::info!(
+					rate_mbps = format_args!("{rate_mbps:.1}"),
+					max_gso_segments = PACED_MAX_GSO_SEGMENTS,
+					"Enabled video packet pacing for stream"
+				);
+				true
+			} else {
+				false
+			}
+		} else {
+			socket.set_pacing(None);
+			tracing::info!("Disabled video packet pacing for stream");
+			false
+		}
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
-	socket: UdpGsoSocket,
+	mut socket: UdpGsoSocket,
+	pacing: PacingControl,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
@@ -697,6 +759,14 @@ fn spawn_handle_video_packets(
 
 		let mut buf = [0; 1024];
 		let mut client_address = None;
+		let mut applied_pacing = false;
+		let mut last_pacing_retry: Option<std::time::Instant> = None;
+		if pacing.is_enabled() {
+			applied_pacing = pacing.apply(&mut socket, true);
+			if !applied_pacing {
+				last_pacing_retry = Some(std::time::Instant::now());
+			}
+		}
 		// Epoch of the last reset fired; batches packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
 		// Rate-limits the GSO-fallback warning.
@@ -725,8 +795,8 @@ fn spawn_handle_video_packets(
 					match batch {
 						Ok(Some(batch)) => {
 							// Taking the batch frees its frame's in-flight slot, so a slow
-							// send doesn't hold back encoding; a stall still fills the
-							// slots with the batches queued behind it.
+							// send doesn't hold back encoding; a stall (or sustained pacing
+							// backlog) still fills the slots with the batches queued behind it.
 							let (epoch, payload) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
@@ -754,6 +824,21 @@ fn spawn_handle_video_packets(
 							if let Some(addr) = client_address {
 								if shards.shard_count() == 0 {
 									continue;
+								}
+
+								if !pacing.is_enabled() {
+									last_pacing_retry = None;
+									if applied_pacing {
+										applied_pacing = pacing.apply(&mut socket, false);
+									}
+								} else if !applied_pacing
+									&& last_pacing_retry
+										.is_none_or(|t| t.elapsed() >= PACING_RETRY_INTERVAL)
+								{
+									applied_pacing = pacing.apply(&mut socket, true);
+									if !applied_pacing {
+										last_pacing_retry = Some(std::time::Instant::now());
+									}
 								}
 
 								// Sends are wrapped in wrap_cancel so a socket that
@@ -830,6 +915,10 @@ mod tests {
 		spawn_handle_video_packets(
 			packet_rx,
 			socket,
+			PacingControl {
+				enabled: Arc::new(AtomicBool::new(false)),
+				bytes_per_sec: pacing_bytes_per_sec(None, 0, 0),
+			},
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
@@ -856,6 +945,10 @@ mod tests {
 		spawn_handle_video_packets(
 			packet_rx,
 			socket,
+			PacingControl {
+				enabled: Arc::new(AtomicBool::new(false)),
+				bytes_per_sec: pacing_bytes_per_sec(None, 0, 0),
+			},
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
@@ -943,5 +1036,181 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392), 1392);
+	}
+
+	#[tokio::test]
+	async fn packet_handler_toggles_pacing_live() {
+		use std::sync::atomic::AtomicUsize;
+		use std::time::{Duration, Instant};
+
+		use super::shard_batch::ShardBatch;
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let server_addr = socket.local_addr().unwrap();
+		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
+		let (reset_tx, _) = broadcast::channel(1);
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+		let pacing_enabled = Arc::new(AtomicBool::new(true));
+
+		// 35 Mb/s stream -> 52.5 Mb/s paced (6.5625 MB/s): 80 shards * 1408B (~118 KB wire) takes ~17.1 ms.
+		spawn_handle_video_packets(
+			packet_rx,
+			socket,
+			PacingControl {
+				enabled: pacing_enabled.clone(),
+				bytes_per_sec: pacing_bytes_per_sec(Some(35_000_000), 28_000_000, 20),
+			},
+			start.waiter(),
+			reset_tx,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+		);
+		start.trigger();
+
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let _ = socket2::SockRef::from(&client).set_recv_buffer_size(2 * 1024 * 1024);
+		client.send_to(b"PING", server_addr).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+
+		let in_flight = Arc::new(AtomicUsize::new(0));
+		let shard_count = 80usize;
+		let shard_size = 1408usize;
+		let mut buf = vec![0u8; shard_size + 64];
+
+		let make_batch = |fill: u8| {
+			PacketBatch::with_shards(
+				ShardBatch::from_raw(vec![fill; shard_count * shard_size], shard_size),
+				&in_flight,
+			)
+		};
+
+		// Pacing initially ON.
+		let t0 = Instant::now();
+		packet_tx.send(make_batch(0xAB)).await.unwrap();
+		for _ in 0..shard_count {
+			let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+				.await
+				.expect("timed out waiting for paced packet")
+				.unwrap();
+			assert_eq!(len, shard_size);
+		}
+		let paced_elapsed = t0.elapsed();
+		assert!(
+			paced_elapsed >= Duration::from_millis(12),
+			"expected paced batch to take >=12 ms, got {paced_elapsed:?}"
+		);
+
+		// Toggle pacing OFF live.
+		pacing_enabled.store(false, Ordering::Relaxed);
+		let t1 = Instant::now();
+		packet_tx.send(make_batch(0xCD)).await.unwrap();
+		for _ in 0..shard_count {
+			let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+				.await
+				.expect("timed out waiting for unpaced packet")
+				.unwrap();
+			assert_eq!(len, shard_size);
+		}
+		let unpaced_elapsed = t1.elapsed();
+		assert!(
+			unpaced_elapsed < Duration::from_millis(10),
+			"expected unpaced batch to finish quickly, got {unpaced_elapsed:?}"
+		);
+
+		// Toggle pacing back ON live.
+		pacing_enabled.store(true, Ordering::Relaxed);
+		let t2 = Instant::now();
+		packet_tx.send(make_batch(0xEF)).await.unwrap();
+		for _ in 0..shard_count {
+			let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+				.await
+				.expect("timed out waiting for re-paced packet")
+				.unwrap();
+			assert_eq!(len, shard_size);
+		}
+		let repaced_elapsed = t2.elapsed();
+		assert!(
+			repaced_elapsed >= Duration::from_millis(12),
+			"expected re-paced batch to take >=12 ms, got {repaced_elapsed:?}"
+		);
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+	}
+
+	#[tokio::test]
+	async fn paced_sender_applies_in_flight_backpressure_and_drains() {
+		use std::sync::atomic::AtomicUsize;
+		use std::time::Duration;
+
+		use super::shard_batch::ShardBatch;
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let server_addr = socket.local_addr().unwrap();
+		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
+		let (reset_tx, _) = broadcast::channel(1);
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+		let pacing_enabled = Arc::new(AtomicBool::new(true));
+
+		// Floor at 10 Mb/s (1.25 MB/s): a 120-shard (~177 KB wire) batch takes ~137 ms to pace.
+		spawn_handle_video_packets(
+			packet_rx,
+			socket,
+			PacingControl {
+				enabled: pacing_enabled.clone(),
+				bytes_per_sec: pacing_bytes_per_sec(None, 0, 0),
+			},
+			start.waiter(),
+			reset_tx,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+		);
+		start.trigger();
+
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let _ = socket2::SockRef::from(&client).set_recv_buffer_size(2 * 1024 * 1024);
+		client.send_to(b"PING", server_addr).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+
+		let in_flight = Arc::new(AtomicUsize::new(0));
+		let shard_size = 1408usize;
+		let make_slow_batch = || {
+			PacketBatch::with_shards(
+				ShardBatch::from_raw(vec![0x42; 120 * shard_size], shard_size),
+				&in_flight,
+			)
+		};
+
+		// Queue one slow batch and wait for the sender to dequeue it (freeing its slot while it paces).
+		packet_tx.try_send(make_slow_batch()).unwrap();
+		tokio::time::timeout(Duration::from_secs(1), async {
+			while in_flight.load(Ordering::Relaxed) > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("sender did not dequeue initial batch");
+
+		// While the first batch is still pacing, subsequent frames fill the bounded queue and hold
+		// all MAX_FRAMES_IN_FLIGHT slots so the pipeline drops new captures pre-encode.
+		for _ in 0..MAX_FRAMES_IN_FLIGHT {
+			packet_tx.try_send(PacketBatch::holding_slot(&in_flight)).unwrap();
+		}
+		assert_eq!(in_flight.load(Ordering::Relaxed), MAX_FRAMES_IN_FLIGHT);
+		assert_eq!(packet_tx.capacity(), 0);
+
+		// Once the paced batch finishes, the queued slots drain cleanly.
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while in_flight.load(Ordering::Relaxed) > 0 {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("queued in-flight slots did not drain after paced batch finished");
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
 }
