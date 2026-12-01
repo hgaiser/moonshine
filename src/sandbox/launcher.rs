@@ -222,6 +222,9 @@ impl SandboxedApplication {
 		// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
 		// AppImage runtime extracts the image instead. The application's environment can override it.
 		command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+		// The sandbox has no udev database, so gilrs (Rust) finds no pad through udev. With this
+		// it watches `/dev/input` with inotify, as SDL does with `/run/host/container-manager`.
+		command.env("GILRS_DISABLE_UDEV", "1");
 		for entry in &spec.envs {
 			if let Some((key, value)) = entry.split_once('=') {
 				command.env(key, value);
