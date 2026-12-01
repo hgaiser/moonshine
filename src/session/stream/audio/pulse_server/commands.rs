@@ -933,6 +933,14 @@ fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &pulse::SampleSp
 			.next_multiple_of(attr.minimum_request_length)
 			.min(attr.target_length);
 	}
+
+	// Mirrors PulseAudio's cap: a client that writes only in whole blocks can stop just short
+	// of the target, so playback must start before the buffer is completely full.
+	// A small max_length can push the target below minreq; never cap to 0, which would cork.
+	let max_prebuf = (attr.target_length + frame_size as u32)
+		.saturating_sub(attr.minimum_request_length)
+		.max(frame_size as u32);
+	attr.pre_buffering = attr.pre_buffering.min(max_prebuf);
 }
 
 fn write_reply<T: pulse::CommandReply + std::fmt::Debug>(
@@ -987,5 +995,32 @@ fn sink_input_info_from_stream(stream: &PlaybackStream, client_id: u32) -> pulse
 		has_volume: true,
 		volume_writable: true,
 		..Default::default()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Celeste's SDL 2.0.14 writes only whole blocks. The 60 ms floor raises its target to
+	/// a length that is not a multiple of its blocks, so it must not need a full target to start.
+	#[test]
+	fn prebuffering_starts_short_of_the_target() {
+		let spec = pulse::SampleSpec {
+			format: pulse::SampleFormat::S16Le,
+			channels: 2,
+			sample_rate: 48000,
+		};
+		let mut attr = pulse::stream::BufferAttr {
+			max_length: u32::MAX,
+			target_length: 8192,
+			pre_buffering: u32::MAX,
+			minimum_request_length: 2048,
+			fragment_size: u32::MAX,
+		};
+		configure_buffer(&mut attr, &spec);
+
+		assert_eq!(attr.target_length, 11520);
+		assert_eq!(attr.pre_buffering, 11520 + 4 - 2048);
 	}
 }
