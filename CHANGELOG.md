@@ -7,18 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.21.0] - 03-12-2026
+
 ### Added
 
-- Add an application scanner for the Linux Epic Games Launcher (EGL v2), which lists the games it has installed and launches them through its deep links.
+- Add an application scanner for the Linux Epic Games Launcher (EGL v2), which lists the games it has installed and launches them through its deep links, @antomanc (#292)
 - Stream PyroWave to the browser: a wavelet codec for low delay at a high bitrate, decoded with WebGPU. Select it in the advanced options of the browser stream, with 4:4:4 if wanted. It works in SDR and HDR; Moonlight cannot use it.
 - Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
 - Draw layer-shell surfaces, such as desktop notifications and the quick menu and in-game overlay of launchers like Heronite, over the game without taking its focus, by updating ferriscope to v0.4.0.
+- Ask before the stream page of the control panel stops a stream.
 
 ### Fixed
 
 - Show HDR in `moonshine-gamescope` and other nested compositors, and fix black HDR frames on NVIDIA in games made for DXGI, such as Indiana Jones and the Great Circle, by updating ferriscope to v0.3.0.
 - Bring a game that a Wayland launcher such as Heronite starts to the front, instead of keeping it behind the launcher, by updating ferriscope to v0.4.0. (#291)
 - Fix blue and green colours in SDR 4:4:4 streams, by updating pixelforge to v0.15.0.
+- Let gamescope start in the sandbox, which now has its own `/tmp/.X11-unix`.
+- Let applications that use gilrs find the stream's gamepads in the sandbox.
+- Send the audio of SDL applications to the stream: they now use PulseAudio instead of PipeWire.
+- Start the audio of applications that write whole blocks, such as games on SDL 2.0.14.
+- Answer PulseAudio's `SendObjectMessage` with "no such entity", as PulseAudio does.
 
 ## [v0.20.0] - 29-11-2026
 
