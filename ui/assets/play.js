@@ -72,14 +72,21 @@ async function load() {
 // A session can start or stop elsewhere (Moonlight, the control panel): follow it.
 setInterval(load, 3000);
 
-/// Stop the running session, on the second click: the first one asks for it.
-async function stopStream() {
+/// Ask before the running session stops, as the control panel does: the application closes. The
+/// question is the button's `data-confirm`.
+function stopStream() {
+  if ($("#s-stop-confirm")) return;
   const button = $("#s-stop");
-  if (!button.dataset.sure) {
-    button.dataset.sure = "1";
-    button.textContent = "Stop the stream: the application closes";
-    return;
-  }
+  button.closest(".sheet-actions").insertAdjacentHTML("beforebegin", `
+    <div class="confirm" id="s-stop-confirm"><span>${esc(button.dataset.confirm)}</span>
+      <button type="button" class="btn sm" id="s-stop-no">Keep streaming</button><button type="button" class="btn sm danger solid" id="s-stop-yes">Stop stream</button></div>`);
+  $("#s-stop-no").onclick = () => { $("#s-stop-confirm").remove(); button.focus(); };
+  $("#s-stop-yes").onclick = () => sendStop($("#s-stop-yes"));
+  $("#s-stop-no").focus();
+}
+
+/// Stop the running session.
+async function sendStop(button) {
   button.disabled = true;
   try {
     const res = await fetch("/api/action", {
@@ -120,7 +127,7 @@ function render(snap, pick = null, keep = null) {
     show(`
       ${message ? `<p class="note">${esc(message)}</p>` : ""}
       <p>${esc(s.device || "Another device")} ${s.phase === "streaming" ? "streams" : "starts"} ${esc(s.application || "an application")} now. To start a stream here, stop that stream first. The application closes.</p>
-      <div class="sheet-actions"><button type="button" class="btn danger" id="s-stop">Stop the stream</button></div>`);
+      <div class="sheet-actions"><button type="button" class="btn danger" id="s-stop" data-confirm="Stop the stream? ${esc(s.application || "The application")} closes and ${esc(s.device || "the other device")} disconnects.">Stop the stream</button></div>`);
     $("#s-stop").onclick = stopStream;
     return;
   }
@@ -172,7 +179,7 @@ function render(snap, pick = null, keep = null) {
       ${rejoin ? "" : `<div class="field"><label class="switch"><input type="checkbox" id="s-own" ${own ? "checked" : ""}><span>Remember these options for this application</span></label><span class="help">The next stream of this application uses these options again. Without this, it uses the options of the last stream.</span></div>`}
     </div></details>
     <div class="sheet-actions">
-      ${rejoin ? '<button type="button" class="btn danger" id="s-stop">Stop the stream</button>' : ""}
+      ${rejoin ? `<button type="button" class="btn danger" id="s-stop" data-confirm="Stop the stream? ${esc(session.application || "The application")} closes, and you cannot reconnect to it.">Stop the stream</button>` : ""}
       <button type="submit" class="btn primary" id="s-go" ${missing || (!rejoin && !apps.length) ? "disabled" : ""}>${rejoin ? "Reconnect" : "Start streaming"}</button>
     </div>`);
 
