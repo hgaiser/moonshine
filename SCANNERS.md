@@ -106,6 +106,8 @@ command = ["epic-games-launcher", "com.epicgames.launcher://apps/{app_id}?action
 - Box art comes from the launcher's image cache, for art it has already downloaded.
 - Games installed as add-ons (DLC) and Fab content are skipped: the launcher starts add-ons through their base game.
 - The default data directory is `~/.local/share/com.epicgames.eglv2`. Set `data_dir` to use a different one.
+- The default cache directory, with the image cache, is `~/.cache/com.epicgames.eglv2`. Set `cache_dir` to use a different one.
+- A game that the launcher's catalog cache does not know yet gets a deep link with its artifact id, which may not start it, and the scan logs a warning. The next scan after the launcher refreshes its catalog corrects the link.
 - This reads the data of the Linux launcher (EGL v2). The older Windows launcher under Wine keeps its installations elsewhere and is not scanned.
 - The Linux launcher is distributed as an AppImage. If you use that instead of a package, set `command` to the absolute path of the AppImage.
 

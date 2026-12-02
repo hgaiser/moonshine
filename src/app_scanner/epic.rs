@@ -13,6 +13,11 @@ pub struct EpicApplicationScannerConfig {
 	#[serde(default = "default_data_dir")]
 	pub data_dir: PathBuf,
 
+	/// Path to the launcher's cache directory, which holds its image cache (ie.
+	/// `~/.cache/com.epicgames.eglv2`).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_dir: Option<PathBuf>,
+
 	/// The command to run.
 	pub command: Vec<String>,
 
@@ -66,6 +71,12 @@ const BOXART_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "ico"
 
 fn default_data_dir() -> PathBuf {
 	dirs::data_dir()
+		.unwrap_or_else(|| PathBuf::from("."))
+		.join("com.epicgames.eglv2")
+}
+
+fn default_cache_dir() -> PathBuf {
+	dirs::cache_dir()
 		.unwrap_or_else(|| PathBuf::from("."))
 		.join("com.epicgames.eglv2")
 }
@@ -241,7 +252,17 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 
 		// The launcher names a release by its own app id (the `releaseInfo`
 		// entry for the installed platform), which is not the artifact id.
-		let app_name = release_app_name(catalog_item, installation.platform.as_deref(), artifact_id);
+		let app_name = release_app_name(catalog_item, installation.platform.as_deref()).unwrap_or_else(|| {
+			// The artifact id is a last resort: it is not the launcher's name for
+			// the release, so the deep link may not start the game. The catalog
+			// cache is part of the fingerprint, so the next scan after the
+			// launcher refreshes it corrects the link.
+			tracing::warn!(
+				"The Epic catalog cache has no app name for {namespace}:{item_id}; its deep link uses the artifact id \
+				 {artifact_id:?}, which may not start the game."
+			);
+			artifact_id.to_string()
+		});
 
 		// The same game can be recorded under more than one installation id
 		// (for example after a move), so keep the first one only.
@@ -378,8 +399,12 @@ fn catalog_paths(data_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Read the catalog entries that have a title or art to offer.
+///
+/// An item in more than one environment's catalog takes the entry of the last
+/// one, unless that entry has no releases and an earlier one has: the releases
+/// give the deep link its app name.
 fn read_catalogs(paths: &[PathBuf]) -> HashMap<String, CatalogItem> {
-	let mut items = HashMap::new();
+	let mut items: HashMap<String, CatalogItem> = HashMap::new();
 
 	for path in paths {
 		let contents = match std::fs::read_to_string(path) {
@@ -402,7 +427,13 @@ fn read_catalogs(paths: &[PathBuf]) -> HashMap<String, CatalogItem> {
 			let Some(item) = entry.item else {
 				continue;
 			};
-			if item.title.as_deref().is_some_and(|title| !title.trim().is_empty()) || !item.key_images.is_empty() {
+			let useful =
+				item.title.as_deref().is_some_and(|title| !title.trim().is_empty()) || !item.key_images.is_empty();
+			let loses_releases = item.release_info.is_empty()
+				&& items
+					.get(&item_id)
+					.is_some_and(|earlier| !earlier.release_info.is_empty());
+			if useful && !loses_releases {
 				items.insert(item_id, item);
 			}
 		}
@@ -411,15 +442,16 @@ fn read_catalogs(paths: &[PathBuf]) -> HashMap<String, CatalogItem> {
 	items
 }
 
-/// The launcher's own name for an installed release.
+/// The launcher's own name for an installed release, or `None` when the catalog
+/// has none.
 ///
 /// This is the `appId` of the matching `releaseInfo` entry, not the artifact id
 /// from the installations log. The deep link needs the former: Fortnite, for
-/// example, is `fn:4fe75bbc…:Fortnite`, while its artifact id is a hash.
-fn release_app_name(item: Option<&CatalogItem>, platform: Option<&str>, fallback: &str) -> String {
-	let Some(item) = item else {
-		return fallback.to_string();
-	};
+/// example, is `fn:4fe75bbc…:Fortnite`, while its artifact id is a hash. When no
+/// release lists the installed platform, the first release with an app id is
+/// the best guess.
+fn release_app_name(item: Option<&CatalogItem>, platform: Option<&str>) -> Option<String> {
+	let item = item?;
 
 	let matching = platform.and_then(|platform| {
 		item.release_info.iter().find(|release| {
@@ -429,14 +461,19 @@ fn release_app_name(item: Option<&CatalogItem>, platform: Option<&str>, fallback
 				.any(|release| release.eq_ignore_ascii_case(platform))
 		})
 	});
+	if matching.is_none() && !item.release_info.is_empty() {
+		tracing::debug!(
+			"No Epic release of {:?} lists the installed platform {platform:?}; using the first release with an app id.",
+			item.title
+		);
+	}
 
 	matching
 		.into_iter()
 		.chain(item.release_info.iter())
 		.filter_map(|release| release.app_id.as_deref())
 		.find(|app_name| !app_name.is_empty())
-		.unwrap_or(fallback)
-		.to_string()
+		.map(str::to_string)
 }
 
 /// Percent-encode one component of a deep link.
@@ -455,11 +492,10 @@ fn encode_component(value: &str) -> String {
 
 /// The directory in which the launcher caches the images its UI has shown.
 fn cache_images_dir(config: &EpicApplicationScannerConfig) -> PathBuf {
-	let cache = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
+	let cache = config.cache_dir.clone().unwrap_or_else(default_cache_dir);
 	// With a profile, the launcher keeps its cache in the profile's home too.
 	super::resolve_path(&cache, config.profile.as_deref())
 		.unwrap_or(cache)
-		.join("com.epicgames.eglv2")
 		.join("images")
 }
 
@@ -524,9 +560,7 @@ fn cached_image(images: &HashMap<String, PathBuf>, image: &KeyImage) -> Option<P
 
 #[cfg(test)]
 mod tests {
-	use std::env;
 	use std::fs;
-	use std::sync::Mutex;
 	use std::thread::sleep;
 	use std::time::Duration;
 
@@ -534,11 +568,11 @@ mod tests {
 
 	use super::*;
 
-	/// Serialises the tests that change `XDG_CACHE_HOME`.
-	static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
+	/// A scanner for `data_dir`, with its image cache next to it, so no test
+	/// reads the real cache or changes the environment.
 	fn scanner_config(data_dir: PathBuf) -> EpicApplicationScannerConfig {
 		EpicApplicationScannerConfig {
+			cache_dir: Some(data_dir.join("launcher-cache")),
 			data_dir,
 			command: vec![
 				"epic-games-launcher".to_string(),
@@ -809,11 +843,9 @@ mod tests {
 
 	#[test]
 	fn the_fingerprint_tracks_cached_box_art() {
-		let _lock = ENV_MUTEX.lock().unwrap();
-
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path().join("data");
-		let cache_home = tempdir.path().join("cache-home");
+		let cache_dir = tempdir.path().join("cache");
 
 		write_installations(
 			&data_dir,
@@ -822,25 +854,76 @@ mod tests {
 			],
 		);
 
-		let previous = env::var_os("XDG_CACHE_HOME");
-		unsafe { env::set_var("XDG_CACHE_HOME", &cache_home) };
-
-		let config = scanner_config(data_dir);
+		let config = EpicApplicationScannerConfig {
+			cache_dir: Some(cache_dir.clone()),
+			..scanner_config(data_dir)
+		};
 		let before = source_fingerprint(&config);
 
 		sleep(Duration::from_millis(10));
-		let images = cache_home.join("com.epicgames.eglv2/images");
+		let images = cache_dir.join("images");
 		fs::create_dir_all(&images).unwrap();
 		fs::write(images.join("aabbcc.jpg"), b"jpeg").unwrap();
 
-		let after = source_fingerprint(&config);
+		assert_ne!(source_fingerprint(&config), before);
+	}
 
-		match previous {
-			Some(value) => unsafe { env::set_var("XDG_CACHE_HOME", value) },
-			None => unsafe { env::remove_var("XDG_CACHE_HOME") },
+	#[test]
+	fn scans_box_art_from_the_cache_dir() {
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path();
+
+		write_installations(
+			data_dir,
+			&[
+				r#"{"installationId":"a","complete":true,"dir":"/games/Game","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
+			],
+		);
+		write_catalog(
+			data_dir,
+			r#"{"items":{"item":{"item":{"title":"Game","keyImages":[{"type":"DieselGameBoxTall","md5":"AABBCC"}]}}}}"#,
+		);
+		let config = scanner_config(data_dir.to_path_buf());
+		let images = config.cache_dir.clone().unwrap().join("images");
+		fs::create_dir_all(&images).unwrap();
+		fs::write(images.join("aabbcc.png"), b"png").unwrap();
+
+		let applications = scan_epic_applications(&config).unwrap();
+
+		assert_eq!(applications[0].boxart, Some(images.join("aabbcc.png")));
+	}
+
+	#[test]
+	fn a_later_catalog_does_not_drop_the_releases_of_an_earlier_one() {
+		let tempdir = tempdir().unwrap();
+		let data_dir = tempdir.path();
+
+		write_installations(
+			data_dir,
+			&[
+				r#"{"installationId":"a","complete":true,"dir":"/games/Game","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"artifact-hash"}"#,
+			],
+		);
+		// `dev` sorts before `prod`, so the `prod` entry comes last.
+		for (environment, item) in [
+			(
+				"dev",
+				r#"{"title":"Game","releaseInfo":[{"appId":"GameApp","platform":["Windows"]}]}"#,
+			),
+			("prod", r#"{"title":"Game (renamed)"}"#),
+		] {
+			let path = data_dir.join("cache").join(environment).join(CATALOG_FILE);
+			fs::create_dir_all(path.parent().unwrap()).unwrap();
+			fs::write(path, format!(r#"{{"items":{{"item":{{"item":{item}}}}}}}"#)).unwrap();
 		}
 
-		assert_ne!(before, after);
+		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
+
+		assert_eq!(applications[0].title, "Game");
+		assert_eq!(
+			applications[0].command[1],
+			"com.epicgames.launcher://apps/ns%3Aitem%3AGameApp?action=launch&silent=true"
+		);
 	}
 
 	#[test]
@@ -873,8 +956,6 @@ mod tests {
 
 	#[test]
 	fn the_fingerprint_tracks_the_installations_log() {
-		let _lock = ENV_MUTEX.lock().unwrap();
-
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
 
