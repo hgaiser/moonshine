@@ -323,6 +323,8 @@ pub(crate) fn inject_hdr_metadata(data: &[u8], metadata: &HdrMetadata, format: V
 		VideoFormat::H264 => inject_h264_sei(data, metadata),
 		VideoFormat::Hevc => inject_h265_sei(data, metadata),
 		VideoFormat::Av1 => inject_av1_metadata(data, metadata),
+		// A PyroWave frame header says only that the frame is HDR10; it has no place for metadata.
+		VideoFormat::PyroWave => data.to_vec(),
 	}
 }
 

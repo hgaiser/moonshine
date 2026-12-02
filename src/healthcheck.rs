@@ -34,6 +34,9 @@ pub struct HealthReport {
 	pub all_fatal_passed: bool,
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
+	/// Whether the GPU runs PyroWave, which only the browser stream offers. Kept out of
+	/// `supported_codecs`, which Moonlight clients see.
+	pub pyrowave_supported: bool,
 	pub dma_buf_supported: bool,
 	pub gpu_name: String,
 	pub duration: Duration,
@@ -48,6 +51,7 @@ pub struct HealthReport {
 pub struct Capabilities {
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
+	pub pyrowave_supported: bool,
 	pub dma_buf_supported: bool,
 	pub gpu_name: String,
 }
@@ -215,6 +219,7 @@ pub fn probe_capabilities(config: Option<&Config>, gpu: &GpuContext) -> Capabili
 		all_fatal_passed: true,
 		supported_codecs: 0,
 		hdr_supported: false,
+		pyrowave_supported: false,
 		dma_buf_supported: false,
 		gpu_name: String::new(),
 		duration: Duration::ZERO,
@@ -225,6 +230,7 @@ pub fn probe_capabilities(config: Option<&Config>, gpu: &GpuContext) -> Capabili
 	Capabilities {
 		supported_codecs: report.supported_codecs,
 		hdr_supported: report.hdr_supported,
+		pyrowave_supported: report.pyrowave_supported,
 		dma_buf_supported: report.dma_buf_supported,
 		gpu_name: report.gpu_name,
 	}
@@ -278,6 +284,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 		all_fatal_passed: true,
 		supported_codecs: 0,
 		hdr_supported: false,
+		pyrowave_supported: false,
 		dma_buf_supported: false,
 		gpu_name: String::new(),
 		duration: Duration::ZERO,
@@ -696,6 +703,12 @@ fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>) {
 	}
 
 	report.supported_codecs = supported;
+
+	// PyroWave runs on compute shaders, for the browser stream only.
+	report.pyrowave_supported = ctx.supports_pyrowave();
+	if report.pyrowave_supported {
+		names.push("PyroWave (browser only)");
+	}
 
 	if names.is_empty() {
 		report.add_failed(

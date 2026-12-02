@@ -71,6 +71,8 @@ pub enum VideoCodec {
 	H264,
 	Hevc,
 	Av1,
+	/// PyroWave, decoded with WebGPU in the browser. Only when the browser asks for it alone.
+	Pyrowave,
 }
 
 /// What the browser wants to stream.
@@ -91,6 +93,9 @@ pub struct StreamRequest {
 	/// Whether a new session streams HDR (HDR10: 10 bits, BT.2020, PQ).
 	#[serde(default)]
 	pub hdr: bool,
+	/// Whether a new PyroWave session keeps full chroma (4:4:4). The other codecs ignore it.
+	#[serde(default)]
+	pub yuv444: bool,
 	/// Audio channels for a new session: 2, 6 (5.1) or 8 (7.1).
 	#[serde(default = "stereo")]
 	pub audio_channels: u8,

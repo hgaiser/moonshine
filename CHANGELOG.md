@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Stream PyroWave to the browser: a wavelet codec for low delay at a high bitrate, decoded with WebGPU. Select it in the advanced options of the browser stream, with 4:4:4 if wanted. It works in SDR and HDR; Moonlight cannot use it.
 - Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
 - Draw layer-shell surfaces, such as desktop notifications and the quick menu and in-game overlay of launchers like Heronite, over the game without taking its focus, by updating ferriscope to v0.4.0.
 

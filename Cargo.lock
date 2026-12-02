@@ -2861,8 +2861,7 @@ dependencies = [
 [[package]]
 name = "pixelforge"
 version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c43230306c3ad3adfd3196437944b76025dcb078cc4e1053a8015052c01fba5"
+source = "git+https://github.com/hgaiser/pixelforge?branch=feat%2Fpyrowave#85f3702b466c7dbefe0d42a08c8944d6eef5ddf7"
 dependencies = [
  "futures-channel",
  "futures-core",

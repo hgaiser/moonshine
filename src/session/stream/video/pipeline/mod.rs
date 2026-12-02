@@ -4,6 +4,7 @@
 //! and packetization for network transmission.
 
 mod dmabuf;
+mod encoder;
 mod fence;
 mod hdr_sei;
 
@@ -33,10 +34,12 @@ use crate::session::stream::video::{
 
 pub(crate) use dmabuf::KcmpProbe;
 use dmabuf::{DmaBufImporter, DmaBufPlane};
+use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
 
+use pixelforge::pyrowave::PyroWaveChroma;
 use pixelforge::{
-	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, EncodeFuture, Encoder, EncoderTuningMode, Frame,
-	PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
+	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, Encoder, EncoderTuningMode, Frame, PixelForgeError,
+	RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
 };
 
 /// Maximum number of frames in flight (submitted to the encoder but not yet
@@ -114,8 +117,14 @@ fn frame_colors(frame: FrameColorSpace, full_range: bool) -> (ColorSpec, StreamC
 }
 
 /// Whether the encoder currently writes an HDR10 stream.
-fn is_hdr(encoder: &Encoder) -> bool {
-	matches!(encoder.config().color, StreamColor::Hdr10 { .. })
+fn is_hdr(encoder: &StreamEncoder) -> bool {
+	matches!(encoder.color(), StreamColor::Hdr10 { .. })
+}
+
+/// Whether the consumer puts HDR metadata in the encoder's key frames: a video codec's, while it
+/// writes HDR10. A PyroWave frame header has no place for it.
+fn injects_hdr(encoder: &StreamEncoder) -> bool {
+	matches!(encoder, StreamEncoder::Video(_)) && is_hdr(encoder)
 }
 
 /// Whether an invalidation request for the lost display orders `first..=last`
@@ -275,10 +284,10 @@ struct FrameContext {
 /// Message from the encoding thread to the packet consumer thread, in
 /// submission order.
 enum ConsumerMessage {
-	/// A submitted frame's context together with the [`EncodeFuture`] that
-	/// resolves with its encoded packet. Awaiting the future yields the packet
+	/// A submitted frame's context together with the [`PendingPacket`] that
+	/// resolves with its encoded packet. Awaiting it yields the packet
 	/// for exactly this frame, so context and packet are paired by construction.
-	Frame(FrameContext, EncodeFuture),
+	Frame(FrameContext, PendingPacket),
 	/// Reset the RTP/frame counters (client reconnect/resume), so subsequent
 	/// packets restart from frame 1. Ordered with `Frame` messages so it takes
 	/// effect before any frame submitted after the reset. Carries the reset's
@@ -401,7 +410,7 @@ async fn run_packet_consumer(
 
 		let t_wait_started = std::time::Instant::now();
 		let consumer_queue_dur = t_wait_started.saturating_duration_since(frame_context.submitted_at);
-		let mut packet = match future.await {
+		let mut packet = match future.resolve().await {
 			Ok(packet) => packet,
 			Err(e) => {
 				// A frame whose bitstream overflowed its destination buffer was
@@ -425,7 +434,7 @@ async fn run_packet_consumer(
 
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
-		if packet.is_key_frame() && frame_context.inject_hdr {
+		if packet.key_frame && frame_context.inject_hdr {
 			// Fall back to default HDR10 metadata when the content provides none
 			// (e.g. scRGB swapchains carry no mastering metadata), staying
 			// consistent with the control-stream HDR metadata.
@@ -435,10 +444,10 @@ async fn run_packet_consumer(
 
 		// GPU hardware time and submit-to-bitstream-ready wall time come from
 		// pixelforge. Neither is interchangeable with the async future's wait.
-		let gpu_encode = packet.stats.gpu_time_ns.map(std::time::Duration::from_nanos);
-		let bitstream_ready = Some(std::time::Duration::from_nanos(packet.stats.wall_latency_ns));
+		let gpu_encode = packet.gpu_time;
+		let bitstream_ready = Some(packet.wall_latency);
 		let encoded_bytes = packet.data.len();
-		let is_key_frame = packet.is_key_frame();
+		let is_key_frame = packet.key_frame;
 
 		// Clients take the RTP timestamp (90 kHz) as the frame's presentation time.
 		let epoch = *epoch.get_or_insert(frame_context.created_at);
@@ -459,7 +468,7 @@ async fn run_packet_consumer(
 
 		let frame_type = if is_key_frame {
 			FrameType::Key
-		} else if packet.is_recovery_frame {
+		} else if packet.recovery_frame {
 			FrameType::Recovery
 		} else {
 			FrameType::Predicted
@@ -470,7 +479,7 @@ async fn run_packet_consumer(
 			BatchPayload::Encoded(EncodedFrame {
 				data: std::mem::take(&mut packet.data),
 				key_frame: is_key_frame,
-				recovery: packet.is_recovery_frame,
+				recovery: packet.recovery_frame,
 				frame_number,
 				captured_at: frame_context.created_at,
 			})
@@ -727,7 +736,7 @@ impl VideoPipelineInner {
 		tracing::debug!("Video pipeline stopped.");
 	}
 
-	fn create_encoder(&self) -> Result<(VideoContext, Encoder), String> {
+	fn create_encoder(&self) -> Result<(VideoContext, StreamEncoder), String> {
 		let ctx = &self.context;
 
 		// A new video context (its own device) on the process-wide instance (see
@@ -742,6 +751,7 @@ impl VideoPipelineInner {
 			VideoFormat::H264 => Codec::H264,
 			VideoFormat::Hevc => Codec::H265,
 			VideoFormat::Av1 => Codec::AV1,
+			VideoFormat::PyroWave => return self.create_pyrowave(context),
 		};
 
 		// Convert pixel format.
@@ -806,7 +816,33 @@ impl VideoPipelineInner {
 			)
 		})?;
 
-		Ok((context, encoder))
+		Ok((context, StreamEncoder::Video(encoder)))
+	}
+
+	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a
+	/// frame's format or colour changes.
+	fn create_pyrowave(&self, context: VideoContext) -> Result<(VideoContext, StreamEncoder), String> {
+		let ctx = &self.context;
+		if !context.supports_pyrowave() {
+			return Err("This GPU cannot run PyroWave".to_string());
+		}
+		let chroma = match ctx.chroma_sampling_type {
+			VideoChromaSampling::Yuv420 => PyroWaveChroma::Yuv420,
+			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
+		};
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.full_range);
+		let stream = PyroWaveStream::new(
+			context.clone(),
+			ctx.width,
+			ctx.height,
+			chroma,
+			ctx.dynamic_range == VideoDynamicRange::Hdr,
+			ctx.bitrate as u64,
+			ctx.fps,
+			Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)),
+			color,
+		);
+		Ok((context, StreamEncoder::PyroWave(stream)))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -815,7 +851,7 @@ impl VideoPipelineInner {
 		runtime: tokio::runtime::Handle,
 		frames: CompositorFrames,
 		context: VideoContext,
-		mut encoder: Encoder,
+		mut encoder: StreamEncoder,
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		mut idr_frame_request_rx: broadcast::Receiver<()>,
@@ -1018,7 +1054,7 @@ impl VideoPipelineInner {
 						match encoder.repeat() {
 							Ok(future) => {
 								let submitted_at = std::time::Instant::now();
-								let inject_hdr = is_hdr(&encoder);
+								let inject_hdr = injects_hdr(&encoder);
 								let frame_context = FrameContext {
 									created_at: now,
 									sequence: None,
@@ -1239,7 +1275,7 @@ impl VideoPipelineInner {
 						// Hand this frame's context plus its packet future to the
 						// consumer thread, which awaits the future, injects HDR SEI if
 						// needed, packetizes and sends it, and records stats.
-						let inject_hdr = is_hdr(&encoder);
+						let inject_hdr = injects_hdr(&encoder);
 						let frame_context = FrameContext {
 							created_at: captured_at,
 							sequence: Some(sequence),

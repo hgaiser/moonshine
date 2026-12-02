@@ -6,8 +6,10 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
 
 const RESOLUTIONS = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 
-/// Moonlight's default bitrate (20 Mb/s at 1080p60), scaled with the pixel rate.
-function autoBitrate(w, h, fps) {
+/// Moonlight's default bitrate (20 Mb/s at 1080p60), scaled with the pixel rate. PyroWave needs far
+/// more: 1 bit per pixel (about 125 Mb/s at 1080p60), 1.5 with full chroma.
+function autoBitrate(w, h, fps, pyrowave = false, yuv444 = false) {
+  if (pyrowave) return Math.max(20000, Math.min(500000, Math.round(w * h * fps * (yuv444 ? 1.5 : 1) / 1e6) * 1000));
   return Math.max(5000, Math.min(150000, Math.round(20000 * (w * h * fps) / (1920 * 1080 * 60) / 1000) * 1000));
 }
 
@@ -27,7 +29,8 @@ try {
 
 // The last choices, in this browser: { app, size ("native" or [w, h]), fps, audioMode ("auto", 2, 6
 // or 8; "audio" was the old fixed choice and is ignored), hdrMode ("auto"
-// or "off"), codec ("auto", "hevc", "h264" or "av1"), fullscreen, stats, bitrate ({ kbps, width, height, fps } only when the user changed
+// or "off"), codec ("auto", "hevc", "h264", "av1" or "pyrowave"), yuv444 (full chroma, for PyroWave),
+// fullscreen, stats, bitrate ({ kbps, width, height, fps, pyrowave } only when the user changed
 // the default), mouse ("raw" or "accelerated"), apps ({ [app id]: the advanced options to use for
 // that application }) }.
 const CHOICES = "moonshine-stream-choices";
@@ -156,7 +159,7 @@ function render(snap, pick = null, keep = null) {
   const sizeIndex = Array.isArray(last.size) ? Math.max(0, sizes.findIndex(r => r[0] === last.size[0] && r[1] === last.size[1])) : 0;
   const lastFps = [30, 60, 120].includes(last.fps) ? last.fps : 60;
   const hdrMode = last.hdrMode === "off" ? "off" : "auto";
-  const lastCodec = ["hevc", "h264", "av1"].includes(last.codec) ? last.codec : "auto";
+  const lastCodec = ["hevc", "h264", "av1", "pyrowave"].includes(last.codec) ? last.codec : "auto";
   const mouse = last.mouse === "accelerated" ? "accelerated" : "raw";
 
   show(`
@@ -169,9 +172,10 @@ function render(snap, pick = null, keep = null) {
     <details class="adv" ${keep?.open ? "open" : ""}><summary><strong>Advanced options</strong><span class="adv-sum muted" id="s-adv-sum"></span></summary><div style="display:grid;gap:14px">
       ${rejoin ? "" : `<div class="field"><label for="s-size">Resolution</label><select id="s-size">${sizes.map((r, i) => `<option value="${i}" ${i === sizeIndex ? "selected" : ""}>${r[0]} × ${r[1]}${i === 0 ? " (this screen)" : ""}</option>`).join("")}</select></div>`}
       ${rejoin ? "" : `<div class="field"><label for="s-fps">Frame rate</label><select id="s-fps">${[60, 120, 30].map(f => `<option value="${f}" ${f === lastFps ? "selected" : ""}>${f}</option>`).join("")}</select></div>`}
-      <div class="field"><label for="s-rate">Bitrate (Mb/s)</label><input type="number" id="s-rate" min="1" max="500" step="1"><span class="help">The whole stream, with FEC and audio. The default follows Moonlight: 20 Mb/s at 1080p60.</span></div>
+      <div class="field"><label for="s-rate">Bitrate (Mb/s)</label><input type="number" id="s-rate" min="1" max="500" step="1"><span class="help" id="s-rate-help"></span></div>
       ${rejoin ? "" : `<div class="field"><label for="s-hdr">HDR</label><select id="s-hdr"><option value="auto" ${hdrMode === "auto" ? "selected" : ""}>Automatic</option><option value="off" ${hdrMode === "off" ? "selected" : ""}>Off</option></select><span class="help" id="s-hdr-help"></span></div>`}
       ${rejoin ? "" : `<div class="field"><label for="s-codec">Video codec</label><select id="s-codec"><option value="auto">Automatic</option></select><span class="help" id="s-codec-help"></span></div>`}
+      ${rejoin ? "" : `<div class="field" id="s-444-field" hidden><label class="switch"><input type="checkbox" id="s-444" ${last.yuv444 ? "checked" : ""}><span>Full chroma (4:4:4)</span></label><span class="help">Colour at the full resolution, for sharp coloured text. It takes about half more bitrate.</span></div>`}
       ${rejoin ? "" : `<div class="field"><label for="s-audio">Audio</label><select id="s-audio"><option value="auto">Automatic (${audioName(autoChannels)})</option>${AUDIO.map(([n, l]) => `<option value="${n}" ${n === audioMode ? "selected" : ""}>${l}</option>`).join("")}</select><span class="help">This device has ${speakers} audio channel${speakers === 1 ? "" : "s"}. Automatic selects the most channels that it takes. The browser mixes more channels down to fit.</span></div>`}
       <div class="field"><label for="s-mouse">Captured mouse</label><select id="s-mouse"><option value="raw" ${mouse === "raw" ? "selected" : ""}>Raw (for games)</option><option value="accelerated" ${mouse === "accelerated" ? "selected" : ""}>Accelerated (as on this device)</option></select><span class="help">The first click in the stream captures the mouse. Raw motion has no acceleration, for exact aim in games. Accelerated motion moves as the pointer of this device, for desktop work.</span></div>
       <div class="field"><label class="switch"><input type="checkbox" id="s-pad" ${last.controller ? "checked" : ""}><span>Show the on-screen controller</span></label><span class="help">A gamepad on top of the stream, for a touch screen. Touches next to its controls go to the stream as before. The Controller button in the stream bar shows or hides it during the stream.</span></div>
@@ -186,12 +190,21 @@ function render(snap, pick = null, keep = null) {
   const size = () => rejoin ? [session.width, session.height] : sizes[Number($("#s-size")?.value || 0)];
   const fps = () => rejoin ? session.fps : Number($("#s-fps")?.value || 60);
   const channels = () => { const v = $("#s-audio")?.value; return !v || v === "auto" ? autoChannels : Number(v); };
-  // The default bitrate follows the size and frame rate. A bitrate that the user typed comes back
-  // only with the same size and frame rate.
+  const codec = () => { const c = $("#s-codec")?.value; return c && c !== "auto" ? c : null; };
+  // On reconnect, the session's codec.
+  const pyrowave = () => rejoin ? session?.stream?.codec === "PyroWave" : codec() === "pyrowave";
+  const yuv444 = () => pyrowave() && Boolean($("#s-444")?.checked);
+  // The default bitrate follows the size, frame rate and codec. A bitrate that the user typed comes
+  // back only with the same size and frame rate, and PyroWave or not.
   const update = () => {
     const [w, h] = size(), b = last.bitrate;
-    const custom = b && b.width === w && b.height === h && b.fps === fps();
-    $("#s-rate").value = (custom ? b.kbps : autoBitrate(w, h, fps())) / 1000;
+    const custom = b && b.width === w && b.height === h && b.fps === fps() && Boolean(b.pyrowave) === pyrowave();
+    $("#s-rate").value = (custom ? b.kbps : autoBitrate(w, h, fps(), pyrowave(), yuv444())) / 1000;
+    $("#s-rate-help").textContent = pyrowave()
+      ? "The whole stream, with FEC and audio. PyroWave needs far more than the other codecs: the default is 1 bit per pixel (1.5 with full chroma), about 125 Mb/s at 1080p60."
+      : "The whole stream, with FEC and audio. The default follows Moonlight: 20 Mb/s at 1080p60.";
+    const full = $("#s-444-field");
+    if (full) full.hidden = !pyrowave();
     summary();
   };
   // The closed advanced options still show the stream's size, rate and bitrate.
@@ -206,16 +219,25 @@ function render(snap, pick = null, keep = null) {
 
   // The codecs that both this browser and this computer support. Automatic lets Moonshine select:
   // HEVC, then H.264, then AV1 (HEVC, then AV1 for HDR).
+  // PyroWave (decoded with WebGPU) only when chosen here.
   const names = player.CODEC_NAMES;
-  const codec = () => { const c = $("#s-codec")?.value; return c && c !== "auto" ? c : null; };
+  let noWebGpu = false;
   const codecs = (async () => {
     const server = (snap.server?.codecs || []).map(n => Object.keys(names).find(c => names[c] === n));
     const [all, tenBit] = await Promise.all([player.decodableCodecs(), player.decodableCodecs(true)]);
     const select = $("#s-codec");
     if (select) {
-      for (const c of ["hevc", "h264", "av1"].filter(c => all.includes(c) && server.includes(c))) {
+      for (const c of ["hevc", "h264", "av1", "pyrowave"].filter(c => all.includes(c) && server.includes(c))) {
         select.add(new Option(names[c], c, false, c === lastCodec));
       }
+      // This computer has PyroWave, but this browser cannot decode it: say why, rather than hide it.
+      if (server.includes("pyrowave") && !all.includes("pyrowave")) {
+        const option = new Option(`${names.pyrowave} (needs WebGPU)`, "pyrowave-unavailable");
+        option.disabled = true;
+        select.add(option);
+        noWebGpu = true;
+      }
+      update();
     }
     return tenBit;
   })();
@@ -230,7 +252,7 @@ function render(snap, pick = null, keep = null) {
     const problem = !snap.server?.hdr ? "HDR is off on this computer (hdr in the [compositor] table of config.toml)"
       : c === "h264" ? "H.264 has no HDR"
       : c && !tenBit.includes(c) ? `this browser cannot decode 10-bit ${names[c]}`
-      : await player.hdrProblem();
+      : await player.hdrProblem(c);
     hdr = !problem && $("#s-hdr").value === "auto";
     help.textContent = $("#s-hdr").value === "off" ? "The stream is SDR."
       : problem ? `The stream is SDR: ${problem}.`
@@ -240,15 +262,19 @@ function render(snap, pick = null, keep = null) {
     const help = $("#s-codec-help");
     if (!help) return;
     await codecs;
-    const count = $("#s-codec").options.length - 1;
-    help.textContent = codec() ? `The stream uses ${names[codec()]}.`
-      : count ? "Moonshine selects the first codec that this browser and this computer support: HEVC, then H.264, then AV1."
-      : "This browser and this computer have no codec in common.";
+    const count = [...$("#s-codec").options].filter(o => o.value !== "auto" && !o.disabled).length;
+    const webGpu = noWebGpu
+      ? " PyroWave needs WebGPU, which this browser does not give. In Chrome or Edge on Linux, turn on chrome://flags/#enable-unsafe-webgpu and chrome://flags/#enable-vulkan, then restart the browser."
+      : "";
+    help.textContent = (codec() ? `The stream uses ${names[codec()]}.`
+      : count ? "Moonshine selects the first codec that this browser and this computer support: HEVC, then H.264, then AV1. PyroWave, if listed, needs a fast network: it takes 5 to 10 times the bitrate, for less delay."
+      : "This browser and this computer have no codec in common.") + webGpu;
   };
   codecHelp();
   hdrHelp();
   $("#s-hdr")?.addEventListener("change", hdrHelp);
-  $("#s-codec")?.addEventListener("change", () => { codecHelp(); hdrHelp(); });
+  $("#s-codec")?.addEventListener("change", () => { codecHelp(); hdrHelp(); update(); });
+  $("#s-444")?.addEventListener("change", update);
 
   $("#s-stop")?.addEventListener("click", stopStream);
 
@@ -265,10 +291,11 @@ function render(snap, pick = null, keep = null) {
     const controller = Boolean($("#s-pad")?.checked);
     const mouseMode = $("#s-mouse")?.value === "accelerated" ? "accelerated" : "raw";
     const bitrateKbps = Math.round(Number($("#s-rate").value || 20) * 1000);
-    const custom = bitrateKbps !== autoBitrate(width, height, fps());
-    // A default bitrate removes only a typed bitrate for this size and frame rate.
-    const same = last.bitrate && last.bitrate.width === width && last.bitrate.height === height && last.bitrate.fps === fps();
-    const bitrate = custom ? { kbps: bitrateKbps, width, height, fps: fps() } : same ? null : last.bitrate ?? null;
+    const custom = bitrateKbps !== autoBitrate(width, height, fps(), pyrowave(), yuv444());
+    // A default bitrate removes only a typed bitrate for this size, frame rate and codec.
+    const same = last.bitrate && last.bitrate.width === width && last.bitrate.height === height && last.bitrate.fps === fps()
+      && Boolean(last.bitrate.pyrowave) === pyrowave();
+    const bitrate = custom ? { kbps: bitrateKbps, width, height, fps: fps(), pyrowave: pyrowave() } : same ? null : last.bitrate ?? null;
     const choices = { ...saved, fullscreen };
     delete choices.hdr; // The old HDR switch.
     delete choices.audio; // The old fixed audio choice.
@@ -282,6 +309,7 @@ function render(snap, pick = null, keep = null) {
         bitrate,
         hdrMode: $("#s-hdr")?.value === "off" ? "off" : "auto",
         codec: codec() || "auto",
+        yuv444: yuv444(),
         audioMode: $("#s-audio")?.value === "auto" ? "auto" : Number($("#s-audio")?.value),
         stats,
         mouse: mouseMode,
@@ -309,7 +337,9 @@ function render(snap, pick = null, keep = null) {
       bitrateKbps,
       audioChannels: channels(),
       hdr,
-      codec: rejoin ? null : codec(),
+      // A reconnecting browser takes the session's codec; PyroWave has to be asked for.
+      codec: rejoin ? (session?.stream?.codec === "PyroWave" ? "pyrowave" : null) : codec(),
+      yuv444: !rejoin && yuv444(),
       rawMouse: mouseMode === "raw",
       fullscreen,
       stats,

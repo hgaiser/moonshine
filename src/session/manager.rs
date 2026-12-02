@@ -676,7 +676,11 @@ impl SessionManager {
 			} else {
 				VideoDynamicRange::Sdr
 			},
-			chroma_sampling_type: VideoChromaSampling::Yuv420,
+			chroma_sampling_type: if request.yuv444 && video_format == VideoFormat::PyroWave {
+				VideoChromaSampling::Yuv444
+			} else {
+				VideoChromaSampling::Yuv420
+			},
 			// The browser recovers from a lost frame with reference frame invalidation. It sees a
 			// loss later than Moonlight does (it waits for late datagrams), so it gets the most.
 			max_reference_frames: crate::rtsp::MAX_REFERENCES,
@@ -834,6 +838,8 @@ pub struct BrowserStreamRequest {
 	pub codecs_10bit: Vec<VideoFormat>,
 	/// Whether a new session streams HDR.
 	pub hdr: bool,
+	/// Whether a new PyroWave session keeps full chroma (4:4:4). The other codecs stream 4:2:0.
+	pub yuv444: bool,
 	/// The audio channels for a new session.
 	pub audio_channels: crate::session::stream::audio::AudioChannels,
 }
