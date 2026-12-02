@@ -14,7 +14,7 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
 - **Web control panel**: Pair devices, manage applications, change settings and watch live stream statistics.
-- **Stream in the browser**: Play from the control panel in Chrome, Edge or Firefox, with nothing to install.
+- **Stream in the browser**: Play from the control panel in Chrome, Edge or Firefox, with nothing to install. On a fast network, the PyroWave codec gives the least delay.
 
 ![The Moonshine control panel during a stream](assets/control-panel.png)
 
@@ -161,11 +161,12 @@ To open it through a reverse proxy, see [TIPS.md](TIPS.md#open-the-control-panel
 
 ### Streaming in the browser
 
-Select **play** at the top of the control panel, or open http://localhost:47990/play .
+Select **Play** at the top of the control panel's menu, or open http://localhost:47990/play .
 It works in Chrome, Edge and Firefox.
 
 The advanced options set the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
 Turn on **Remember these options for this application** to use other options for one application, for example a lower resolution for a demanding game.
+**PyroWave** is a codec for the browser stream only: a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
 Only Chrome and Edge show HDR in HDR.
 **Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
 
