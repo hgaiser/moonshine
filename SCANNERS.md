@@ -1,24 +1,62 @@
-# Application scanners
+# Applications and scanners
 
-Scanners find installed applications, so you don't have to add them one by one.
-Add one `[[application_scanner]]` table per scanner to `config.toml`, or add them on the Applications page of the control panel.
+The applications that clients see come from two places: the applications you add yourself, and the scanners that find installed games and applications.
+Add them on the Applications page of the control panel, or in `config.toml`.
 See the [README](README.md#configuration) for the rest of the configuration.
 
-- [Steam](#steam)
-- [Desktop entries](#desktop-entries)
-- [Lutris](#lutris)
-- [Heroic](#heroic)
-- [Epic Games Launcher](#epic-games-launcher)
-- [Bottles](#bottles)
-- [Faugus](#faugus)
-- [Profiles](#profiles)
+- [Applications](#applications)
+- [Scanners](#scanners)
+  - [Steam](#steam)
+  - [Desktop entries](#desktop-entries)
+  - [Lutris](#lutris)
+  - [Heroic](#heroic)
+  - [Epic Games Launcher](#epic-games-launcher)
+  - [Bottles](#bottles)
+  - [Faugus](#faugus)
+  - [Profiles](#profiles)
 
 Commands are resolved against Moonshine's own `PATH`.
 Under the packaged systemd service, this is systemd's default `PATH`, not the `PATH` of your login shell.
 A bare command name works for packages that install into `/usr/bin`.
 For an AppImage or anything under `~/.local/bin`, use an absolute path.
 
-## Steam
+## Applications
+
+Each application runs in its own isolated streaming session. Add one `[[application]]` table per application:
+
+```toml
+[[application]]
+title = "Steam"
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+boxart = "/path/to/steam.png"
+steam_integration = true
+pre_command = [
+    ["/usr/bin/systemctl", "stop", "conflicting.service"],
+]
+post_command = [
+    ["/usr/bin/systemctl", "start", "conflicting.service"],
+]
+```
+
+- `title`: The name shown in Moonlight.
+- `command`: The command to run. The first entry is the executable, the rest are arguments.
+- `boxart` (optional): Path to a cover image.
+- `working_directory` (optional): The directory to start the application (and its `pre_command` and `post_command`) in. `~` and environment variables are expanded. The directory must exist. Defaults to your home directory.
+- `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
+- `pre_command` (optional): Commands to run before the application starts. They run in order, outside the sandbox, and the session waits until they finish (at most 90 seconds each). If one fails, the application does not start.
+- `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them.
+- `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop.
+- `host_gamepads` (optional): Also give the application the controllers that are connected to this computer, not only the stream's gamepads. Off by default.
+- `stdout`, `stderr` (optional): Where the application's output goes: `null` (the default), `journal`, `inherit` (Moonshine's own output), `file:<path>`, `append:<path>` or `truncate:<path>`.
+
+See [TIPS.md](TIPS.md) for practical recipes with these fields.
+
+## Scanners
+
+Scanners find installed applications, so you don't have to add them one by one.
+Add one `[[application_scanner]]` table per scanner. Each scanned application gets the scanner's `command`, with the fields of the application filled in.
+
+### Steam
 
 Finds all installed Steam games. The default configuration includes this scanner.
 
@@ -31,7 +69,7 @@ command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{gam
 
 Set [`profile`](#profiles) to read the Steam of a profile.
 
-## Desktop entries
+### Desktop entries
 
 Finds applications from `.desktop` files:
 
@@ -46,7 +84,7 @@ include_terminal = false
 resolve_icons = true
 ```
 
-## Lutris
+### Lutris
 
 Finds all installed Lutris games:
 
@@ -60,7 +98,7 @@ command = ["/usr/bin/lutris", "lutris:rungame/{slug}"]
 - Box art comes from the `coverart/` directory of Lutris, when available.
 - The default database is `~/.local/share/lutris/pga.db`. Set `pga_db` to use a different one.
 
-## Heroic
+### Heroic
 
 Finds all installed [Heroic Games Launcher](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher) games (Epic, GOG, Amazon and manually added games):
 
@@ -90,7 +128,7 @@ See [TIPS.md](TIPS.md#run-flatpak-steam-inside-moonshines-compositor) for why Fl
 - Box art comes from the `images-cache/` directory of Heroic, for art that Heroic has already downloaded.
 - The default configuration directory is `~/.config/heroic`. If only the Flatpak is installed, it is `~/.var/app/com.heroicgameslauncher.hgl/config/heroic`. Set `config_dir` to use a different one.
 
-## Epic Games Launcher
+### Epic Games Launcher
 
 Finds the games installed by the Linux [Epic Games Launcher](https://store.epicgames.com/) (EGL v2):
 
@@ -111,7 +149,7 @@ command = ["epic-games-launcher", "com.epicgames.launcher://apps/{app_id}?action
 - This reads the data of the Linux launcher (EGL v2). The older Windows launcher under Wine keeps its installations elsewhere and is not scanned.
 - The Linux launcher is distributed as an AppImage. If you use that instead of a package, set `command` to the absolute path of the AppImage.
 
-## Bottles
+### Bottles
 
 Finds the games and applications in the Library tab of [Bottles](https://github.com/bottlesdevs/Bottles):
 
@@ -135,7 +173,7 @@ Steam shortcuts in the Library are skipped.
 - Box art comes from the Bottles grid images, when available. Otherwise the icon of the program is used.
 - The default data directory is the first of `~/.local/share/bottles` and `~/.var/app/com.usebottles.bottles/data/bottles` that contains a `library.yml`. So old data from an uninstalled native Bottles does not hide the Flatpak install. Set `data_dir` to use a different one.
 
-## Faugus
+### Faugus
 
 Finds the games in your [Faugus Launcher](https://github.com/Faugus/faugus-launcher) library:
 
@@ -164,7 +202,7 @@ command = [
 - Box art comes from the cover of the game in Faugus, when available. Otherwise the banner is used, and then the icon.
 - The default data directory is the first that contains a `games.json` of: `~/.local/share/faugus-launcher`, `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher`, `~/.config/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/config/faugus-launcher`. Older Faugus releases kept their library in the `config` directories. Set `data_dir` to use a different one.
 
-## Profiles
+### Profiles
 
 Every scanner has an optional `profile`: the name of a [profile](TIPS.md#use-another-steam-account-in-the-stream).
 The scanner then reads the launcher's data in the profile's home folder, and the applications that it finds start with that profile.

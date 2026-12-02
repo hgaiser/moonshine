@@ -9,10 +9,12 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 - **Isolated streaming sessions**: Each stream runs in its own compositor, completely separate from your desktop environment. Your host PC can still be used for other things while you stream.
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
-- **Hardware video encoding**: H.264, H.265, and AV1 encoding using the GPU.
-- **HDR support**: True 10-bit HDR streaming for supported games.
+- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream.
+- **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
+- **Your game library**: Scanners find the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus, and your desktop applications.
+- **Gamepads per stream**: Each application runs in a sandbox that sees only the gamepads of its own stream.
 - **Web control panel**: Pair devices, manage applications, change settings and watch live stream statistics.
 - **Stream in the browser**: Play from the control panel in Chrome, Edge or Firefox, with nothing to install. On a fast network, the PyroWave codec gives the least delay.
 
@@ -27,20 +29,20 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 </details>
 
-## Quick start
-
-1. Install Moonshine with the [install script](#installation).
-2. Open the control panel at http://localhost:47990 .
-3. In Moonlight, select the host (or add it by its IP address). Moonlight shows a PIN.
-4. Type the PIN on the Clients page of the control panel.
-5. Select Steam (or a game) in Moonlight to start streaming.
-
 ## Requirements
 
 1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
 1. **bubblewrap and unprivileged user namespaces**, for the [sandbox](#sandbox) that every application runs in. The packages install bubblewrap; `moonshine healthcheck` checks both.
 1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
 1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
+
+## Quick start
+
+1. Install Moonshine with the [install script](#installation).
+2. Open the [control panel](#control-panel) at http://localhost:47990 .
+3. In Moonlight, select the host (or add it by its IP address). Moonlight shows a PIN.
+4. Type the PIN on the Clients page of the control panel. For other ways to pair, see [Pairing with a client](#pairing-with-a-client).
+5. Select Steam (or a game) in Moonlight to start streaming.
 
 ## Installation
 
@@ -81,7 +83,7 @@ Download the package from the [releases page](https://github.com/hgaiser/moonshi
 | Fedora / RHEL | `sudo dnf install ./moonshine-*.rpm` |
 | Fedora Atomic (Bazzite, Silverblue, ...) | `sudo rpm-ostree install ./moonshine-*.rpm`, then reboot |
 
-To build from source, see [Building from source](#building-from-source).
+To build from source, see [BUILDING.md](BUILDING.md).
 
 ### NixOS
 
@@ -135,7 +137,7 @@ The default configuration streams Steam Big Picture and finds your installed Ste
 
 ### Control panel
 
-Moonshine has a web control panel at http://localhost:47990 . With it you can:
+Open the web control panel at http://localhost:47990 . With it you can:
 
 - See the stream that runs now, with live graphs of latency, bitrate and frame rate, and stop it.
 - See the health checks, and run them again.
@@ -176,9 +178,7 @@ Only Chrome and Edge show HDR in HDR.
 
 ### Pairing with a client
 
-When you connect with Moonlight for the first time, it shows a PIN.
-Type it on the Clients page of the [control panel](#control-panel).
-You can also click the notification on the host, or open http://localhost:47989/pin .
+Besides the Clients page of the control panel (see [Quick start](#quick-start)), you can click the notification on the host, or open http://localhost:47989/pin , and type the PIN there.
 To pair without a browser, see [TIPS.md](TIPS.md#pair-a-client-from-the-command-line).
 
 ### Adding applications
@@ -189,28 +189,10 @@ Each application runs in its own isolated streaming session. Add them in the con
 [[application]]
 title = "Steam"
 command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
-boxart = "/path/to/steam.png"
 steam_integration = true
-pre_command = [
-    ["/usr/bin/systemctl", "stop", "conflicting.service"],
-]
-post_command = [
-    ["/usr/bin/systemctl", "start", "conflicting.service"],
-]
 ```
 
-- `title`: The name shown in Moonlight.
-- `command`: The command to run. The first entry is the executable, the rest are arguments.
-- `boxart` (optional): Path to a cover image.
-- `working_directory` (optional): The directory to start the application (and its `pre_command` and `post_command`) in. `~` and environment variables are expanded. The directory must exist. Defaults to your home directory.
-- `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
-- `pre_command` (optional): Commands to run before the application starts. They run in order, outside the sandbox, and the session waits until they finish (at most 90 seconds each). If one fails, the application does not start.
-- `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them.
-- `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop.
-- `host_gamepads` (optional): Also give the application the controllers that are connected to this computer, not only the stream's gamepads. Off by default.
-- `stdout`, `stderr` (optional): Where the application's output goes: `null` (the default), `journal`, `inherit` (Moonshine's own output), `file:<path>`, `append:<path>` or `truncate:<path>`.
-
-See [TIPS.md](TIPS.md) for practical recipes with these fields.
+See [SCANNERS.md](SCANNERS.md#applications) for all fields of an application, and [TIPS.md](TIPS.md) for practical recipes.
 
 ### Application scanners
 
@@ -227,7 +209,7 @@ library = "$HOME/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
 
-See [SCANNERS.md](SCANNERS.md) for the options of each scanner.
+See [SCANNERS.md](SCANNERS.md#scanners) for the options of each scanner.
 
 ### Sandbox
 
@@ -246,7 +228,7 @@ More device nodes for the applications, if the sandbox hides them:
 devices = ["/dev/uhid"]
 ```
 
-Moonshine needs bubblewrap, and unprivileged user namespaces must be allowed. Moonshine does not start without them; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
+Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
 See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
 ## Troubleshooting
@@ -273,73 +255,23 @@ The underlying GameStream protocol has limitations that mean traffic is not full
 
 If you need to stream over the internet, use a VPN such as [Tailscale](https://tailscale.com/), [WireGuard](https://www.wireguard.com/), or [ZeroTier](https://www.zerotier.com/).
 
-## Building from source
-
-These commands are for Arch Linux. Other distributions have the same packages under similar names.
-
-```sh
-# Build dependencies
-sudo pacman -S clang cmake jq libc++ rust
-
-# Runtime dependencies
-sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland bubblewrap
-```
-
-Build:
-
-```sh
-cargo build --release --workspace
-```
-
-Set up the environment:
-
-```sh
-# Install the uinput, uhid and cuse kernel modules
-sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
-sudo modprobe -a uinput uhid cuse
-
-# The moonshine group: it gets the stream's gamepads and /dev/cuse, and it may
-# keep the computer awake while streaming (run Moonshine with this group, or add
-# your user to it)
-sudo groupadd --system moonshine
-sudo install -Dm644 dist/50-moonshine-inhibit-sleep.rules /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
-
-# Install udev rules for input device access and Moonshine's uinput proxy, and the
-# rule that keeps the stream's gamepads away from the desktop's user (see TIPS.md).
-# A copy in /etc overrides a package's copy in /usr/lib: remove it if you install a
-# package later.
-sudo install -Dm644 dist/60-moonshine.rules /etc/udev/rules.d/60-moonshine.rules
-sudo install -Dm644 dist/72-moonshine-isolation.rules /etc/udev/rules.d/72-moonshine-isolation.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-
-# Ubuntu only: allow the sandbox to use user namespaces (see TIPS.md)
-sed "s|/usr/bin/moonshine|$PWD/target/release/moonshine|" dist/moonshine.apparmor | sudo tee /etc/apparmor.d/moonshine >/dev/null
-sudo apparmor_parser -r /etc/apparmor.d/moonshine
-
-# Install ferriscope's Vulkan WSI layer for game rendering
-dist/install-wsi.sh   # builds as you, asks for sudo only to install
-```
-
-Run:
-
-```sh
-cargo run --release -- /path/to/config.toml
-```
-
 ## Contributing
 
 Bug reports and pull requests are welcome on [GitHub](https://github.com/hgaiser/moonshine/issues).
+To build Moonshine yourself, see [BUILDING.md](BUILDING.md).
 See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
 ## Acknowledgement
 
+Moonshine's video codecs and its compositor are two projects of their own: [pixelforge](https://github.com/hgaiser/pixelforge) and [ferriscope](https://github.com/hgaiser/ferriscope).
 This wouldn't have been possible without the incredible work by the people behind the following projects:
 
 1. [Moonlight](https://moonlight-stream.org/), without it there would be no client for Moonshine.
 2. [Sunshine](https://github.com/LizardByte/Sunshine), which laid a lot of the groundwork for the host part of the API.
 3. [Inputtino](https://github.com/games-on-whales/inputtino), for a thorough implementation of input devices.
 4. [magic-mirror](https://github.com/colinmarc/magic-mirror), for inspiration of using Vulkan and a Wayland compositor for headless streaming.
+5. [gamescope](https://github.com/ValveSoftware/gamescope), which ferriscope, Moonshine's compositor, is a port of.
+6. [PyroWave](https://github.com/Themaister/pyrowave), the wavelet codec that pixelforge and the browser stream use.
 
 ## License
 

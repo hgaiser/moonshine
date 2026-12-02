@@ -143,7 +143,7 @@ The cause is the same as for Flatpak Steam: without `dbus-run-session`, the game
 
 Moonshine starts every application in a sandbox, so a game sees only the stream's gamepads. To also keep the stream's gamepads away from the desktop:
 
-1. Check that the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` are installed. The packages install them. For a build from source, see [Building from source](README.md#building-from-source).
+1. Check that the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` are installed. The packages install them. For a build from source, see [BUILDING.md](BUILDING.md).
 2. Run Moonshine as the service. The service runs Moonshine in the `moonshine` group, and the rule gives the stream's gamepads to that group.
 3. Run `moonshine healthcheck`. The "Sandbox" and "Gamepad isolation" checks must pass.
 
@@ -282,7 +282,7 @@ sudo usermod -aG moonshine $USER
 Moonshine asks logind for a sleep inhibitor when a stream starts, and releases it when the stream ends. This is what `systemd-inhibit` does.
 Moonshine runs without a login session, so logind refuses unless polkit allows it. The polkit rule that comes with Moonshine (`50-moonshine-inhibit-sleep.rules`) allows it for processes in the `moonshine` group.
 The service unit runs Moonshine with this group (`SupplementaryGroups=moonshine`), so your user does not have to be a member. Polkit gets the groups of the process from the D-Bus daemon (dbus-daemon 1.14 or later, or dbus-broker 23 or later).
-The packages create the group and install the rule. For a build from source, see [Building from source](README.md#building-from-source).
+The packages create the group and install the rule. For a build from source, see [BUILDING.md](BUILDING.md).
 If Moonshine cannot get the inhibitor, it logs a warning, and streaming still works. `moonshine healthcheck` shows the result in its "Sleep inhibit" check. Run from a terminal, this check fails if your user is not in the group, even when the service works.
 
 ### Run a desktop environment for a full remote desktop
