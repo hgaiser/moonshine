@@ -263,6 +263,8 @@ fn make_envs(
 		// Force Proton to use winepulse.drv instead of winepipewire.drv,
 		// so it respects PULSE_SERVER and routes audio through Moonshine.
 		"PROTON_USE_PIPEWIRE=0".to_string(),
+		// The same for SDL, which prefers PipeWire: its PulseAudio backend follows PULSE_SERVER.
+		"SDL_AUDIODRIVER=pulseaudio".to_string(),
 	];
 
 	// ferriscope's environment: the gamescope identity Steam uses for its
