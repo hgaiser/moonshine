@@ -1331,6 +1331,13 @@ const SCANNER_KINDS: &[ScannerKindSpec] = &[
 		default: r#"{"type":"heroic","command":["heroic","--no-gui","heroic://launch?appName={app_name}&runner={runner}"]}"#,
 	},
 	ScannerKindSpec {
+		kind: "epic",
+		name: "Epic Games Launcher",
+		description: "Games installed by the Epic Games Launcher.",
+		path_label: "Epic data folder",
+		default: r#"{"type":"epic","command":["epic-games-launcher","com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"]}"#,
+	},
+	ScannerKindSpec {
 		kind: "bottles",
 		name: "Bottles",
 		description: "Programs in your bottles.",
@@ -1368,6 +1375,7 @@ fn scanner_kind(config: &ApplicationScannerConfig) -> &'static str {
 		ApplicationScannerConfig::Desktop(_) => "desktop",
 		ApplicationScannerConfig::Lutris(_) => "lutris",
 		ApplicationScannerConfig::Heroic(_) => "heroic",
+		ApplicationScannerConfig::Epic(_) => "epic",
 		ApplicationScannerConfig::Bottles(_) => "bottles",
 		ApplicationScannerConfig::Faugus(_) => "faugus",
 	}
@@ -1395,6 +1403,7 @@ fn scanner_path(config: &ApplicationScannerConfig) -> String {
 			.join("\n"),
 		ApplicationScannerConfig::Lutris(config) => config.pga_db.display().to_string(),
 		ApplicationScannerConfig::Heroic(config) => config.config_dir.display().to_string(),
+		ApplicationScannerConfig::Epic(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Bottles(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Faugus(config) => config.data_dir.display().to_string(),
 	}
@@ -1406,6 +1415,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		ApplicationScannerConfig::Desktop(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Lutris(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Heroic(c) => (&c.pre_command, &c.post_command, &c.env),
+		ApplicationScannerConfig::Epic(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Bottles(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Faugus(c) => (&c.pre_command, &c.post_command, &c.env),
 	};
@@ -2304,5 +2314,29 @@ mod tests {
 		assert!(config.include_hidden);
 		assert_eq!(config.command, ["faugus-launcher", "--game", "{game_id}"]);
 		assert!(scanner_form(&parsed).include_hidden);
+	}
+
+	#[test]
+	fn epic_scanner_forms_round_trip() {
+		let data_dir = tempfile::tempdir().unwrap();
+		let base = default_scanner("epic").unwrap();
+		let form = ScannerForm {
+			kind: "epic".to_string(),
+			path: data_dir.path().display().to_string(),
+			..scanner_form(&base)
+		};
+		let parsed = apply_scanner_form(&form, base).unwrap();
+		let ApplicationScannerConfig::Epic(config) = &parsed else {
+			panic!("expected an Epic scanner, got {parsed:?}");
+		};
+		assert_eq!(config.data_dir, data_dir.path());
+		assert_eq!(
+			config.command,
+			[
+				"epic-games-launcher",
+				"com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"
+			]
+		);
+		assert_eq!(scanner_form(&parsed).path, data_dir.path().display().to_string());
 	}
 }

@@ -181,7 +181,7 @@ pub struct ScannedApplication {
 /// A scanner as the form edits it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScannerForm {
-	/// `steam`, `desktop`, `lutris`, `heroic`, `bottles` or `faugus`.
+	/// `steam`, `desktop`, `lutris`, `heroic`, `epic`, `bottles` or `faugus`.
 	pub kind: String,
 	/// What the scanner reads: one path, or one folder for each line for desktop entries.
 	pub path: String,

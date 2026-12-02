@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 
 use bottles::BottlesApplicationScannerConfig;
 use desktop::DesktopApplicationScannerConfig;
+use epic::EpicApplicationScannerConfig;
 use faugus::FaugusApplicationScannerConfig;
 use heroic::HeroicApplicationScannerConfig;
 use lutris::LutrisApplicationScannerConfig;
@@ -16,6 +17,7 @@ use steam::SteamApplicationScannerConfig;
 
 pub mod bottles;
 pub mod desktop;
+pub mod epic;
 pub mod faugus;
 pub mod heroic;
 pub mod lutris;
@@ -42,6 +44,9 @@ pub enum ApplicationScannerConfig {
 	/// Scans the Heroic Games Launcher library caches.
 	Heroic(HeroicApplicationScannerConfig),
 
+	/// Scans the games installed by the Epic Games Launcher.
+	Epic(EpicApplicationScannerConfig),
+
 	/// Scans the Bottles library.
 	Bottles(BottlesApplicationScannerConfig),
 
@@ -57,6 +62,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(config) => config.profile.as_deref(),
 			Self::Lutris(config) => config.profile.as_deref(),
 			Self::Heroic(config) => config.profile.as_deref(),
+			Self::Epic(config) => config.profile.as_deref(),
 			Self::Bottles(config) => config.profile.as_deref(),
 			Self::Faugus(config) => config.profile.as_deref(),
 		}
@@ -131,6 +137,7 @@ impl ApplicationScanner {
 			ApplicationScannerConfig::Desktop(config) => desktop::source_fingerprint(config),
 			ApplicationScannerConfig::Lutris(config) => lutris::source_fingerprint(config),
 			ApplicationScannerConfig::Heroic(config) => heroic::source_fingerprint(config),
+			ApplicationScannerConfig::Epic(config) => epic::source_fingerprint(config),
 			ApplicationScannerConfig::Bottles(config) => bottles::source_fingerprint(config),
 			ApplicationScannerConfig::Faugus(config) => faugus::source_fingerprint(config),
 		}
@@ -223,6 +230,10 @@ pub(crate) fn scan_applications_by_scanner(
 			},
 			ApplicationScannerConfig::Heroic(config) => match heroic::scan_heroic_applications(config) {
 				Ok(heroic_applications) => heroic_applications,
+				Err(()) => continue,
+			},
+			ApplicationScannerConfig::Epic(config) => match epic::scan_epic_applications(config) {
+				Ok(epic_applications) => epic_applications,
 				Err(()) => continue,
 			},
 			ApplicationScannerConfig::Bottles(config) => match bottles::scan_bottles_applications(config) {
