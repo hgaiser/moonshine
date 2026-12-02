@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Show HDR in `moonshine-gamescope` and other nested compositors, and fix black HDR frames on NVIDIA in games made for DXGI, such as Indiana Jones and the Great Circle, by updating ferriscope to v0.3.0.
 - Bring a game that a Wayland launcher such as Heronite starts to the front, instead of keeping it behind the launcher, by updating ferriscope to v0.4.0. (#291)
+- Fix blue and green colours in SDR 4:4:4 streams, by updating pixelforge to v0.15.0.
 
 ## [v0.20.0] - 29-11-2026
 
