@@ -1301,9 +1301,9 @@ dependencies = [
 
 [[package]]
 name = "ferriscope"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef509c295b9b7f10001f98364dbe86cac8d3186888d4ee47415ca44c5c294795"
+checksum = "63e72c82f8b77804fe2c2cdfeaeed94dbb0ed0c617e1530e6cfd9e6ac3ff6f93"
 dependencies = [
  "bitflags",
  "ferriscope-smithay",
@@ -2860,9 +2860,9 @@ dependencies = [
 
 [[package]]
 name = "pixelforge"
-version = "0.14.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c43230306c3ad3adfd3196437944b76025dcb078cc4e1053a8015052c01fba5"
+checksum = "430e38cd4f6cc2339151794e6f9c76d6207759623a98a0a1acea8c2e645a697e"
 dependencies = [
  "futures-channel",
  "futures-core",

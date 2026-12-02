@@ -388,6 +388,9 @@ pub enum VideoFormat {
 	H264,
 	Hevc,
 	Av1,
+	/// PyroWave, an intra-only wavelet codec on compute shaders (pixelforge's `pyrowave`). Only the
+	/// browser stream offers it: Moonlight has no decoder for it, so no SDP maps to it.
+	PyroWave,
 }
 
 impl TryFrom<u32> for VideoFormat {

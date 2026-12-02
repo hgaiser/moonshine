@@ -93,7 +93,7 @@ async fn run() -> Result<(), ()> {
 	// Run health checks unless the user explicitly disabled them.
 	// If health checks are disabled, we still probe the GPU for supported codecs and HDR support.
 	let mut health_report = None;
-	let (supported_codecs, hdr_supported, dma_buf_supported) = if args.no_health_check {
+	let (supported_codecs, hdr_supported, pyrowave_supported, dma_buf_supported) = if args.no_health_check {
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
 		// Every application runs in a sandbox, so this check stays.
 		tokio::task::spawn_blocking(moonshine::sandbox::check)
@@ -111,6 +111,7 @@ async fn run() -> Result<(), ()> {
 		(
 			capabilities.supported_codecs,
 			capabilities.hdr_supported,
+			capabilities.pyrowave_supported,
 			capabilities.dma_buf_supported,
 		)
 	} else {
@@ -128,7 +129,12 @@ async fn run() -> Result<(), ()> {
 			return Err(());
 		}
 
-		let capabilities = (report.supported_codecs, report.hdr_supported, report.dma_buf_supported);
+		let capabilities = (
+			report.supported_codecs,
+			report.hdr_supported,
+			report.pyrowave_supported,
+			report.dma_buf_supported,
+		);
 		health_report = Some(report);
 		capabilities
 	};
@@ -186,6 +192,7 @@ async fn run() -> Result<(), ()> {
 			health: health_report,
 			supported_codecs,
 			hdr_supported,
+			pyrowave_supported,
 			logs,
 			restart_requested: restart_requested.clone(),
 			shutdown: shutdown.clone(),
@@ -197,7 +204,7 @@ async fn run() -> Result<(), ()> {
 		});
 	}
 	#[cfg(not(feature = "ui"))]
-	let _ = (health_report, config);
+	let _ = (health_report, config, pyrowave_supported);
 
 	tracing::info!("Moonshine is ready and waiting for connections.");
 

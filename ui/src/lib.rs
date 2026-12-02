@@ -415,6 +415,14 @@ async fn handle<B: Backend>(
 			include_bytes!("../assets/stream-audio.js"),
 			"text/javascript; charset=utf-8",
 		),
+		(&Method::GET, "/pyrowave.js") => asset(
+			include_bytes!("../assets/pyrowave.js"),
+			"text/javascript; charset=utf-8",
+		),
+		(&Method::GET, "/pyrowave-shaders.js") => asset(
+			include_bytes!("../assets/pyrowave-shaders.js"),
+			"text/javascript; charset=utf-8",
+		),
 		(&Method::GET, "/banner.png") => asset(include_bytes!("../../assets/banner-ui.png"), "image/png"),
 		(&Method::GET, "/manifest.webmanifest") => asset(
 			include_bytes!("../assets/manifest.webmanifest"),

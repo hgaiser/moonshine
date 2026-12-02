@@ -10,7 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add an application scanner for the Linux Epic Games Launcher (EGL v2), which lists the games it has installed and launches them through its deep links.
+- Stream PyroWave to the browser: a wavelet codec for low delay at a high bitrate, decoded with WebGPU. Select it in the advanced options of the browser stream, with 4:4:4 if wanted. It works in SDR and HDR; Moonlight cannot use it.
 - Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
+- Draw layer-shell surfaces, such as desktop notifications and the quick menu and in-game overlay of launchers like Heronite, over the game without taking its focus, by updating ferriscope to v0.4.0.
+
+### Fixed
+
+- Show HDR in `moonshine-gamescope` and other nested compositors, and fix black HDR frames on NVIDIA in games made for DXGI, such as Indiana Jones and the Great Circle, by updating ferriscope to v0.3.0.
+- Bring a game that a Wayland launcher such as Heronite starts to the front, instead of keeping it behind the launcher, by updating ferriscope to v0.4.0. (#291)
+- Fix blue and green colours in SDR 4:4:4 streams, by updating pixelforge to v0.15.0.
 
 ## [v0.20.0] - 29-11-2026
 
