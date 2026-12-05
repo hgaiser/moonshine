@@ -126,6 +126,8 @@ pub struct LibraryApplication {
 	/// The ID that Moonlight uses.
 	pub id: i32,
 	pub title: String,
+	/// Whether the application has box art (served at `/api/boxart?id=`).
+	pub boxart: bool,
 }
 
 /// An application from the configuration file.

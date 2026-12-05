@@ -50,6 +50,9 @@ pub trait Backend: Send + Sync + 'static {
 	/// A plain-text report for bug reports.
 	fn report(&self) -> impl Future<Output = String> + Send;
 
+	/// The box art of a library application: the image and its content type.
+	fn boxart(&self, id: i32) -> impl Future<Output = Option<(Vec<u8>, &'static str)>> + Send;
+
 	/// Look for applications that were installed or removed.
 	fn refresh(&self) -> impl Future<Output = ()> + Send;
 
@@ -451,6 +454,20 @@ async fn handle<B: Backend>(
 			);
 			response
 		},
+		(&Method::GET, "/api/boxart") => {
+			let id = request
+				.uri()
+				.query()
+				.and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("id=")))
+				.and_then(|id| id.parse().ok());
+			match id {
+				Some(id) => match state.backend.boxart(id).await {
+					Some((body, content_type)) => image(body, content_type),
+					None => text(StatusCode::NOT_FOUND, "No box art."),
+				},
+				None => text(StatusCode::BAD_REQUEST, "Expected an application ID."),
+			}
+		},
 		(&Method::POST, "/api/action") => action(&state, request).await,
 		(&Method::POST, "/api/stream/token") => {
 			let client = if forwarded {
@@ -674,6 +691,18 @@ fn text(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
 	response
 		.headers_mut()
 		.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	response
+}
+
+fn image(body: Vec<u8>, content_type: &'static str) -> Response<Full<Bytes>> {
+	let mut response = Response::new(Full::new(Bytes::from(body)));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+	// Box art changes rarely: a page that loads again does not fetch it again for a while.
+	response
+		.headers_mut()
+		.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=600"));
 	response
 }
 

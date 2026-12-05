@@ -1571,6 +1571,7 @@ impl Backend for UiBackend {
 				.map(|application| LibraryApplication {
 					id: application.id(),
 					title: application.title.clone(),
+					boxart: application.boxart.is_some(),
 				})
 				.collect(),
 			scanners,
@@ -1866,6 +1867,11 @@ impl Backend for UiBackend {
 		report
 	}
 
+	async fn boxart(&self, id: i32) -> Option<(Vec<u8>, &'static str)> {
+		let path = self.application_manager.find(id)?.boxart?;
+		tokio::task::spawn_blocking(move || read_boxart(&path)).await.ok()?
+	}
+
 	async fn refresh(&self) {
 		self.application_manager.refresh().await;
 	}
@@ -2072,6 +2078,25 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 		events: Box::pin(events),
 		commands: commands_tx,
 	}
+}
+
+/// Read a box art image for the browser, as it is on disk: the page fits it in its tile. Only
+/// raster images that browsers show (an SVG could carry scripts).
+fn read_boxart(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+	let path = shellexpand::full(&path.to_string_lossy()).ok()?.into_owned();
+	let bytes = std::fs::read(&path)
+		.inspect_err(|e| tracing::debug!("Failed to read box art at '{path}': {e}"))
+		.ok()?;
+	let content_type = match image::guess_format(&bytes).ok()? {
+		image::ImageFormat::Png => "image/png",
+		image::ImageFormat::Jpeg => "image/jpeg",
+		image::ImageFormat::WebP => "image/webp",
+		image::ImageFormat::Gif => "image/gif",
+		image::ImageFormat::Avif => "image/avif",
+		image::ImageFormat::Bmp => "image/bmp",
+		_ => return None,
+	};
+	Some((bytes, content_type))
 }
 
 #[cfg(test)]

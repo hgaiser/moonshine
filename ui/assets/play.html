@@ -17,16 +17,41 @@
 <script src="/play.js" type="module"></script>
 </head>
 <body class="play-page">
+<div class="backdrop" id="backdrop" aria-hidden="true"><i></i><i></i></div>
 <header class="play-head">
   <span class="wordmark">moonshine</span>
-  <a class="btn sm ghost" href="/">Control panel</a>
+  <div class="play-tools">
+    <button type="button" class="mtool" id="defaults-btn" title="Stream settings for all applications">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 3h7v2H2zM12 3h2v2h-2zM9 2h3v4H9zM2 11h2v2H2zM7 11h7v2H7zM4 10h3v4H4z"/></svg>
+      defaults
+    </button>
+    <a class="mtool" href="/" title="Control panel">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z"/></svg>
+      <span class="mtool-label">control panel</span>
+    </a>
+  </div>
 </header>
 <main class="play-main">
-  <form class="sheet" id="play-form" aria-labelledby="play-title">
-    <h2 id="play-title">play</h2>
-    <p class="muted" id="play-loading">Loading…</p>
-  </form>
+  <div class="play-notes" id="notes" aria-live="polite"></div>
+  <section class="library" aria-labelledby="library-title">
+    <h1 id="library-title" class="library-title">library</h1>
+    <p class="muted library-loading" id="library-loading">Loading…</p>
+    <ul class="shelf" id="shelf" aria-labelledby="library-title"></ul>
+    <div class="spotlight" id="spotlight" hidden>
+      <div class="spot-text">
+        <h2 class="spot-title" id="spot-title"></h2>
+        <p class="spot-sub" id="spot-sub"></p>
+      </div>
+      <div class="spot-actions">
+        <button type="button" class="btn primary spot-play" id="spot-play"><svg viewBox="0 0 8 8" aria-hidden="true"><path fill="currentColor" d="M2 1h1v1h1v1h1v1H4v1H3v1H2z"/></svg><span>Play</span></button>
+        <button type="button" class="btn spot-tune" id="spot-tune"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 3h7v2H2zM12 3h2v2h-2zM9 2h3v4H9zM2 11h2v2H2zM7 11h7v2H7zM4 10h3v4H4z"/></svg><span>Settings</span></button>
+      </div>
+    </div>
+  </section>
 </main>
+<dialog class="drawer" id="drawer" aria-labelledby="drawer-title">
+  <form method="dialog" class="drawer-body" id="drawer-form"></form>
+</dialog>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 </body>
 </html>

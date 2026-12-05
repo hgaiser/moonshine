@@ -392,13 +392,172 @@ a { color: var(--accent); }
 .req { display: grid; gap: 12px; }
 
 /* ---------- Browser stream ---------- */
-/* The stream page (/play). */
-.play-page { min-height: 100vh; display: grid; grid-template-rows: auto 1fr; }
-.play-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px max(16px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); background: #0d0a22; }
+/* The stream page (/play): a shelf of covers under a night sky, and a drawer for stream settings. */
+.play-page { --gutter: max(20px, env(safe-area-inset-left, 0px)); --cover-w: clamp(150px, 14.5vw, 260px); min-height: 100dvh; display: grid; grid-template-rows: auto 1fr;
+  /* Pixel stars, as in the banner sky. */
+  background:
+    radial-gradient(circle at 12% 18%, color-mix(in srgb, var(--accent) 55%, transparent) 1px, transparent 1.5px) 0 0 / 220px 180px,
+    radial-gradient(circle at 70% 60%, color-mix(in srgb, var(--edge) 70%, transparent) 1px, transparent 1.5px) 0 0 / 160px 140px,
+    radial-gradient(ellipse 90% 60% at 80% -10%, color-mix(in srgb, var(--edge) 22%, transparent), transparent 70%),
+    var(--bg); }
+.play-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px max(16px, env(safe-area-inset-right, 0px)) 12px var(--gutter); padding-top: calc(12px + env(safe-area-inset-top, 0px)); background: #0d0a22; box-shadow: 0 2px 0 #1e1640; }
 .play-head .wordmark { font-size: 28px; }
-.play-main { display: grid; place-items: start center; padding: 24px 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
-.play-main .note { margin: 0; }
-.play-main .sheet { max-height: none; overflow: visible; }
+.play-tools { display: flex; gap: 8px; }
+a.mtool { text-decoration: none; }
+.play-main { display: grid; align-content: start; gap: 12px; padding: 20px 0 calc(28px + env(safe-area-inset-bottom, 0px)); min-width: 0; }
+/* Notes float over the top of the page: they come and go without moving the shelf. */
+.play-main { position: relative; }
+.play-notes { position: absolute; z-index: 5; top: 12px; left: var(--gutter); right: var(--gutter); display: grid; justify-items: start; gap: 8px; pointer-events: none; }
+.play-notes > * { pointer-events: auto; box-shadow: 0 10px 28px rgba(0,0,0,.35); animation: note-in .18s ease-out; }
+@keyframes note-in { from { transform: translateY(-8px); opacity: 0; } }
+.play-notes:empty { display: none; }
+.play-notes .confirm { max-width: 760px; }
+.play-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0; max-width: 760px; padding: 10px 14px; background: var(--surface); clip-path: var(--px4); }
+.play-note.bad { background: var(--bad-soft); color: var(--bad); }
+.play-note.running { background: var(--surface-2); }
+.play-note .note-close { margin-left: auto; padding: 2px 8px; }
+.play-note .grow { flex: 1 1 260px; }
+.live-dot { display: inline-block; flex: none; width: 8px; height: 8px; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
+
+/* The backdrop: the selected application's art, blurred into the night sky. */
+.backdrop { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+.backdrop i { position: absolute; inset: -60px; opacity: 0; transition: opacity .5s ease; background: radial-gradient(ellipse 70% 60% at 30% 30%, var(--tint, transparent), transparent 70%) center / cover no-repeat;
+  background-size: cover; background-position: center 25%; filter: blur(48px) saturate(1.3); transform: scale(1.1); }
+.backdrop i.on { opacity: .8; }
+.backdrop::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 20%, transparent) 0, color-mix(in srgb, var(--bg) 45%, transparent) 50%, color-mix(in srgb, var(--bg) 92%, transparent) 100%); }
+:root:not([data-theme="dark"]) .backdrop i.on { opacity: .45; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .backdrop i.on { opacity: .8; } }
+.play-head, .play-main { position: relative; z-index: 1; }
+
+.library { display: grid; gap: 4px; min-width: 0; }
+/* Large screens: the shelf sits in the middle of the page, as in a console's launcher. */
+@media (min-width: 641px) and (min-height: 600px) {
+  .play-main { display: flex; flex-direction: column; }
+  .library { flex: 1; align-content: center; padding-bottom: 10vh; }
+}
+.library-title { padding: 0 var(--gutter); font-family: var(--font-display); font-weight: 600; font-size: 22px; text-transform: lowercase; text-shadow: 2px 2px 0 color-mix(in srgb, var(--bg) 70%, transparent); }
+.library-loading { margin: 0; padding: 0 var(--gutter); }
+/* The shelf: one row of large covers. The selected cover grows; the spotlight below names it. */
+.shelf { list-style: none; margin: 0; display: flex; align-items: end; gap: 22px; overflow-x: auto; overscroll-behavior-x: contain;
+  /* Room for the selected cover, which grows over its neighbours and out of the row. */
+  padding: calc(var(--cover-w) * .12 + 12px) calc(var(--gutter) + var(--cover-w) * .08); scroll-padding-inline: calc(var(--gutter) + var(--cover-w) * .08); 
+  scroll-snap-type: x proximity; scrollbar-width: none; }
+.shelf::-webkit-scrollbar { display: none; }
+.shelf-empty { padding: 8px 0; }
+.game { position: relative; flex: none; width: var(--cover-w); display: grid; gap: 8px; align-content: start; scroll-snap-align: start; transition: transform .18s ease; }
+.cover { position: relative; display: block; width: 100%; aspect-ratio: 2 / 3; padding: 0; border: 0; background: none; cursor: pointer; clip-path: var(--px4);
+  transform-origin: 50% 100%; transition: transform .18s ease, filter .18s ease;
+  -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+.cover:focus-visible { outline: none; }
+.art { position: absolute; inset: 0; display: grid; background: linear-gradient(160deg, var(--tint), color-mix(in srgb, var(--tint) 45%, #0d0a22)); }
+.art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* A square icon instead of box art: shown whole, on the drawn tile. */
+.art img.icon { inset: 22% 18% auto; width: 64%; height: auto; aspect-ratio: 1; object-fit: contain; filter: drop-shadow(0 4px 0 rgba(0,0,0,.3)); }
+.art:has(img.icon) .art-fallback b { visibility: hidden; }
+.art-fallback { display: grid; align-content: space-between; padding: 12px; color: #fff; text-align: left; }
+.art-fallback b { font-family: var(--font-display); font-size: calc(var(--cover-w) * .3); line-height: 1; text-shadow: 3px 3px 0 rgba(13,10,34,.45); }
+.art-fallback span { font-weight: 600; font-size: 14px; line-height: 1.3; text-shadow: 0 1px 2px rgba(0,0,0,.5); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.art::after { content: ""; position: absolute; inset: 0; pointer-events: none; transition: box-shadow .18s; }
+.play-glyph { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; display: grid; place-items: center; transform: translate(-50%, -50%) scale(.8); opacity: 0; transition: opacity .15s, transform .15s;
+  background: var(--accent); color: var(--on-accent); clip-path: var(--px4); box-shadow: inset 0 -3px 0 rgba(0,0,0,.25); }
+.play-glyph svg { width: 28px; height: 28px; shape-rendering: crispEdges; }
+/* The selected cover: larger (its neighbours make room), with a moon-gold frame and glow. */
+.game.current { transform: scale(1.16); }
+.game.current .art::after { box-shadow: inset 0 0 0 3px var(--accent); }
+.game.current { z-index: 2; filter: drop-shadow(0 12px 22px color-mix(in srgb, var(--accent) 30%, transparent)); }
+.game:not(.locked) .cover:hover .play-glyph { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+.game.is-live .art::after { box-shadow: inset 0 0 0 3px var(--ok); }
+.game.locked .cover { cursor: not-allowed; }
+.game.locked .art { filter: grayscale(.7) brightness(.55); }
+.live-tag { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; background: rgba(13,10,34,.85); color: #ecebff; font-family: var(--font-display); font-size: 13px; clip-path: var(--px2); }
+/* The name under each cover: only on phones. Large screens show it in the spotlight. */
+.game-text { display: none; gap: 1px; min-width: 0; cursor: pointer; }
+.game-title { font-weight: 500; font-size: 13.5px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.game-sub { font-size: 12px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.game-sub:empty { display: none; }
+.tune { position: absolute; top: 8px; right: 8px; z-index: 1; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; cursor: pointer; background: rgba(13,10,34,.8); color: #ecebff; clip-path: var(--px2);
+  opacity: 0; transition: opacity .15s, transform .18s ease; transform-origin: 50% 100%; }
+.tune svg { width: 16px; height: 16px; shape-rendering: crispEdges; }
+.tune:hover { background: #30286a; }
+.tune:focus-visible { opacity: 1; outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.game:is(:hover, :focus-within) .tune { opacity: 1; }
+/* Own settings: the settings button stays, in moon gold. */
+.game.has-own .tune { opacity: 1; background: var(--accent); color: var(--on-accent); box-shadow: inset 0 -2px 0 rgba(0,0,0,.25); }
+.game.has-own .tune:hover { filter: brightness(1.1); }
+@media (hover: none) { .tune { opacity: 1; } }
+
+/* The spotlight: the selected application's name, state and actions. */
+.spotlight { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 4px var(--gutter) 0; min-height: 96px; }
+.spotlight[hidden] { display: none; }
+.spot-text { flex: 1 1 320px; min-width: 0; }
+.spot-title { font-family: var(--font-display); font-weight: 600; font-size: clamp(26px, 3vw, 40px); line-height: 1.1; overflow-wrap: anywhere; text-shadow: 3px 3px 0 color-mix(in srgb, var(--bg) 70%, transparent); }
+.spot-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.spot-own { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 12.5px; clip-path: var(--px2); }
+.spot-own svg { width: 12px; height: 12px; shape-rendering: crispEdges; }
+.spot-actions { display: flex; gap: 10px; }
+.spot-actions .btn { padding: 10px 20px; font-size: 15px; font-weight: 600; }
+.spot-actions svg { width: 16px; height: 16px; shape-rendering: crispEdges; }
+
+/* Phones: covers in a grid that scrolls down, each with its name under it. */
+@media (max-width: 640px) {
+  .play-page { --gutter: max(12px, env(safe-area-inset-left, 0px)); --cover-w: 44vw; }
+  .play-head .wordmark { font-size: 24px; }
+  .mtool-label { display: none; }
+  .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 12px; overflow: visible; padding: 12px var(--gutter); scroll-snap-type: none; align-items: start; }
+  .game { width: auto; }
+  .game.current { filter: none; }
+  .game.current { transform: none; }
+  .game.current .art::after { box-shadow: none; }
+  .game.is-live .art::after { box-shadow: inset 0 0 0 3px var(--ok); }
+  .cover:focus-visible .art::after { box-shadow: inset 0 0 0 3px var(--accent); }
+  .art-fallback b { font-size: 40px; }
+  .game-text { display: grid; }
+  .play-glyph { display: none; }
+  .tune { width: 38px; height: 38px; top: 6px; right: 6px; }
+  .spotlight { display: none; }
+  .game.locked { opacity: .7; }
+}
+
+/* The settings drawer: from the right, or from the bottom on a phone. */
+.drawer { position: fixed; inset: 0 0 0 auto; width: min(440px, 100vw); max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; padding: 0; border: 0; background: var(--surface); color: var(--fg);
+  box-shadow: -2px 0 0 var(--line), -24px 0 48px rgba(0,0,0,.35); }
+.drawer[open] { display: grid; grid-template-rows: minmax(0, 1fr); overflow: hidden; animation: drawer-in .18s ease-out; }
+.drawer::backdrop { background: rgba(8,6,24,.55); backdrop-filter: blur(2px); }
+@keyframes drawer-in { from { transform: translateX(24px); opacity: 0; } }
+.drawer-body { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; }
+.drawer-head { display: flex; align-items: center; gap: 12px; padding: 16px 18px; padding-top: calc(16px + env(safe-area-inset-top, 0px)); border-bottom: 1px solid var(--line); }
+.drawer-head .grow { flex: 1; min-width: 0; }
+.drawer-head h2 { font-family: var(--font-display); font-weight: 600; font-size: 22px; line-height: 1.15; overflow-wrap: anywhere; }
+.drawer-head h2:not(:has(+ p)) { text-transform: none; }
+.drawer-head p { margin: 2px 0 0; font-size: 12.5px; }
+.drawer-art { position: relative; flex: none; width: 48px; aspect-ratio: 2 / 3; display: grid; place-items: center; overflow: hidden; clip-path: var(--px2); color: #fff; font-family: var(--font-display); font-size: 18px;
+  background: linear-gradient(160deg, var(--tint), color-mix(in srgb, var(--tint) 45%, #0d0a22)); }
+.drawer-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.drawer-scroll { overflow: auto; overscroll-behavior: contain; padding: 16px 18px; display: grid; align-content: start; gap: 18px; }
+.drawer .group { margin: 0; padding: 0; border: 0; display: grid; gap: 12px; min-width: 0; }
+.drawer .group:disabled { opacity: .55; }
+.drawer .group legend, .drawer .legend { padding: 0; margin-bottom: 10px; font-family: var(--font-display); font-size: 15px; color: var(--muted); text-transform: lowercase; }
+.drawer .legend { margin-bottom: 0; }
+.drawer .help { margin: 0; }
+.own-switch { display: grid; gap: 6px; padding: 12px 14px; background: var(--surface-2); clip-path: var(--px4); }
+.own-switch.on { background: var(--accent-soft); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0; cursor: pointer; background: var(--accent-soft); color: var(--fg); clip-path: var(--px2); font-size: 13px; }
+.chip svg { width: 10px; height: 10px; color: var(--accent); shape-rendering: crispEdges; }
+.chip:hover { filter: brightness(1.08); }
+.drawer-foot { display: flex; justify-content: end; flex-wrap: wrap; gap: 8px; padding: 12px 18px; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); }
+@media (max-width: 640px) {
+  .drawer { inset: auto 0 0 0; width: 100vw; height: auto; max-height: 88dvh; box-shadow: 0 -2px 0 var(--line), 0 -24px 48px rgba(0,0,0,.35); clip-path: polygon(0 4px, 2px 4px, 2px 2px, 4px 2px, 4px 0, calc(100% - 4px) 0, calc(100% - 4px) 2px, calc(100% - 2px) 2px, calc(100% - 2px) 4px, 100% 4px, 100% 100%, 0 100%); }
+  .drawer[open] { animation-name: drawer-up; }
+  .drawer-head { padding-top: 16px; }
+  .drawer-foot .btn { flex: 1; }
+}
+@keyframes drawer-up { from { transform: translateY(32px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .drawer[open], .play-notes > * { animation: none; }
+  .game, .backdrop i { transition: none; }
+  .cover, .play-glyph, .tune { transition: none; }
+}
 html.streaming, html.streaming body { overflow: hidden; }
 /* No space kept for a scroll bar: the stream covers the whole window. */
 html.streaming { scrollbar-gutter: auto; }
