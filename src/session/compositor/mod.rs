@@ -197,6 +197,9 @@ pub(crate) struct CompositorContext {
 	pub hdr: bool,
 	/// The application's Steam integration (gamescope's `-e`).
 	pub steam_integration: bool,
+	/// The session's folder in the runtime directory, which the application's sandbox shares with the host.
+	/// Steam's performance overlay keeps its config file there: Steam rewrites it, `mangoapp` reads it.
+	pub shared_dir: Option<std::path::PathBuf>,
 }
 
 /// Information sent from the compositor thread once XWayland is ready.
@@ -251,6 +254,7 @@ impl From<&SessionContext> for CompositorContext {
 			refresh_rate: ctx.refresh_rate,
 			hdr: ctx.hdr,
 			steam_integration: ctx.application.steam_integration,
+			shared_dir: None,
 		}
 	}
 }
@@ -281,6 +285,9 @@ fn build_ferriscope_config(
 		xwayland: true,
 		command: None,
 		steam,
+		// The performance overlay of Steam's Quick Access Menu, which Steam only offers with its gamescope integration.
+		mangoapp: steam,
+		mangoapp_dir: context.shared_dir.clone(),
 		// HDR output needs both the host configuration and a client that can
 		// display it.
 		hdr: config.hdr && context.hdr,
@@ -439,6 +446,7 @@ mod tests {
 			refresh_rate: 60,
 			hdr: false,
 			steam_integration: false,
+			shared_dir: None,
 		}
 	}
 
@@ -515,6 +523,7 @@ mod tests {
 
 		let forwarded = build_ferriscope_config(&config, &context(), render_node.clone(), None);
 		assert!(!forwarded.steam, "Steam integration is off by default");
+		assert!(!forwarded.mangoapp, "no performance overlay without Steam integration");
 
 		let on = CompositorContext {
 			steam_integration: true,
@@ -522,6 +531,7 @@ mod tests {
 		};
 		let forwarded = build_ferriscope_config(&config, &on, render_node, None);
 		assert!(forwarded.steam);
+		assert!(forwarded.mangoapp, "Steam's Quick Access Menu needs the overlay");
 	}
 
 	#[test]

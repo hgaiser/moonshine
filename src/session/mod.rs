@@ -27,6 +27,7 @@ use self::application::Application;
 use self::application::ApplicationConfig;
 use self::application::ApplicationContext;
 use self::compositor::Compositor;
+use self::compositor::CompositorContext;
 use self::compositor::LaunchedCompositor;
 use self::compositor::frame::HdrModeState;
 use self::inhibit::SleepInhibitor;
@@ -176,7 +177,11 @@ impl InitializedSession {
 			keyboard: compositor_config.keyboard.resolve().await,
 			..compositor_config
 		};
-		let (compositor, handles) = Compositor::new(compositor_config, (&context).into(), gpu.clone(), stop.clone());
+		let compositor_context = CompositorContext {
+			shared_dir: dirs::runtime_dir().map(|dir| dir.join(&session_name)),
+			..CompositorContext::from(&context)
+		};
+		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
 		let audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
