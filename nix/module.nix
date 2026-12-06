@@ -165,6 +165,11 @@ in
     # gamepad/keyboard/mouse.
     services.udev.packages = [ cfg.package ];
 
+    # Loads uinput and gives /dev/uinput to the `uinput` group. Its rule runs
+    # after the package's, so on NixOS that group (not `input`) owns
+    # /dev/uinput; the active-seat ACL still applies.
+    hardware.uinput.enable = true;
+
     # Group that the suspend-inhibit polkit rule (shipped in the package)
     # allows to hold a block-type sleep inhibitor. The service runs with it
     # (SupplementaryGroups below), so the user does not have to join it:
@@ -179,9 +184,8 @@ in
     users.groups.moonshine = { };
 
     # Virtual input backends used by inputtino (upstream ships this as a
-    # modules-load.d drop-in).
+    # modules-load.d drop-in). uinput comes from hardware.uinput above.
     boot.kernelModules = [
-      "uinput"
       "uhid"
       # Moonshine's uinput proxy for applications in the sandbox.
       "cuse"
@@ -219,7 +223,8 @@ in
         # /dev/dri render nodes are video-group on NixOS. The `input` group is
         # deliberately NOT granted here: the games in the sandbox inherit the
         # service's groups, and `input` would give them every input device.
-        # Headless users who want gamepads must add the user to `input`.
+        # Headless users who want gamepads must add the user to `uinput` and
+        # `input`.
         # `moonshine` gives the service and its games the stream's gamepads and
         # /dev/cuse (the uinput proxy), and lets it keep the computer awake.
         SupplementaryGroups = [
