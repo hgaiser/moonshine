@@ -68,10 +68,10 @@ This module replaces the `services.moonshine` module from nixpkgs (through `disa
 
 After `nixos-rebuild switch` the service is running. There is no `systemctl enable` step, and user lingering is enabled automatically. Pair with a Moonlight client as usual via http://localhost:47989/pin .
 
-If you stream headless (no active desktop session) and want gamepad support, the streaming user must be a member of the `input` group so streamed games can read the virtual gamepads moonshine creates. The service does not grant it. Add it to the user's `extraGroups`:
+If you stream headless (no active desktop session) and want gamepad support, the streaming user must be a member of the `uinput` group (so moonshine can create the virtual devices through `/dev/uinput`) and the `input` group (for `/dev/uhid`, which the DualSense uses, and so streamed games can read the virtual gamepads). The service does not grant them. Add them to the user's `extraGroups`:
 
 ```nix
-users.users.alice.extraGroups = [ "input" ];
+users.users.alice.extraGroups = [ "uinput" "input" ];
 ```
 
 When streaming while a desktop session is active this is not required — the active seat user is granted access to input devices via ACLs.
