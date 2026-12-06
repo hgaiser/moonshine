@@ -435,7 +435,11 @@ fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
 	transport.max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("a valid idle timeout")));
 	// Keep the connection open while the application starts, which can take long.
 	transport.keep_alive_interval(Some(Duration::from_secs(2)));
-	transport.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+	// BBR, not Cubic. With a 50 ms round trip, Cubic could not keep 50 Mbit/s (a delay of up to 2 s
+	// without loss, and lost frames with 0.1% loss), and it failed at 20 Mbit/s when packets
+	// arrived out of order. BBR kept the delay of the link in every case, and was faster on a LAN.
+	// Quinn marks its BBR as experimental.
+	transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
 	// An unspecified IPv4 address binds both IPv4 and IPv6: browsers often reach `localhost` over
 	// IPv6, and QUIC does not fall back to IPv4 as TCP does.
 	let builder = ServerConfig::builder();
