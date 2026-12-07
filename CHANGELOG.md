@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.22.0] - 07-12-2026
+
+### Added
+
+- Add a new play page for the browser stream, with a settings drawer.
+- Show Steam's performance overlay in Steam integration sessions.
+
+### Fixed
+
+- Use BBR congestion control for the browser stream.
+- Use `hardware.uinput` in the Nix module, @scottjab (#297)
+- Limit the depth of the Heroic source fingerprint walk.
+- Update ferriscope to v0.5.1.
+
 ## [v0.21.0] - 03-12-2026
 
 ### Added
