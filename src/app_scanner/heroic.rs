@@ -49,6 +49,12 @@ pub struct HeroicApplicationScannerConfig {
 /// Directory Heroic writes its per store library caches into.
 const STORE_CACHE_DIR: &str = "store_cache";
 
+/// Depth of the deepest file the scan reads (`store_cache/<store>_library.json`).
+///
+/// Heroic's config directory can hold Wine prefixes, whose `Z:` drive links to `/`.
+/// Walking deeper than the scan reads would crawl the whole filesystem.
+const SOURCE_FILES_MAX_DEPTH: usize = 2;
+
 /// Suffix Heroic gives a library cache inside [`STORE_CACHE_DIR`].
 const LIBRARY_SUFFIX: &str = "_library.json";
 
@@ -205,7 +211,7 @@ pub(crate) fn source_fingerprint(config: &HeroicApplicationScannerConfig) -> Sou
 		return SourceFingerprint::default();
 	};
 
-	fingerprint(&[config_dir], usize::MAX, |path| {
+	fingerprint(&[config_dir], SOURCE_FILES_MAX_DEPTH, |path| {
 		let filename = path.file_name().and_then(|filename| filename.to_str());
 		filename.is_some_and(|filename| {
 			filename.ends_with(LIBRARY_SUFFIX) || filename == "library.json" || filename == "installed.json"
@@ -780,6 +786,22 @@ mod tests {
 		// An installed games manifest counts too.
 		write_library(config_dir, "gog_store/installed.json", r#"{"installed": []}"#);
 		assert_ne!(source_fingerprint(&config), changed);
+	}
+
+	#[test]
+	fn source_fingerprint_does_not_walk_into_wine_prefixes() {
+		let tempdir = tempdir().unwrap();
+		let config_dir = tempdir.path().join("heroic");
+		let outside = tempdir.path().join("outside");
+		fs::create_dir_all(&outside).unwrap();
+		fs::write(outside.join("library.json"), "{}").unwrap();
+
+		// Like a Wine prefix: a `Z:` drive that links out of the config directory.
+		fs::create_dir_all(config_dir.join("prefix/dosdevices")).unwrap();
+		std::os::unix::fs::symlink(&outside, config_dir.join("prefix/dosdevices/z:")).unwrap();
+
+		let config = scanner_config(config_dir);
+		assert_eq!(source_fingerprint(&config), SourceFingerprint::default());
 	}
 
 	#[test]
