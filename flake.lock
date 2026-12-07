@@ -3,16 +3,16 @@
     "ferriscope": {
       "flake": false,
       "locked": {
-        "lastModified": 1796508162,
-        "narHash": "sha256-H7JXNLqw3RIVwhTQKftq4jaCJ64PbXWnAY9z74VIt4k=",
+        "lastModified": 1796632639,
+        "narHash": "sha256-HSxNXoUQab5WBqu3769TQzLAANiIeO9aAwpm/pVxLZM=",
         "owner": "hgaiser",
         "repo": "ferriscope",
-        "rev": "15df2949091523c2efc368348da13d50ef6d3962",
+        "rev": "4dd5e47309563f11cd725a31fc0537a547491b89",
         "type": "github"
       },
       "original": {
         "owner": "hgaiser",
-        "ref": "v0.5.0",
+        "ref": "v0.5.1",
         "repo": "ferriscope",
         "type": "github"
       }
