@@ -254,6 +254,21 @@ const SETTINGS: &[SettingSpec] = &[
 		Kind::Bool,
 		Effect::NextStream,
 	),
+	setting(
+		"motion_profile",
+		&["stream", "control", "gamepad", "motion_profile"],
+		INPUT,
+		"Motion controls",
+		"A controller of unknown type that has a gyroscope shows as this controller, so that applications get its motion. Off shows it as an Xbox controller without motion. Xbox, PlayStation and Switch controllers keep their own type, and a Steam Deck's own controller shows as a Steam Controller (with Moonlight 6.2 or later, outside the Deck's Game Mode).",
+		Kind::Choice(&[
+			("off", "Off"),
+			("dualsense", "DualSense"),
+			("dualshock4", "DualShock 4"),
+			("switch_pro", "Switch Pro Controller"),
+			("steam_controller", "Steam Controller (Steam and SDL only)"),
+		]),
+		Effect::NextStream,
+	),
 	// Deliberately read-only: whoever can open this page could otherwise turn browser streaming
 	// on themselves. Only an edit of config.toml can turn it on or off.
 	read_only(setting(

@@ -3,6 +3,7 @@ use crate::session::stream::control::ControlMessageType;
 #[derive(Debug)]
 pub(crate) enum FeedbackCommand {
 	Rumble(RumbleCommand),
+	RumbleTriggers(RumbleTriggersCommand),
 	SetLed(SetLedCommand),
 	EnableMotionEvent(EnableMotionEventCommand),
 	TriggerEffect(TriggerEffectCommand),
@@ -12,6 +13,7 @@ impl FeedbackCommand {
 	pub fn as_packet(&self) -> Vec<u8> {
 		match self {
 			FeedbackCommand::Rumble(command) => command.as_packet().to_vec(),
+			FeedbackCommand::RumbleTriggers(command) => command.as_packet().to_vec(),
 			FeedbackCommand::SetLed(command) => command.as_packet().to_vec(),
 			FeedbackCommand::EnableMotionEvent(command) => command.as_packet().to_vec(),
 			FeedbackCommand::TriggerEffect(command) => command.as_packet().to_vec(),
@@ -47,6 +49,38 @@ impl RumbleCommand {
 		buffer[8..10].copy_from_slice(&self.id.to_le_bytes());
 		buffer[10..12].copy_from_slice(&self.low_frequency.to_le_bytes());
 		buffer[12..14].copy_from_slice(&self.high_frequency.to_le_bytes());
+
+		buffer
+	}
+}
+
+/// The strength of the motors in the triggers (Xbox impulse triggers).
+#[derive(Debug)]
+pub(crate) struct RumbleTriggersCommand {
+	pub id: u16,
+	pub left: u16,
+	pub right: u16,
+}
+
+impl RumbleTriggersCommand {
+	const HEADER_LENGTH: usize =
+		std::mem::size_of::<u16>() // Feedback type.
+		+ std::mem::size_of::<u16>() // Payload length.
+	;
+	const PAYLOAD_LENGTH: usize =
+		std::mem::size_of::<u16>() // ID of the gamepad.
+		+ std::mem::size_of::<u16>() // Left trigger.
+		+ std::mem::size_of::<u16>() // Right trigger.
+	;
+
+	pub fn as_packet(&self) -> [u8; Self::HEADER_LENGTH + Self::PAYLOAD_LENGTH] {
+		let mut buffer = [0u8; Self::HEADER_LENGTH + Self::PAYLOAD_LENGTH];
+
+		buffer[0..2].copy_from_slice(&(ControlMessageType::RumbleTriggers as u16).to_le_bytes());
+		buffer[2..4].copy_from_slice(&(Self::PAYLOAD_LENGTH as u16).to_le_bytes());
+		buffer[4..6].copy_from_slice(&self.id.to_le_bytes());
+		buffer[6..8].copy_from_slice(&self.left.to_le_bytes());
+		buffer[8..10].copy_from_slice(&self.right.to_le_bytes());
 
 		buffer
 	}
@@ -150,5 +184,23 @@ impl TriggerEffectCommand {
 		buffer[19..29].copy_from_slice(&self.right);
 
 		buffer
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rumble_triggers_packet() {
+		let command = RumbleTriggersCommand {
+			id: 2,
+			left: 0x1234,
+			right: 0xFFFF,
+		};
+		assert_eq!(
+			command.as_packet(),
+			[0x00, 0x55, 0x06, 0x00, 0x02, 0x00, 0x34, 0x12, 0xFF, 0xFF]
+		);
 	}
 }

@@ -46,14 +46,9 @@ jobs:
     - name: Build the WSI layer
       run: DESTDIR=./target/wsi-stage ./dist/install-wsi.sh
 
-    - name: Strip and fixup
+    - name: Strip
       run: |
         strip ./target/release/moonshine ./target/wsi-stage/usr/lib/ferriscope/libferriscope_wsi.so
-        # Remove libunwind — pulled in transitively via libc++ on Ubuntu but
-        # never called at runtime (no C++ exceptions in the code path).
-        # Can be removed if inputtino-sys is changed to link -lc++ statically
-        # or dropped entirely.
-        patchelf --remove-needed libunwind.so.1 ./target/release/moonshine
 
     - name: Bake version into install script
       run: |

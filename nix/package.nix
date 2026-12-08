@@ -8,7 +8,6 @@
   ferriscopeSrc,
   pkg-config,
   libdrm,
-  libevdev,
   libpulseaudio,
   libxkbcommon,
   libgbm,
@@ -38,26 +37,6 @@ let
       ../assets
       ../dist
     ];
-  };
-
-  # inputtino-sys's build.rs compiles the C++ libinputtino with cmake from
-  # `../../../` — the root of the inputtino git repo, of which the vendored
-  # crate is only the bindings/rust/inputtino-sys subdirectory. Plain cargo
-  # keeps full git checkouts so that works everywhere else, but nix vendoring
-  # extracts just the crate, so the path escapes the vendor tree and cmake
-  # finds no CMakeLists.txt. Graft the full repo into the vendored crate (see
-  # postPatch) and aim build.rs at it. The rev is parsed out of Cargo.lock so
-  # dependency bumps upstream are picked up without touching the nix code.
-  inputtinoLockEntry =
-    lib.findFirst (p: p.name == "inputtino-sys")
-      (throw "inputtino-sys not found in Cargo.lock; drop the graft in nix/package.nix")
-      (lib.importTOML ../Cargo.lock).package;
-  # e.g. "git+https://github.com/games-on-whales/inputtino#<rev>"
-  inputtinoMatch = builtins.match "git\\+([^?#]+)(\\?[^#]*)?#(.+)" inputtinoLockEntry.source;
-  inputtinoRepo = builtins.fetchGit {
-    url = builtins.elemAt inputtinoMatch 0;
-    rev = builtins.elemAt inputtinoMatch 2;
-    allRefs = true;
   };
 
   # ferriscope's Vulkan WSI layer routes a game's swapchain frames straight
@@ -139,28 +118,13 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  # The inputtino graft described above. The cargo setup hook has already
-  # copied the vendor dir into the build tree as $cargoDepsCopy (writable,
-  # symlinks dereferenced); this attr runs before the hook that unsets it.
-  # The crate's .cargo-checksum.json lists no files, so cargo accepts the
-  # edits. While in there, also drop the unconditional `-lc++` (LLVM libc++)
-  # link — redundant next to `-lstdc++` and absent from a gcc stdenv.
-  postPatch = ''
-    sysdir=$(echo "$cargoDepsCopy"/inputtino-sys-*)
-    cp -r ${inputtinoRepo} "$sysdir/inputtino-repo"
-    substituteInPlace "$sysdir/build.rs" \
-      --replace-fail '"../../../"' '"inputtino-repo"' \
-      --replace-fail 'println!("cargo:rustc-link-lib=c++");' ""
-  '';
-
   # A bare `cargo build` only builds the root package.
   cargoBuildFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
-    cmake # inputtino-sys builds its C++ via cmake
+    cmake # opus and aws-lc build their C code via cmake
     pkg-config
-    rustPlatform.bindgenHook # inputtino-sys generates its bindings at build time
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over
@@ -170,7 +134,6 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     aws-lc
     libdrm
-    libevdev
     libpulseaudio
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)

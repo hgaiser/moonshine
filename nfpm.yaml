@@ -62,7 +62,6 @@ overrides:
     depends:
       - libc6
       - libopus0
-      - libevdev2
       - libxkbcommon0
       - libgbm1
       - libstdc++6
@@ -75,7 +74,6 @@ overrides:
     depends:
       - glibc
       - opus
-      - libevdev
       - libxkbcommon
       - mesa-libgbm
       - libstdc++

@@ -35,8 +35,9 @@ pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
 
 /// The name suffix of the sandbox's pads. The udev rule (`72-moonshine-isolation.rules`) matches
-/// the input nodes by this name: inputtino does not set `phys` for uinput pads, and the DualSense
-/// driver leaves `phys` empty on its input devices (the HID device keeps it, in `HID_PHYS`).
+/// the input nodes by this name or by the HID device's `phys`: the HID drivers leave `phys` empty
+/// on their input devices (the HID device keeps it, in `HID_PHYS`), and some name their input
+/// devices themselves (the Switch Pro Controller's driver).
 pub(crate) const NAME_SUFFIX: &str = " (sandbox)";
 
 /// The argument that makes the Moonshine binary run the sandbox's init process.
@@ -198,31 +199,92 @@ pub async fn run_test_sandbox(
 	Ok(())
 }
 
+/// The kind of a [`TestGamepad`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestPadKind {
+	Xbox,
+	DualSense,
+	DualShock4,
+	SwitchPro,
+	SteamController,
+}
+
 /// A virtual pad tagged for the sandbox of `session_name`, for tests and tools such as
 /// `moonshine-bench`. The pad is removed when this is dropped.
 #[doc(hidden)]
-pub struct TestGamepad(#[allow(dead_code)] inputtino::Joypad);
+pub struct TestGamepad {
+	pad: crate::session::stream::control::input::virtual_pad::VirtualPad,
+	feedback: std::sync::mpsc::Receiver<String>,
+}
 
 #[doc(hidden)]
 impl TestGamepad {
-	/// An Xbox pad (uinput) or, with `playstation`, a DualSense (uhid, with a `hidraw` node).
+	/// An Xbox pad or, with `playstation`, a DualSense. Both are uhid pads with a `hidraw` node.
 	pub fn new(session_name: &str, index: u8, playstation: bool) -> Result<Self, String> {
-		let phys = format!("{}{index}", device_tag(session_name));
-		let uniq = format!("00:11:22:33:{index:02x}");
-		let pad = if playstation {
-			let name = format!("Moonshine PS5 controller{NAME_SUFFIX}");
-			let definition = inputtino::DeviceDefinition::new(&name, 0x054C, 0x0CE6, 0x8111, &phys, &uniq);
-			inputtino::Joypad::PS5(inputtino::PS5Joypad::new(&definition).map_err(|e| e.to_string())?)
+		let kind = if playstation {
+			TestPadKind::DualSense
 		} else {
-			let name = format!("Moonshine XOne controller{NAME_SUFFIX}");
-			let definition = inputtino::DeviceDefinition::new(&name, 0x045e, 0x02dd, 0x0100, &phys, &uniq);
-			let pad = inputtino::XboxOneJoypad::new(&definition).map_err(|e| e.to_string())?;
-			if let Ok(nodes) = pad.get_nodes() {
-				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
-				announce_nodes(&device_tag(session_name), &nodes);
-			}
-			inputtino::Joypad::XboxOne(pad)
+			TestPadKind::Xbox
 		};
-		Ok(Self(pad))
+		Self::with_kind(session_name, index, kind)
+	}
+
+	/// A pad of the given kind, made as a session makes it.
+	pub fn with_kind(session_name: &str, index: u8, kind: TestPadKind) -> Result<Self, String> {
+		use crate::session::stream::control::input::virtual_pad::{ProfileKind, VirtualPad};
+
+		let kind = match kind {
+			TestPadKind::Xbox => ProfileKind::XboxOne,
+			TestPadKind::DualSense => ProfileKind::DualSense,
+			TestPadKind::DualShock4 => ProfileKind::DualShock4,
+			TestPadKind::SwitchPro => ProfileKind::SwitchPro,
+			TestPadKind::SteamController => ProfileKind::SteamController,
+		};
+		let tag = device_tag(session_name);
+		let phys = format!("{tag}{index}");
+		let name = format!("{}{NAME_SUFFIX}", kind.name());
+		let (sender, feedback) = std::sync::mpsc::channel();
+		let pad = VirtualPad::new(kind, &name, &phys, [0x00, 0x11, 0x22, 0x33, index, 0x00], move |f| {
+			let _ = sender.send(format!("{f:?}"));
+		})
+		.map_err(|e| e.to_string())?;
+		let nodes = pad.nodes_waiter();
+		std::thread::spawn(move || announce_nodes(&tag, &nodes()));
+		Ok(Self { pad, feedback })
+	}
+
+	/// Set the pad's state: Moonlight's button flags, sticks (X right, Y up), triggers,
+	/// acceleration (m/s²) and angular speed (degrees per second) in SDL's axes.
+	pub fn set(
+		&self,
+		buttons: u32,
+		sticks: [(i16, i16); 2],
+		triggers: (u8, u8),
+		accel: Option<[f32; 3]>,
+		gyro: Option<[f32; 3]>,
+	) {
+		self.pad.update(|state| {
+			state.buttons = buttons;
+			state.left_stick = sticks[0];
+			state.right_stick = sticks[1];
+			(state.left_trigger, state.right_trigger) = triggers;
+			if let Some(accel) = accel {
+				state.accel = accel;
+			}
+			if let Some(gyro) = gyro {
+				state.gyro = gyro;
+			}
+		});
+	}
+
+	/// The pad's nodes, once the driver made them (waits for up to a few seconds).
+	pub fn nodes(&self) -> Vec<String> {
+		self.pad.nodes_waiter()()
+	}
+
+	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.
+	pub fn feedback(&self) -> Vec<String> {
+		self.feedback.try_iter().collect()
 	}
 }

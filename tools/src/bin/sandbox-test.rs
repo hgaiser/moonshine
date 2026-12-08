@@ -60,7 +60,7 @@ fn main() -> std::process::ExitCode {
 
 	if !args.no_pads {
 		let (add, remove) = (args.add_after, args.remove_after);
-		// inputtino's pads are not Send: they live on a thread of their own.
+		// The pads live on a thread of their own, which removes them after a while.
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_secs(add));
 			let pads: Vec<_> = [false, true]

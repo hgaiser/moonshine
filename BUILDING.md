@@ -4,10 +4,10 @@ These commands are for Arch Linux. Other distributions have the same packages un
 
 ```sh
 # Build dependencies
-sudo pacman -S clang cmake jq libc++ rust
+sudo pacman -S clang cmake jq rust
 
 # Runtime dependencies
-sudo pacman -S gcc-libs glibc libevdev libxkbcommon mesa opus wayland xorg-xwayland bubblewrap
+sudo pacman -S gcc-libs glibc libxkbcommon mesa opus wayland xorg-xwayland bubblewrap
 ```
 
 Build:

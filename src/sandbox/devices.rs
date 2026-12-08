@@ -8,9 +8,10 @@
 //! and mode are final when the device helper mounts it.
 //!
 //! A pad belongs to the session when its `phys` starts with the session's tag (see
-//! [`super::device_tag`]). That works for uhid pads (DualSense). inputtino does not set `phys` for
-//! uinput pads (Xbox, Switch), so `Gamepad::new` announces their nodes with [`announce`]. The task
-//! adds an announced node when udevd has processed it, so its group and mode are final.
+//! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
+//! `phys`. `Gamepad::new` also announces their nodes with [`announce`], in case the task cannot
+//! read it. The task adds an announced node when udevd has processed it, so its group and mode are
+//! final.
 //!
 //! On `remove`, sysfs is already gone, so the task keeps the nodes it added and matches `remove`
 //! events on the node name.
@@ -42,7 +43,7 @@ struct Announcements {
 /// The running device tasks, by tag.
 static REGISTRY: Mutex<Vec<(String, Arc<Announcements>)>> = Mutex::new(Vec::new());
 
-/// Announce the nodes of a pad whose `phys` the task cannot read (uinput pads). Does nothing if no
+/// Announce the nodes of a pad, for when the task cannot read its `phys`. Does nothing if no
 /// sandbox runs for `tag`.
 pub(crate) fn announce(tag: &str, nodes: &[String]) {
 	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());

@@ -11,15 +11,10 @@ runs:
           clang \
           cmake \
           jq \
-          libc++-dev \
-          libc++abi-dev \
-          libclang-dev \
           libdrm-dev \
-          libevdev-dev \
           libgbm-dev \
           libopus-dev \
           libwayland-dev \
           libxkbcommon-dev \
-          patchelf \
           pkg-config
       shell: bash

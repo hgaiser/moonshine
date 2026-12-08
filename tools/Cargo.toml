@@ -11,6 +11,10 @@ path = "src/bin/bench.rs"
 name = "moonshine-sandbox-test"
 path = "src/bin/sandbox-test.rs"
 
+[[bin]]
+name = "moonshine-pad-test"
+path = "src/bin/pad-test.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 moonshine = { path = "..", default-features = false }

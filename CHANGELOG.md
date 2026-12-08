@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
+- Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
+- Forward the Xbox pad's trigger rumble to the client.
+- Support clients with two touchpads, such as a Steam Deck with Moonlight 6.2 or later: a Steam Controller gets them as its left and right trackpads, a PlayStation pad as the halves of its touchpad.
+- Add a Steam Controller (2026 model) virtual pad for pads that the client reports as Steam pads (#300), such as a Steam Deck's own controller with Moonlight 6.2 or later. In Game Mode, Steam on the Deck gives Moonlight only its virtual Xbox pad, so Moonlight must run in desktop mode or with `--env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff`. Steam and SDL see it with its gyro, back buttons and trackpads; it has no kernel driver, so programs that read evdev do not see it.
+
+### Changed
+
+- A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
+- Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
+
+### Fixed
+
+- Send the DualSense's accelerometer in the right units.
+- Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+
 ## [v0.22.0] - 07-12-2026
 
 ### Added

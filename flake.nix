@@ -57,12 +57,6 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.moonshine ];
-          # inputtino-sys's build.rs unconditionally links libc++. The package
-          # build strips that from the vendored crate (see nix/package.nix),
-          # but plain cargo in this shell builds the real inputtino checkout,
-          # so `cargo test`/`cargo build` need libc++ to link — same reason
-          # upstream's Arch build deps list libc++ next to gcc-libs.
-          buildInputs = [ pkgs.llvmPackages.libcxx ];
           packages = with pkgs; [
             rustfmt
             clippy

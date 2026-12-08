@@ -160,9 +160,9 @@ in
       extraPackages = [ wsiLayer ];
     };
 
-    # Grants the `input` group + active-seat ACLs on /dev/uinput and
-    # /dev/uhid, which inputtino uses to create the virtual
-    # gamepad/keyboard/mouse.
+    # Grants the `input` group + active-seat ACLs on /dev/uhid, which Moonshine
+    # uses to create the virtual gamepads, and on /dev/uinput, which its uinput
+    # proxy uses for the devices that sandboxed applications create.
     services.udev.packages = [ cfg.package ];
 
     # Loads uinput and gives /dev/uinput to the `uinput` group. Its rule runs
@@ -183,8 +183,8 @@ in
     security.polkit.enable = true;
     users.groups.moonshine = { };
 
-    # Virtual input backends used by inputtino (upstream ships this as a
-    # modules-load.d drop-in). uinput comes from hardware.uinput above.
+    # Moonshine's virtual gamepads (upstream ships this as a modules-load.d
+    # drop-in). uinput comes from hardware.uinput above.
     boot.kernelModules = [
       "uhid"
       # Moonshine's uinput proxy for applications in the sandbox.
