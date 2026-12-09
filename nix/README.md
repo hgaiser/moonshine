@@ -78,6 +78,18 @@ When streaming while a desktop session is active this is not required — the ac
 
 Settings you leave out fall back to Moonshine's defaults. Note that the default application list points at `/usr/bin/steam`, which doesn't exist on NixOS, so you will want to set `application` as shown above.
 
+The package is built with the embedded Tailscale node (see Built-in Tailscale in the main README). It stays off until you turn it on:
+
+```nix
+services.moonshine.settings.tailscale = {
+  enabled = true;
+  auth_key_file = "/run/secrets/ts-auth-key"; # optional, or approve the login link from the journal
+  console = true; # also serve the control panel on the tailnet
+};
+```
+
+The node keeps its keys in `~/.local/share/moonshine/tailscale-state.json`. Tailnet traffic doesn't go through the host's network stack, so it needs no firewall ports. To build without Tailscale, override the package with `withTailscale = false`.
+
 ## Development
 
 ```sh
