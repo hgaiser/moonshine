@@ -318,6 +318,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 		check_dirs(&mut report, config);
 	}
 	check_sandbox(&mut report);
+	check_alsa_pulse_plugin(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -1385,4 +1386,75 @@ pub(crate) fn find_render_node(gpu_config: &Option<String>) -> Result<PathBuf, S
 	}
 
 	Ok(best_node.unwrap_or_else(|| entries[0].path()))
+}
+
+fn check_alsa_pulse_plugin(report: &mut HealthReport) {
+	check_alsa_pulse_plugin_with(report, crate::session::application::find_alsa_pulse_plugin());
+}
+
+fn check_alsa_pulse_plugin_with(report: &mut HealthReport, plugin: Option<PathBuf>) {
+	let start = Instant::now();
+	if let Some(path) = plugin {
+		report.add_passed(
+			"ALSA audio",
+			format!("PulseAudio plugin found ({})", path.display()),
+			start.elapsed().as_millis() as u64,
+		);
+	} else {
+		report.add_warn(
+			"ALSA audio",
+			"  ALSA PulseAudio plugin (libasound_module_pcm_pulse.so) not found.\n  \
+			 Applications using ALSA directly (such as Rust/cpal games) may have no audio when PipeWire is the host default.\n  \
+			 Debian/Ubuntu: `sudo apt install libasound2-plugins`\n  \
+			 Fedora: `sudo dnf install alsa-plugins-pulseaudio`\n  \
+			 Arch: `sudo pacman -S alsa-plugins`"
+				.into(),
+			start.elapsed().as_millis() as u64,
+		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{CheckOutcome, HealthReport, check_alsa_pulse_plugin_with};
+	use std::path::PathBuf;
+	use std::time::Duration;
+
+	fn empty_report() -> HealthReport {
+		HealthReport {
+			checks: Vec::new(),
+			all_fatal_passed: true,
+			supported_codecs: 0,
+			hdr_supported: false,
+			pyrowave_supported: false,
+			dma_buf_supported: false,
+			gpu_name: String::new(),
+			duration: Duration::ZERO,
+		}
+	}
+
+	#[test]
+	fn alsa_healthcheck_passes_when_plugin_present() {
+		let mut report = empty_report();
+		let plugin = PathBuf::from("/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_pulse.so");
+		check_alsa_pulse_plugin_with(&mut report, Some(plugin.clone()));
+
+		assert_eq!(report.checks.len(), 1);
+		assert_eq!(report.checks[0].name, "ALSA audio");
+		assert_eq!(report.checks[0].outcome, CheckOutcome::Passed);
+		assert!(report.checks[0].message.contains(&plugin.display().to_string()));
+		assert!(report.all_fatal_passed);
+	}
+
+	#[test]
+	fn alsa_healthcheck_warns_when_plugin_missing() {
+		let mut report = empty_report();
+		check_alsa_pulse_plugin_with(&mut report, None);
+
+		assert_eq!(report.checks.len(), 1);
+		assert_eq!(report.checks[0].name, "ALSA audio");
+		assert_eq!(report.checks[0].outcome, CheckOutcome::Warning);
+		assert!(report.checks[0].message.contains("libasound2-plugins"));
+		assert!(report.all_fatal_passed);
+	}
 }
