@@ -243,11 +243,14 @@ in
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.webserver.port_https or 47984)
         (cfg.settings.webserver.port or 47989)
         (cfg.settings.stream.port or 48010)
       ];
       allowedUDPPorts = [
+        5353
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.stream.video.port or 47998)
         (cfg.settings.stream.control.port or 47999)
         (cfg.settings.stream.audio.port or 48000)
