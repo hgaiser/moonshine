@@ -70,6 +70,9 @@ overrides:
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+    recommends:
+      # Routes ALSA-only applications into Moonshine's PulseAudio server.
+      - libasound2-plugins
   rpm:
     depends:
       - glibc
@@ -82,3 +85,6 @@ overrides:
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+    recommends:
+      # Routes ALSA-only applications into Moonshine's PulseAudio server.
+      - alsa-plugins-pulseaudio

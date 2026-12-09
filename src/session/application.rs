@@ -151,7 +151,13 @@ impl Application {
 			tracing::error!("Application command is empty.");
 			return Err(());
 		}
-		let envs = make_envs(&context, &config.env, config.steam_integration)?;
+		let alsa_config_path = prepare_alsa_config(&context.pulse_socket_path, &config.env);
+		let envs = make_envs(
+			&context,
+			&config.env,
+			config.steam_integration,
+			alsa_config_path.as_deref(),
+		)?;
 		let working_directory = config
 			.working_directory
 			.as_deref()
@@ -242,10 +248,51 @@ async fn warn_about_host_steam(command: &[String]) {
 /// power menu has "Exit Big Picture Mode", not "Switch to Desktop").
 const GAMESCOPE_SESSION_ENV: &[&str] = &["XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY"];
 
+const ALSA_PULSE_PLUGIN: &str = "libasound_module_pcm_pulse.so";
+
+const ALSA_PLUGIN_DIRS: &[&str] = &[
+	"/usr/lib/x86_64-linux-gnu/alsa-lib",
+	"/usr/lib64/alsa-lib",
+	"/usr/lib/alsa-lib",
+	"/usr/lib/aarch64-linux-gnu/alsa-lib",
+	"/usr/lib/i386-linux-gnu/alsa-lib",
+];
+
+/// Standalone ALSA configuration that routes the default PCM and CTL devices to
+/// Moonshine's PulseAudio server.
+///
+/// Intentionally omits `</usr/share/alsa/alsa.conf>` and `@hooks`: on PipeWire
+/// systems, including the system ALSA config re-runs `/etc/alsa/conf.d/*` hooks
+/// (such as `99-pipewire-default.conf`), which overwrite `pcm.!default` back to
+/// the host PipeWire daemon that is hidden from the sandbox.
+const ALSA_PULSE_CONF: &str = "\
+pcm.pulse {
+\ttype pulse
+\thint {
+\t\tshow on
+\t\tdescription \"Moonshine PulseAudio\"
+\t}
+}
+ctl.pulse {
+\ttype pulse
+}
+pcm.!default {
+\ttype pulse
+\thint {
+\t\tshow on
+\t\tdescription \"Moonshine PulseAudio\"
+\t}
+}
+ctl.!default {
+\ttype pulse
+}
+";
+
 fn make_envs(
 	context: &ApplicationContext,
 	config_env: &BTreeMap<String, String>,
 	steam_integration: bool,
+	alsa_config_path: Option<&Path>,
 ) -> Result<Vec<String>, ()> {
 	// Build environment variables as "KEY=value" strings.
 	let mut envs: Vec<String> = vec![
@@ -268,6 +315,12 @@ fn make_envs(
 		"SDL_AUDIODRIVER=pulseaudio".to_string(),
 		"SDL_AUDIO_DRIVER=pulseaudio".to_string(),
 	];
+
+	// Route ALSA-only applications (e.g. Rust/cpal) into Moonshine's PulseAudio server
+	// instead of the host PipeWire ALSA default that is unreachable from the sandbox.
+	if let Some(path) = alsa_config_path {
+		envs.push(format!("ALSA_CONFIG_PATH={}", path.display()));
+	}
 
 	// ferriscope's environment: the gamescope identity Steam uses for its
 	// external-overlay mode, the ferriscope-wsi layer, and the HDR and
@@ -312,9 +365,59 @@ fn resolve_working_directory(directory: &Path) -> Result<String, ()> {
 		.ok_or_else(|| tracing::error!("Working directory {path:?} is not valid UTF-8."))
 }
 
+/// Locate the ALSA PulseAudio PCM plugin (`libasound_module_pcm_pulse.so`) on the host.
+pub(crate) fn find_alsa_pulse_plugin() -> Option<PathBuf> {
+	let mut dirs = Vec::new();
+	if let Ok(env_dir) = std::env::var("ALSA_PLUGIN_DIR") {
+		for entry in env_dir.split(':').filter(|s| !s.is_empty()) {
+			dirs.push(PathBuf::from(entry));
+		}
+	}
+	dirs.extend(ALSA_PLUGIN_DIRS.iter().map(PathBuf::from));
+	find_alsa_pulse_plugin_in(&dirs)
+}
+
+fn find_alsa_pulse_plugin_in(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+	search_dirs
+		.iter()
+		.map(|dir| dir.join(ALSA_PULSE_PLUGIN))
+		.find(|candidate| candidate.is_file())
+}
+
+/// Write a standalone ALSA PulseAudio config inside the session's PulseAudio runtime directory.
+/// That directory is already bind-mounted into the sandbox.
+fn write_alsa_pulse_config(pulse_dir: &Path) -> std::io::Result<PathBuf> {
+	let path = pulse_dir.join("alsa.conf");
+	std::fs::write(&path, ALSA_PULSE_CONF)?;
+	Ok(path)
+}
+
+/// Prepare a session-scoped ALSA config when the PulseAudio ALSA plugin is installed and
+/// the application has not configured its own `ALSA_CONFIG_PATH`.
+fn prepare_alsa_config(pulse_socket_path: &Path, config_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+	if config_env.contains_key("ALSA_CONFIG_PATH") {
+		return None;
+	}
+	if find_alsa_pulse_plugin().is_none() {
+		tracing::debug!("ALSA PulseAudio plugin ({ALSA_PULSE_PLUGIN}) not found; leaving ALSA_CONFIG_PATH unset.");
+		return None;
+	}
+	let pulse_dir = pulse_socket_path.parent()?;
+	match write_alsa_pulse_config(pulse_dir) {
+		Ok(path) => Some(path),
+		Err(e) => {
+			tracing::warn!("Failed to write ALSA PulseAudio config in {}: {e}", pulse_dir.display());
+			None
+		},
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{ApplicationConfig, ApplicationContext, make_envs, resolve_working_directory};
+	use super::{
+		ApplicationConfig, ApplicationContext, find_alsa_pulse_plugin_in, make_envs, resolve_working_directory,
+		write_alsa_pulse_config,
+	};
 	use std::collections::{BTreeMap, HashMap};
 	use std::path::{Path, PathBuf};
 
@@ -371,7 +474,7 @@ mod tests {
 	fn application_env_comes_after_the_moonshine_variables() {
 		let env = BTreeMap::from([("COSMIC_BACKEND".to_string(), "winit".to_string())]);
 
-		let envs = make_envs(&test_context(), &env, false).unwrap();
+		let envs = make_envs(&test_context(), &env, false, None).unwrap();
 
 		assert_eq!(envs.last().map(String::as_str), Some("COSMIC_BACKEND=winit"));
 		assert!(envs.contains(&"DISPLAY=:0".to_string()));
@@ -388,12 +491,12 @@ mod tests {
 			..test_context()
 		};
 
-		let off = make_envs(&context, &BTreeMap::new(), false).unwrap();
+		let off = make_envs(&context, &BTreeMap::new(), false, None).unwrap();
 		assert!(!off.iter().any(|e| e.starts_with("XDG_CURRENT_DESKTOP=")));
 		assert!(!off.iter().any(|e| e.starts_with("GAMESCOPE_WAYLAND_DISPLAY=")));
 		assert!(off.contains(&"ENABLE_FERRISCOPE_WSI=1".to_string()));
 
-		let on = make_envs(&context, &BTreeMap::new(), true).unwrap();
+		let on = make_envs(&context, &BTreeMap::new(), true, None).unwrap();
 		assert!(on.contains(&"XDG_CURRENT_DESKTOP=gamescope".to_string()));
 		assert!(on.contains(&"GAMESCOPE_WAYLAND_DISPLAY=wayland-1".to_string()));
 	}
@@ -410,5 +513,47 @@ mod tests {
 		.unwrap();
 
 		assert_eq!(config.env.get("COSMIC_BACKEND").map(String::as_str), Some("winit"));
+	}
+
+	#[test]
+	fn alsa_config_path_is_passed_and_overridable() {
+		let alsa_conf = PathBuf::from("/run/user/1000/moonshine/pulse/alsa.conf");
+		let envs = make_envs(&test_context(), &BTreeMap::new(), false, Some(&alsa_conf)).unwrap();
+		assert!(envs.contains(&format!("ALSA_CONFIG_PATH={}", alsa_conf.display())));
+
+		let custom = BTreeMap::from([("ALSA_CONFIG_PATH".to_string(), "/custom/asound.conf".to_string())]);
+		let overridden = make_envs(&test_context(), &custom, false, Some(&alsa_conf)).unwrap();
+		assert_eq!(
+			overridden.last().map(String::as_str),
+			Some("ALSA_CONFIG_PATH=/custom/asound.conf")
+		);
+	}
+
+	#[test]
+	fn write_alsa_pulse_config_creates_standalone_pulse_conf() {
+		let tempdir = tempfile::tempdir().unwrap();
+		let path = write_alsa_pulse_config(tempdir.path()).unwrap();
+		assert_eq!(path, tempdir.path().join("alsa.conf"));
+
+		let contents = std::fs::read_to_string(&path).unwrap();
+		assert!(contents.contains("pcm.!default"));
+		assert!(contents.contains("ctl.!default"));
+		assert!(contents.contains("type pulse"));
+		assert!(!contents.contains("@hooks"));
+		assert!(!contents.contains("/usr/share/alsa/alsa.conf"));
+	}
+
+	#[test]
+	fn find_alsa_pulse_plugin_locates_module_in_search_dirs() {
+		let empty = tempfile::tempdir().unwrap();
+		let populated = tempfile::tempdir().unwrap();
+		let plugin = populated.path().join("libasound_module_pcm_pulse.so");
+		std::fs::write(&plugin, b"").unwrap();
+
+		assert_eq!(find_alsa_pulse_plugin_in(&[empty.path().to_path_buf()]), None);
+		assert_eq!(
+			find_alsa_pulse_plugin_in(&[empty.path().to_path_buf(), populated.path().to_path_buf()]),
+			Some(plugin)
+		);
 	}
 }
