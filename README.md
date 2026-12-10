@@ -255,6 +255,30 @@ The underlying GameStream protocol has limitations that mean traffic is not full
 
 If you need to stream over the internet, use a VPN such as [Tailscale](https://tailscale.com/), [WireGuard](https://www.wireguard.com/), or [ZeroTier](https://www.zerotier.com/).
 
+### Built-in Tailscale (experimental)
+
+A build with `--features tailscale` can join a tailnet by itself through an embedded [tailscale-rs](https://github.com/tailscale/tailscale-rs) node, with no `tailscaled` on the host.
+Moonshine keeps listening on the LAN and also listens on its tailnet address, with the same ports.
+Turn it on in the control panel (Settings, Tailscale) or in `config.toml`:
+
+```toml
+[tailscale]
+enabled = true
+# hostname = "moonshine"           # defaults to the OS hostname
+# auth_key = "tskey-auth-..."      # or auth_key_file, or TS_AUTH_KEY; only the first start needs one
+# auth_key_file = "/run/secrets/ts-auth-key"
+# state_file = "..."               # node keys; defaults to ~/.local/share/moonshine/tailscale-state.json
+# ephemeral = false
+# tags = ["tag:moonshine"]
+# control_url = "https://headscale.example.com"
+# console = false                  # serve the control panel on the tailnet too
+```
+
+Without an auth key, the first start logs a login link, which the control panel shows as well. The node connects once you log in, without a restart.
+mDNS stays LAN-only, so add the computer in Moonlight by its tailnet address.
+The control panel stays off the tailnet unless `console = true`. With it on, anyone on the tailnet who can reach the node can open the panel, whatever `[ui] allowed_networks` says, so limit that with tailnet ACLs. Streaming in the browser doesn't work over the tailnet yet.
+The tailnet's userspace network stack has no GSO, so video over it costs more CPU; lower the maximum video packet size if you see packet loss.
+
 ## Contributing
 
 Bug reports and pull requests are welcome on [GitHub](https://github.com/hgaiser/moonshine/issues).
