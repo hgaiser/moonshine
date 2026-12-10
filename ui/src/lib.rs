@@ -19,7 +19,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_tungstenite::HyperWebsocket;
 use hyper_tungstenite::tungstenite::Message;
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use moonshine_tailscale::{Listener, Tailnet};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -27,12 +28,14 @@ use tokio::task::JoinHandle;
 mod access;
 mod logs;
 pub mod protocol;
+mod rewind;
 mod stats;
 pub mod stream;
 
 pub use access::Network;
 pub use logs::{LogBuffer, LogLayer, LogLine};
 use protocol::{Action, Snapshot, StatsEvent, StreamStart};
+use rewind::Rewind;
 use stats::StatsHistory;
 
 /// What the control panel needs from Moonshine.
@@ -84,6 +87,9 @@ pub struct Options {
 	pub stream_host: Option<String>,
 	/// Whether to stream to the browser at all. Off: no WebTransport server and no tokens.
 	pub streaming: bool,
+	/// Whether to serve the control panel on the tailnet too, once the embedded Tailscale node
+	/// runs. Everyone who reaches it there can open it, whatever `allowed_networks` says.
+	pub tailnet: bool,
 }
 
 /// How a connection reached the control panel.
@@ -240,11 +246,20 @@ pub async fn serve<B: Backend>(backend: Arc<B>, mut options: Options, logs: LogB
 	});
 
 	let scheme = if state.options.tls.is_some() { "https" } else { "http" };
-	for listener in listeners {
+	for (index, listener) in listeners.into_iter().enumerate() {
 		if let Ok(address) = listener.local_addr() {
 			tracing::info!("Control panel listening on {scheme}://{address}");
 		}
+		// One listener is enough for the tailnet: they all share the port.
+		let listener = if state.options.tailnet && index == 0 {
+			Listener::new(listener)
+		} else {
+			Listener::native_only(listener)
+		};
 		tasks.push(tokio::spawn(accept(listener, state.clone())));
+	}
+	if state.options.tailnet {
+		tracing::info!("Control panel also listens on the tailnet once Tailscale is up.");
 	}
 
 	Ok(UiServer { tasks })
@@ -257,7 +272,7 @@ fn snapshot_json(snapshot: &Snapshot) -> String {
 	})
 }
 
-async fn accept<B: Backend>(listener: TcpListener, state: Arc<State<B>>) {
+async fn accept<B: Backend>(mut listener: Listener, state: Arc<State<B>>) {
 	loop {
 		let (connection, peer) = match listener.accept().await {
 			Ok(accepted) => accepted,
@@ -267,11 +282,14 @@ async fn accept<B: Backend>(listener: TcpListener, state: Arc<State<B>>) {
 				continue;
 			},
 		};
-		let allowed = state
-			.options
-			.allowed_networks
-			.iter()
-			.any(|network| network.contains(peer.ip()));
+		// Only an opted-in listener takes tailnet connections, and the opt-in is the permission.
+		let tailnet = connection.is_tailnet();
+		let allowed = tailnet
+			|| state
+				.options
+				.allowed_networks
+				.iter()
+				.any(|network| network.contains(peer.ip()));
 		if !allowed {
 			tracing::debug!("Control panel refused {peer}: not in [ui] allowed_networks.");
 		}
@@ -279,7 +297,11 @@ async fn accept<B: Backend>(listener: TcpListener, state: Arc<State<B>>) {
 		let Ok(local) = connection.local_addr() else {
 			continue;
 		};
-		let peer = Peer { remote: peer, local };
+		let peer = Peer {
+			remote: peer,
+			local,
+			tailnet,
+		};
 		let state = state.clone();
 		tokio::spawn(async move {
 			let Some(tls) = state.options.tls.clone() else {
@@ -288,11 +310,14 @@ async fn accept<B: Backend>(listener: TcpListener, state: Arc<State<B>>) {
 			};
 
 			// TLS and plain HTTP share the port: a TLS connection starts with a handshake record.
-			let mut first = [0u8; 1];
-			let is_tls = match tokio::time::timeout(FIRST_BYTE_TIMEOUT, connection.peek(&mut first)).await {
-				Ok(Ok(1)) => first[0] == TLS_HANDSHAKE,
+			// A tailnet connection cannot peek, so read the byte and put it back.
+			let mut connection = connection;
+			let first = match tokio::time::timeout(FIRST_BYTE_TIMEOUT, connection.read_u8()).await {
+				Ok(Ok(first)) => first,
 				_ => return,
 			};
+			let is_tls = first == TLS_HANDSHAKE;
+			let connection = Rewind::new(first, connection);
 			if is_tls {
 				match tokio_rustls::TlsAcceptor::from(tls).accept(connection).await {
 					Ok(stream) => serve_connection(stream, state, allowed, peer, Scheme::Https).await,
@@ -314,6 +339,8 @@ struct Peer {
 	remote: SocketAddr,
 	/// The address of this computer that the connection came to.
 	local: SocketAddr,
+	/// Whether the connection came over the tailnet.
+	tailnet: bool,
 }
 
 impl std::fmt::Display for Peer {
@@ -336,6 +363,17 @@ where
 		.await;
 }
 
+/// The names the `Host` header may hold: the configured ones, plus the node's tailnet names
+/// (MagicDNS) on a tailnet connection.
+fn host_names(options: &Options, peer: Peer) -> std::borrow::Cow<'_, [String]> {
+	if !peer.tailnet {
+		return std::borrow::Cow::Borrowed(&options.host_names);
+	}
+	let mut names = options.host_names.clone();
+	names.extend(Tailnet::current().status().dns_names());
+	std::borrow::Cow::Owned(names)
+}
+
 async fn handle<B: Backend>(
 	state: Arc<State<B>>,
 	mut request: Request<Incoming>,
@@ -351,7 +389,8 @@ async fn handle<B: Backend>(
 			 range to `allowed_networks` in the [ui] table of config.toml, then restart Moonshine.",
 		);
 	}
-	if !access::host_allowed(&host, &state.options.host_names) {
+	let host_names = host_names(&state.options, peer);
+	if !access::host_allowed(&host, &host_names) {
 		return text(
 			StatusCode::FORBIDDEN,
 			"Open the control panel by this computer's address or name. To use another name, such \
@@ -384,7 +423,7 @@ async fn handle<B: Backend>(
 	let mut response = match (request.method(), path.as_str()) {
 		(&Method::GET, "/ws") => {
 			let origin_ok = header_str(&request, header::ORIGIN)
-				.is_some_and(|origin| access::origin_allowed(origin, &host, &state.options.host_names));
+				.is_some_and(|origin| access::origin_allowed(origin, &host, &host_names));
 			if !origin_ok {
 				return text(
 					StatusCode::FORBIDDEN,
@@ -795,6 +834,7 @@ mod tests {
 			},
 			stream_host: stream_host.map(str::to_string),
 			streaming: true,
+			tailnet: false,
 		}
 	}
 

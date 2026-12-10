@@ -491,6 +491,7 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 
 	let logs = context.logs.clone();
 	let streaming = context.config.ui.streaming;
+	let tailnet = context.config.tailscale.enabled && context.config.tailscale.console;
 	let backend = Arc::new(UiBackend::new(context));
 	let server = moonshine_ui::serve(
 		backend,
@@ -502,6 +503,7 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 			stream_certificate,
 			stream_host,
 			streaming,
+			tailnet,
 		},
 		logs,
 	)

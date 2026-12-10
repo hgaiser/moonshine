@@ -3025,6 +3025,7 @@ dependencies = [
  "hyper",
  "hyper-tungstenite",
  "hyper-util",
+ "moonshine-tailscale",
  "rustls",
  "serde",
  "serde_json",
