@@ -2,13 +2,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use async_shutdown::ShutdownManager;
+use moonshine_tailscale::{Listener, TcpStream};
 use rtsp_types::Method;
 use rtsp_types::headers;
 use rtsp_types::headers::Transport;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::session::manager::SessionManager;
@@ -111,7 +110,7 @@ impl RtspServer {
 								.parse::<IpAddr>()
 								.map_err(|e| tracing::error!("Failed to parse address '{}': {}", server.address, e))?;
 							let socket_addr = SocketAddr::new(ip, server.rtsp_port);
-							let listener = TcpListener::bind(socket_addr)
+							let mut listener = Listener::bind(socket_addr)
 								.await
 								.map_err(|e| tracing::error!("Failed to bind to address {}: {}", socket_addr, e))?;
 

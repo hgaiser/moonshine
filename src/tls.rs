@@ -22,7 +22,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, Error, ServerConfig, SignatureScheme};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor as TlsAcceptorTokio, server::TlsStream};
 use tracing::Level;
 use x509_parser::prelude::*;
@@ -290,7 +289,10 @@ impl TlsAcceptor {
 		Ok(Self { acceptor })
 	}
 
-	pub(crate) async fn accept(&self, connection: TcpStream) -> Result<TlsStream<TcpStream>, ()> {
+	pub(crate) async fn accept<IO>(&self, connection: IO) -> Result<TlsStream<IO>, ()>
+	where
+		IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+	{
 		match self.acceptor.accept(connection).await {
 			Ok(stream) => Ok(stream),
 			Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
