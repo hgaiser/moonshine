@@ -1,5 +1,5 @@
+use moonshine_tailscale::UdpSocket;
 use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
-use tokio::net::UdpSocket;
 
 use super::shard_batch::ShardBatch;
 
@@ -31,7 +31,8 @@ fn usable_send_buffer(reported: usize) -> usize {
 /// batches can be sent as GSO super-packets sized to the kernel's segment-count
 /// and datagram-size caps. Batches exceeding a cap are split into chunks; chunks
 /// the kernel rejects fall back to per-shard sends. Without GSO support, the
-/// socket sends everything per-shard.
+/// socket sends everything per-shard. So does a client on the tailnet, whose
+/// userspace stack has no GSO.
 pub(crate) struct UdpGsoSocket {
 	socket: UdpSocket,
 	udp_state: UdpSocketState,
@@ -43,7 +44,7 @@ impl UdpGsoSocket {
 		let socket = UdpSocket::bind((address, port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
-		let udp_state = UdpSocketState::new(UdpSockRef::from(&socket))
+		let udp_state = UdpSocketState::new(UdpSockRef::from(socket.native()))
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
 		if udp_state.max_gso_segments() > 1 {
 			tracing::debug!("GSO enabled, max segments: {}", udp_state.max_gso_segments());
@@ -60,7 +61,7 @@ impl UdpGsoSocket {
 
 	/// Apply QoS marking (IPv4 ToS) to sent packets.
 	pub fn set_tos_v4(&self, tos: u32) -> std::io::Result<()> {
-		self.socket.set_tos_v4(tos)
+		self.socket.native().set_tos_v4(tos)
 	}
 
 	/// Grow the send buffer to `size` bytes if it is smaller, so a frame burst
@@ -69,7 +70,7 @@ impl UdpGsoSocket {
 	/// Best effort: a buffer the host already made larger is kept, and the
 	/// kernel caps the request at `net.core.wmem_max`. Logs what it grants.
 	pub fn grow_send_buffer(&self, size: usize) {
-		let socket = socket2::SockRef::from(&self.socket);
+		let socket = socket2::SockRef::from(self.socket.native());
 		let current = match socket.send_buffer_size() {
 			Ok(reported) => usable_send_buffer(reported),
 			Err(e) => {
@@ -89,7 +90,7 @@ impl UdpGsoSocket {
 	/// Best effort: the kernel caps the request at `net.core.wmem_max`. Logs what
 	/// it grants.
 	pub fn set_send_buffer(&self, size: usize) {
-		let socket = socket2::SockRef::from(&self.socket);
+		let socket = socket2::SockRef::from(self.socket.native());
 		if let Err(e) = socket.set_send_buffer_size(size) {
 			tracing::warn!("Failed to set video socket send buffer size: {e}");
 			return;
@@ -119,7 +120,7 @@ impl UdpGsoSocket {
 	/// GSO availability is re-checked on every call: quinn-udp disables it at
 	/// runtime if the kernel or NIC rejects a segmented send.
 	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
-		if self.udp_state.max_gso_segments() > 1 {
+		if self.udp_state.max_gso_segments() > 1 && !self.socket.is_tailnet_peer(addr) {
 			self.send_batch_gso(batch, addr).await
 		} else {
 			self.send_shards(batch.as_bytes(), batch.shard_size(), addr).await;
@@ -151,10 +152,10 @@ impl UdpGsoSocket {
 			// return WouldBlock when the socket buffer is full, and async_io
 			// clears stale writable readiness before waiting again. Simply
 			// awaiting writable() after a raw try_send would spin on that flag.
-			let result = self
-				.socket
+			let socket = self.socket.native();
+			let result = socket
 				.async_io(tokio::io::Interest::WRITABLE, || {
-					self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit)
+					self.udp_state.try_send(UdpSockRef::from(socket), &transmit)
 				})
 				.await;
 			if let Err(e) = result {
@@ -184,7 +185,11 @@ mod tests {
 	use super::*;
 
 	fn usable_send_buffer_size(socket: &UdpGsoSocket) -> usize {
-		usable_send_buffer(socket2::SockRef::from(&socket.socket).send_buffer_size().unwrap())
+		usable_send_buffer(
+			socket2::SockRef::from(socket.socket.native())
+				.send_buffer_size()
+				.unwrap(),
+		)
 	}
 
 	#[tokio::test]
