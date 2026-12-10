@@ -29,7 +29,7 @@ function onSnapshot(s) {
   if (changedPart("pairing", s.pairing)) renderPair();
   if (changedPart("devices", s.devices)) renderClients();
   if (changedPart("apps", [s.applications, s.scanners, s.scanned_at])) renderApps();
-  if (changedPart("settings", s.settings)) syncSettings();
+  if (changedPart("settings", s.settings) | changedPart("tailscale", s.server.tailscale)) syncSettings();
   if (changedPart("restart", s.restart_needed)) renderRestart();
   setNavCounts();
   if (!old) guide.start();

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_shutdown::ShutdownManager;
+use moonshine_tailscale::UdpSocket;
 use pulseaudio::protocol as pulse;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
@@ -339,7 +339,7 @@ pub struct AudioStreamContext {
 pub(crate) struct AudioStream {
 	pulse_socket: UnixListener,
 	pub pulse_socket_path: PathBuf,
-	udp_socket: tokio::net::UdpSocket,
+	udp_socket: UdpSocket,
 	microphone: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
@@ -397,7 +397,7 @@ impl AudioStream {
 
 		// Apply QoS to UDP socket.
 		if context.qos {
-			let _ = self.udp_socket.set_tos_v4(224);
+			let _ = self.udp_socket.native().set_tos_v4(224);
 		}
 
 		// Gate for encoder and packet handler.

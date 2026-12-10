@@ -29,7 +29,26 @@ function control(s) {
   if (s.kind === "choice") return `<select id="${id}" aria-label="${esc(s.label)}">${(s.options || []).map(o => `<option value="${esc(o.value)}" ${o.value === v ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`;
   if (s.kind === "list") return `<div class="chips">${(v || []).map((c, n) => `<span class="chip">${esc(c)}<button type="button" data-rm="${s.key}" data-n="${n}" aria-label="Remove ${esc(c)}">×</button></span>`).join("")}
     <form class="chip-add" data-add="${s.key}"><input placeholder="192.168.1.0/24" aria-label="Add address range"><button class="btn sm">Add</button></form></div>`;
+  if (s.kind === "secret") return `<input type="password" id="${id}" value="${esc(v)}" autocomplete="off" spellcheck="false" placeholder="${esc(s.placeholder || "")}" aria-label="${esc(s.label)}">`;
   return `<div style="display:flex;gap:8px;align-items:center;width:100%"><input type="${s.kind === "number" ? "number" : "text"}" id="${id}" value="${esc(v)}" ${s.min != null ? `min="${s.min}"` : ""} ${s.max != null ? `max="${s.max}"` : ""} placeholder="${esc(s.placeholder || "")}" aria-label="${esc(s.label)}">${s.unit ? `<span class="muted">${esc(s.unit)}</span>` : ""}</div>`;
+}
+
+/** What the embedded Tailscale node does now, shown above its settings. */
+function tailscaleStatus() {
+  const t = snap.server.tailscale || { state: "off" };
+  const where = [t.hostname, t.address].filter(Boolean).map(esc).join(" · ");
+  switch (t.state) {
+    case "running": return `<div class="note info" style="margin-bottom:8px">On the tailnet${t.tailnet ? ` ${esc(t.tailnet)}` : ""}: ${where}. Add this computer in Moonlight by that address.</div>`;
+    case "login": {
+      const url = /^https?:\/\//.test(t.login_url || "") ? t.login_url : "";
+      const link = url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Add Moonshine to your tailnet</a>` : "Open the login link in the log";
+      return `<div class="note warn" style="margin-bottom:8px">Waiting for a login. ${link}; it connects without a restart.</div>`;
+    }
+    case "starting": return `<div class="note info" style="margin-bottom:8px">Connecting to the control server…</div>`;
+    case "failed": return `<div class="note warn" style="margin-bottom:8px">Tailscale failed, so Moonshine listens on the LAN only: ${esc(t.error || "")}</div>`;
+    case "unsupported": return `<div class="note warn" style="margin-bottom:8px">This build of Moonshine has no Tailscale support (build it with <code>--features tailscale</code>).</div>`;
+    default: return "";
+  }
 }
 
 function renderSettings() {
@@ -45,7 +64,8 @@ function renderSettings() {
         <div class="ctl">${control(s)}</div>
       </div>`).join("");
     const id = "adv-" + g.name.replace(/\W/g, "");
-    return g.adv ? `<details class="panel adv" id="${id}"><summary><h2>${esc(g.name)}</h2></summary>${body}</details>` : `<div class="panel"><h2>${esc(g.name)}</h2>${body}</div>`;
+    const intro = g.name === "Tailscale" ? tailscaleStatus() : "";
+    return g.adv ? `<details class="panel adv" id="${id}"><summary><h2>${esc(g.name)}</h2></summary>${body}</details>` : `<div class="panel"><h2>${esc(g.name)}</h2>${intro}${body}</div>`;
   }).join("");
   snap.settings.forEach(s => {
     const el = $("#s-" + s.key); if (!el) return;

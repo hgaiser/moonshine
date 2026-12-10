@@ -17,6 +17,9 @@
   libglvnd,
   shaderc,
   sqlite,
+  # The embedded Tailscale node ([tailscale] in config.toml). It stays off
+  # until the config turns it on.
+  withTailscale ? true,
 }:
 
 let
@@ -32,6 +35,7 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../src
+      ../tailscale
       ../tools
       ../ui
       ../assets
@@ -120,6 +124,7 @@ rustPlatform.buildRustPackage {
 
   # A bare `cargo build` only builds the root package.
   cargoBuildFlags = [ "--workspace" ];
+  buildFeatures = lib.optionals withTailscale [ "tailscale" ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup

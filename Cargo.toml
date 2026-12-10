@@ -1,6 +1,11 @@
 [workspace]
-members = [".", "tools", "ui"]
+members = [".", "tailscale", "tools", "ui"]
 resolver = "2"
+
+# Lets the ENet control stream run over the tailnet's userspace sockets
+# (`HostConfig::socket`). Not released upstream yet.
+[patch.crates-io]
+tokio-enet = { git = "https://github.com/scottjab/tokio-enet", branch = "socket-injection" }
 
 [workspace.package]
 version = "0.22.0"
@@ -17,6 +22,8 @@ default = ["cli", "ui"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
 # The web control panel.
 ui = ["dep:moonshine-ui", "dep:toml_edit"]
+# Listening on a tailnet through an embedded tailscale-rs node (experimental).
+tailscale = ["moonshine-tailscale/tailscale"]
 
 [[bin]]
 name = "moonshine"
@@ -51,6 +58,7 @@ libc = "0.2.186"
 mdns-sd = "0.20.0"
 mio = { version = "1.2.1", features = ["net", "os-ext", "os-poll"] }
 mio-timerfd = "0.2.0"
+moonshine-tailscale = { path = "tailscale" }
 moonshine-ui = { path = "ui", optional = true }
 network-interface = "2.0.5"
 notify-rust = "4.17.0"

@@ -196,7 +196,8 @@ impl InitializedSession {
 		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
 		// them.
 		let device_tag = crate::sandbox::device_tag(&session_name);
-		let control_stream = ControlStream::new(control_config, address, handles.input, device_tag, stop.clone())?;
+		let control_stream =
+			ControlStream::new(control_config, address, handles.input, device_tag, stop.clone()).await?;
 
 		Ok(Self {
 			context,

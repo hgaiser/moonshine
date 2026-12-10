@@ -16,7 +16,7 @@ use async_shutdown::ShutdownManager;
 use moonshine_ui::protocol::{
 	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, LibraryApplication,
 	PairingInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind,
-	ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
+	ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart, TailscaleInfo,
 };
 use moonshine_ui::stream::{
 	ClientEvent, ServerEvent, StreamLink, StreamParams, StreamRequest, VideoCodec, VideoFrame, WebTransportCertificate,
@@ -53,6 +53,8 @@ enum Kind {
 	Text,
 	/// Text that removes the key when empty.
 	OptionalText,
+	/// Text the page can replace but never reads back, such as a key.
+	Secret,
 	Number,
 	Range,
 	/// A list of address ranges.
@@ -130,6 +132,7 @@ const GENERAL: &str = "General";
 const VIDEO: &str = "Video";
 const INPUT: &str = "Keyboard and controllers";
 const NETWORK: &str = "Network and access";
+const TAILSCALE: &str = "Tailscale";
 const DIAGNOSTICS: &str = "Diagnostics";
 
 const SETTINGS: &[SettingSpec] = &[
@@ -354,6 +357,69 @@ const SETTINGS: &[SettingSpec] = &[
 		3600,
 		Some("s"),
 	)),
+	setting(
+		"tailscale_enabled",
+		&["tailscale", "enabled"],
+		TAILSCALE,
+		"Listen on a tailnet",
+		"Runs a Tailscale node inside Moonshine (no tailscaled needed), so Moonlight can connect by its tailnet address. Experimental. Add the computer in Moonlight by that address: the tailnet has no LAN discovery.",
+		Kind::Bool,
+		Effect::Restart,
+	),
+	placeholder(
+		setting(
+			"tailscale_hostname",
+			&["tailscale", "hostname"],
+			TAILSCALE,
+			"Tailnet name",
+			"The machine name to ask for. Empty uses this computer's hostname.",
+			Kind::OptionalText,
+			Effect::Restart,
+		),
+		"moonshine",
+	),
+	placeholder(
+		setting(
+			"tailscale_auth_key",
+			&["tailscale", "auth_key"],
+			TAILSCALE,
+			"Auth key",
+			"A tskey-... key joins the tailnet without a login. Only the first start needs one. Without it, this page shows a login link. The page never shows a saved key.",
+			Kind::Secret,
+			Effect::Restart,
+		),
+		"tskey-auth-...",
+	),
+	setting(
+		"tailscale_ephemeral",
+		&["tailscale", "ephemeral"],
+		TAILSCALE,
+		"Ephemeral node",
+		"The tailnet removes the node soon after Moonshine stops.",
+		Kind::Bool,
+		Effect::Restart,
+	),
+	placeholder(
+		setting(
+			"tailscale_control_url",
+			&["tailscale", "control_url"],
+			TAILSCALE,
+			"Control server",
+			"For Headscale or another control server. Empty uses Tailscale's.",
+			Kind::OptionalText,
+			Effect::Restart,
+		),
+		"https://controlplane.tailscale.com",
+	),
+	setting(
+		"tailscale_console",
+		&["tailscale", "console"],
+		TAILSCALE,
+		"Open this page over Tailscale",
+		"Serve this control panel on the tailnet too. Anyone on the tailnet who can reach this computer can open it, so limit that with tailnet ACLs.",
+		Kind::Bool,
+		Effect::Restart,
+	),
 	advanced(bounded(
 		setting(
 			"pool_size",
@@ -491,6 +557,7 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 
 	let logs = context.logs.clone();
 	let streaming = context.config.ui.streaming;
+	let tailnet = context.config.tailscale.enabled && context.config.tailscale.console;
 	let backend = Arc::new(UiBackend::new(context));
 	let server = moonshine_ui::serve(
 		backend,
@@ -502,6 +569,7 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 			stream_certificate,
 			stream_host,
 			streaming,
+			tailnet,
 		},
 		logs,
 	)
@@ -858,8 +926,20 @@ impl UiBackend {
 			.iter()
 			.map(|spec| {
 				let mut value = spec.path.iter().fold(&values, |value, key| &value[*key]).clone();
-				if value.is_null() && matches!(spec.kind, Kind::Text | Kind::OptionalText) {
+				let mut placeholder = spec.placeholder.map(str::to_string);
+				if spec.kind == Kind::Secret {
+					if value.as_str().is_some_and(|value| !value.is_empty()) {
+						placeholder = Some("Saved. Type a new one to replace it.".to_string());
+					}
 					value = Value::String(String::new());
+				}
+				if value.is_null() {
+					// A table left out of config.toml while it has its defaults.
+					match spec.kind {
+						Kind::Text | Kind::OptionalText => value = Value::String(String::new()),
+						Kind::Bool => value = Value::Bool(false),
+						_ => {},
+					}
 				}
 				Setting {
 					key: spec.key.to_string(),
@@ -869,6 +949,7 @@ impl UiBackend {
 					kind: match spec.kind {
 						Kind::Bool => "bool",
 						Kind::Text | Kind::OptionalText => "text",
+						Kind::Secret => "secret",
 						Kind::Number => "number",
 						Kind::Range => "range",
 						Kind::Networks => "list",
@@ -895,7 +976,7 @@ impl UiBackend {
 					unit: spec.unit.map(str::to_string),
 					min: matches!(spec.kind, Kind::Number | Kind::Range).then_some(spec.min),
 					max: (matches!(spec.kind, Kind::Number | Kind::Range) && spec.max != i64::MAX).then_some(spec.max),
-					placeholder: spec.placeholder.map(str::to_string),
+					placeholder,
 					advanced: spec.advanced,
 					read_only: spec.read_only,
 				}
@@ -1019,6 +1100,37 @@ impl UiBackend {
 	}
 }
 
+fn tailscale_info(status: moonshine_tailscale::TailnetStatus) -> TailscaleInfo {
+	use moonshine_tailscale::TailnetStatus;
+	let state = |state: &str| TailscaleInfo {
+		state: state.to_string(),
+		..Default::default()
+	};
+	match status {
+		TailnetStatus::Off => state("off"),
+		TailnetStatus::Unsupported => state("unsupported"),
+		TailnetStatus::Starting => state("starting"),
+		TailnetStatus::NeedsLogin { url } => TailscaleInfo {
+			login_url: Some(url),
+			..state("login")
+		},
+		TailnetStatus::Running {
+			hostname,
+			ipv4,
+			tailnet,
+		} => TailscaleInfo {
+			hostname: Some(hostname),
+			address: Some(ipv4.to_string()),
+			tailnet,
+			..state("running")
+		},
+		TailnetStatus::Failed { error } => TailscaleInfo {
+			error: Some(error),
+			..state("failed")
+		},
+	}
+}
+
 fn default_device_name(fingerprint: &str) -> String {
 	format!("Device {}", fingerprint.get(..4).unwrap_or(fingerprint).to_uppercase())
 }
@@ -1061,6 +1173,13 @@ fn validate_setting(spec: &SettingSpec, value: Value) -> Result<Value, String> {
 				return Err(format!("{label} must be between {} and {}.", spec.min, spec.max));
 			}
 			Ok(Value::from(number))
+		},
+		Kind::Secret => {
+			let text = value.as_str().ok_or_else(|| format!("{label} must be text."))?.trim();
+			if text.is_empty() {
+				return Err(format!("{label} cannot be empty."));
+			}
+			Ok(Value::String(text.to_string()))
 		},
 		Kind::Text | Kind::OptionalText => {
 			let text = value
@@ -1554,6 +1673,7 @@ impl Backend for UiBackend {
 				address: self.startup.address.clone(),
 				config_path: self.config_path.display().to_string(),
 				started: self.started,
+				tailscale: tailscale_info(moonshine_tailscale::Tailnet::current().status()),
 			},
 			session: session.map(|(info, _)| info),
 			health: self.health.lock().unwrap_or_else(PoisonError::into_inner).clone(),
@@ -2216,7 +2336,9 @@ mod tests {
 	fn every_setting_exists_in_the_config() {
 		let values = serde_json::to_value(Config::default()).unwrap();
 		for spec in SETTINGS {
-			if spec.kind == Kind::OptionalText {
+			// Optional keys, and `[tailscale]`, which is left out of config.toml while it has its
+			// defaults.
+			if matches!(spec.kind, Kind::OptionalText | Kind::Secret) || spec.path[0] == "tailscale" {
 				continue;
 			}
 			let value = spec.path.iter().fold(&values, |value, key| &value[*key]);

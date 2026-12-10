@@ -7,7 +7,7 @@ use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
-use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
+use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState, UdpSocketImpl};
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
@@ -310,8 +310,51 @@ pub(crate) struct ControlStream {
 	host: Host,
 }
 
+/// Lets the ENet host receive and reply on the LAN and the tailnet alike.
+struct EnetSocket(moonshine_tailscale::UdpSocket);
+
+impl UdpSocketImpl for EnetSocket {
+	fn send_to<'a>(
+		&'a self,
+		buf: &'a [u8],
+		addr: SocketAddr,
+	) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
+		Box::pin(self.0.send_to(buf, addr))
+	}
+
+	fn recv_from<'a>(
+		&'a self,
+		buf: &'a mut [u8],
+	) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<(usize, SocketAddr)>> + Send + 'a>> {
+		Box::pin(self.0.recv_from(buf))
+	}
+
+	fn local_addr(&self) -> std::io::Result<SocketAddr> {
+		self.0.local_addr()
+	}
+}
+
+/// Bind the control socket with the options ENet sets on a socket of its own.
+fn bind_enet_socket(address: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+	let domain = if address.is_ipv4() {
+		socket2::Domain::IPV4
+	} else {
+		socket2::Domain::IPV6
+	};
+	let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+	socket.set_nonblocking(true)?;
+	socket.set_reuse_address(true)?;
+	socket.set_recv_buffer_size(256 * 1024)?;
+	socket.set_send_buffer_size(256 * 1024)?;
+	if address.is_ipv4() {
+		socket.set_broadcast(true)?;
+	}
+	socket.bind(&address.into())?;
+	tokio::net::UdpSocket::from_std(socket.into())
+}
+
 impl ControlStream {
-	pub fn new(
+	pub async fn new(
 		config: ControlStreamConfig,
 		address: String,
 		compositor_input: CompositorInput,
@@ -332,8 +375,13 @@ impl ControlStream {
 			config.port,
 		);
 
+		let socket = bind_enet_socket(socket_address)
+			.map_err(|e| tracing::error!("Failed to bind the control socket on {socket_address}: {e}"))?;
+		let socket = moonshine_tailscale::UdpSocket::new(socket).await;
+
 		let host_config = HostConfig {
 			address: Some(socket_address),
+			socket: Some(Arc::new(EnetSocket(socket))),
 			peer_count: 128,
 			channel_limit: 0x30,
 			..Default::default()

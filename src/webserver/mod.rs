@@ -158,8 +158,10 @@ impl Webserver {
 				let _ = shutdown
 					.wrap_cancel(
 						shutdown.wrap_trigger_shutdown(ShutdownReason::HttpShutdown, async move {
-							let listener = bind_listener(http_address)
-								.map_err(|e| tracing::error!("Failed to bind to address {http_address}: {e}"))?;
+							let mut listener = moonshine_tailscale::Listener::new(
+								bind_listener(http_address)
+									.map_err(|e| tracing::error!("Failed to bind to address {http_address}: {e}"))?,
+							);
 
 							tracing::debug!("HTTP server listening for connections on {http_address}");
 							loop {
@@ -170,11 +172,7 @@ impl Webserver {
 								tracing::trace!("Accepted connection from {address}.");
 
 								let address = connection.local_addr().ok().map(unmap_v4_mapped);
-								let mac_address = if let Some(address) = address {
-									get_mac_address(address.ip()).unwrap_or(None)
-								} else {
-									None
-								};
+								let mac_address = local_mac_address(&connection, address);
 
 								let io = TokioIo::new(connection);
 
@@ -240,8 +238,10 @@ impl Webserver {
 				let _ = shutdown
 					.wrap_cancel(
 						shutdown.wrap_trigger_shutdown(ShutdownReason::HttpsShutdown, async move {
-							let listener = bind_listener(https_address)
-								.map_err(|e| tracing::error!("Failed to bind to address '{:?}': {e}", https_address))?;
+							let mut listener =
+								moonshine_tailscale::Listener::new(bind_listener(https_address).map_err(|e| {
+									tracing::error!("Failed to bind to address '{:?}': {e}", https_address)
+								})?);
 							let acceptor = std::sync::Arc::new(TlsAcceptor::from_config(
 								server.webserver_config.certificate.clone(),
 								server.webserver_config.private_key.clone(),
@@ -262,11 +262,7 @@ impl Webserver {
 									let acceptor = acceptor.clone();
 									async move {
 										let address = connection.local_addr().ok().map(unmap_v4_mapped);
-										let mac_address = if let Some(address) = address {
-											get_mac_address(address.ip()).unwrap_or(None)
-										} else {
-											None
-										};
+										let mac_address = local_mac_address(&connection, address);
 
 										let connection = match tokio::time::timeout(
 											std::time::Duration::from_secs(10),
@@ -1186,6 +1182,18 @@ fn not_found() -> Response<Full<Bytes>> {
 		.status(StatusCode::NOT_FOUND)
 		.body(Full::new(Bytes::from("NOT FOUND")))
 		.unwrap()
+}
+
+/// MAC address of the interface a connection came in on, used by clients for Wake-on-LAN.
+///
+/// Tailnet connections arrive through the embedded node, not a kernel interface, so there is
+/// nothing to look up (and Wake-on-LAN can't reach the host over the tailnet anyway).
+fn local_mac_address(connection: &moonshine_tailscale::TcpStream, address: Option<SocketAddr>) -> Option<String> {
+	if connection.is_tailnet() {
+		return None;
+	}
+
+	get_mac_address(address?.ip()).unwrap_or(None)
 }
 
 fn get_mac_address(address: IpAddr) -> Result<Option<String>, ()> {

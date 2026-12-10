@@ -277,6 +277,10 @@ impl Moonshine {
 	) -> Result<Self, ()> {
 		let (cert, pkey) = moonshine::tls::load_or_create_certificate(&config)?;
 
+		// Joins the tailnet in the background when `[tailscale]` is enabled. The listeners and
+		// stream sockets serve it as soon as it is up.
+		moonshine_tailscale::Tailnet::start(&config.tailscale);
+
 		let session_manager = SessionManager::new(
 			config.compositor.clone(),
 			config.stream.video.clone(),

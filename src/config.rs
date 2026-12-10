@@ -11,6 +11,7 @@ use crate::session::stream::StreamConfig;
 pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 pub use crate::stats_socket::StatsConfig;
 use crate::webserver::WebserverConfig;
+pub use moonshine_tailscale::TailscaleConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +66,10 @@ pub struct Config {
 	/// The application sandbox: only the session's own gamepads, and profiles.
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
+
+	/// Listening on a tailnet through an embedded Tailscale node (experimental).
+	#[serde(default, skip_serializing_if = "TailscaleConfig::is_default")]
+	pub tailscale: TailscaleConfig,
 }
 
 /// The `[ui]` table: the web control panel.
@@ -173,11 +178,11 @@ impl Config {
 			);
 		}
 
-		config.resolve_paths()?;
+		config.resolve_paths(path)?;
 		Ok(config)
 	}
 
-	fn resolve_paths(&mut self) -> Result<(), ()> {
+	fn resolve_paths(&mut self, config_path: &Path) -> Result<(), ()> {
 		let cert_path = self.webserver.certificate.to_string_lossy().to_string();
 		let cert_path =
 			shellexpand::full(&cert_path).map_err(|e| tracing::warn!("Failed to expand certificate path: {e}"))?;
@@ -203,6 +208,25 @@ impl Config {
 				.map_err(|e| tracing::warn!("Failed to expand statistics socket path: {e}"))?
 				.to_string();
 			self.stats.socket = Some(path.into());
+		}
+
+		for path in [&mut self.tailscale.state_file, &mut self.tailscale.auth_key_file]
+			.into_iter()
+			.flatten()
+		{
+			let expanded = shellexpand::full(&path.to_string_lossy())
+				.map_err(|e| tracing::warn!("Failed to expand Tailscale path: {e}"))?
+				.to_string();
+			*path = expanded.into();
+		}
+		// Next to `state.toml`, not next to the config file, which may be read-only (the NixOS
+		// module puts it in the Nix store).
+		if self.tailscale.enabled && self.tailscale.state_file.is_none() {
+			let directory = match dirs::data_dir() {
+				Some(data) => data.join("moonshine"),
+				None => config_path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+			};
+			self.tailscale.state_file = Some(directory.join("tailscale-state.json"));
 		}
 
 		Ok(())
@@ -251,6 +275,51 @@ impl Default for Config {
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),
 			sandbox: SandboxConfig::default(),
+			tailscale: TailscaleConfig::default(),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn default_config_omits_tailscale_section() {
+		let serialized = toml::to_string_pretty(&Config::default()).unwrap();
+		assert!(
+			!serialized.contains("tailscale"),
+			"a default section must not be written"
+		);
+	}
+
+	#[test]
+	fn parses_tailscale_section() {
+		let config: Config = toml::from_str(
+			r#"
+[tailscale]
+enabled = true
+hostname = "living-room"
+state_file = "/tmp/ts-state.json"
+tags = ["tag:moonshine"]
+"#,
+		)
+		.unwrap();
+
+		assert!(config.tailscale.enabled);
+		assert_eq!(config.tailscale.hostname.as_deref(), Some("living-room"));
+		assert_eq!(config.tailscale.state_file, Some("/tmp/ts-state.json".into()));
+		assert_eq!(config.tailscale.tags, ["tag:moonshine"]);
+	}
+
+	#[test]
+	fn tailscale_state_file_defaults_to_the_data_directory() {
+		let mut config = Config::default();
+		config.tailscale.enabled = true;
+		config
+			.resolve_paths(Path::new("/nix/store/abc-moonshine-config.toml"))
+			.unwrap();
+		let expected = dirs::data_dir().unwrap().join("moonshine").join("tailscale-state.json");
+		assert_eq!(config.tailscale.state_file, Some(expected));
 	}
 }
