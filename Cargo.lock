@@ -5109,8 +5109,7 @@ dependencies = [
 [[package]]
 name = "tokio-enet"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ede1e4e6d38df6dcd4891668f532905c6b19640caa142128a6957849cafea3d6"
+source = "git+https://github.com/scottjab/tokio-enet?branch=socket-injection#28a0d5dc125a55ac09e089d602abec431eb5bf9a"
 dependencies = [
  "socket2",
  "thiserror 2.0.19",

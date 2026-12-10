@@ -2,6 +2,11 @@
 members = [".", "tailscale", "tools", "ui"]
 resolver = "2"
 
+# Lets the ENet control stream run over the tailnet's userspace sockets
+# (`HostConfig::socket`). Not released upstream yet.
+[patch.crates-io]
+tokio-enet = { git = "https://github.com/scottjab/tokio-enet", branch = "socket-injection" }
+
 [workspace.package]
 version = "0.22.0"
 
