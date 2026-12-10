@@ -60,6 +60,26 @@ pub struct ServerInfo {
 	pub config_path: String,
 	/// When Moonshine started.
 	pub started: u64,
+	pub tailscale: TailscaleInfo,
+}
+
+/// The embedded Tailscale node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct TailscaleInfo {
+	/// `off`, `unsupported` (not in this build), `starting`, `login`, `running` or `failed`.
+	pub state: String,
+	/// The link that adds the node to a tailnet, while the state is `login`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub login_url: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub hostname: Option<String>,
+	/// The node's tailnet address, while it runs.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub address: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tailnet: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
