@@ -131,6 +131,7 @@ impl ActiveSession {
 		let (events_tx, events) = mpsc::channel(32);
 		let (commands, commands_rx) = mpsc::channel(256);
 
+		self.resume.clear();
 		self.controls.kick_gamestream.store(true, Ordering::Relaxed);
 		self.controls.keepalive.touch();
 		self.controls.audio.set_sink(AudioSink::Browser(audio_tx));
