@@ -15,6 +15,19 @@
 //!
 //! On `remove`, sysfs is already gone, so the task keeps the nodes it added and matches `remove`
 //! events on the node name.
+//!
+//! udevd's events only reach the network namespace it runs in, so in a container with its own
+//! network the task gets none. Then:
+//!
+//! - the session's pads still come in: `Gamepad::new` announces their nodes, and so does the
+//!   uinput proxy for the devices that the application creates;
+//! - removed nodes still go: the task also watches `/dev` and `/dev/input` with inotify, and
+//!   removes a node from the sandbox when it is deleted. Otherwise the sandbox would keep the old
+//!   node, which opens whatever device gets its device number next;
+//! - without udevd's database (`/run/udev`) either, a node is ready once Moonshine may open it,
+//!   which udevd's rules allow (see [`node_ready`]);
+//! - the computer's own controllers (`host_gamepads`) and the host's new nodes directly in `/dev`
+//!   do not come in while the application runs.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -34,6 +47,12 @@ const UDEV_MAGIC: u32 = 0xfeed_cafe;
 /// How long an announced node waits for udevd before it is added anyway.
 const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// udevd's database: an entry for each device that it has processed.
+const UDEV_DATA: &str = "/run/udev/data";
+
+/// The folders whose deleted nodes the task removes from the sandbox.
+const WATCHED_FOLDERS: [&str; 2] = ["/dev", "/dev/input"];
+
 /// Nodes announced for a tag, and a pipe that wakes the tag's task.
 struct Announcements {
 	nodes: Mutex<Vec<String>>,
@@ -43,8 +62,8 @@ struct Announcements {
 /// The running device tasks, by tag.
 static REGISTRY: Mutex<Vec<(String, Arc<Announcements>)>> = Mutex::new(Vec::new());
 
-/// Announce the nodes of a pad, for when the task cannot read its `phys`. Does nothing if no
-/// sandbox runs for `tag`.
+/// Announce the nodes of a device of the session, for when the task cannot read its `phys` or
+/// gets no udev events. Does nothing if no sandbox runs for `tag`.
 pub(crate) fn announce(tag: &str, nodes: &[String]) {
 	let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
 	for (registered, announcements) in registry.iter() {
@@ -72,6 +91,8 @@ impl DeviceTask {
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started.
 	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> Result<Self, ()> {
 		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
+		let deletions = Deletions::watch(&WATCHED_FOLDERS)
+			.map_err(|e| tracing::error!("Failed to watch the device folders: {e}"))?;
 		let pipe = || {
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
 				.map_err(|e| tracing::error!("Failed to create a pipe: {e}"))
@@ -100,7 +121,7 @@ impl DeviceTask {
 					expected: HashMap::new(),
 					announcements: thread_announcements,
 				}
-				.run(&monitor, &stop_rx, &wake_rx)
+				.run(&monitor, &deletions, &stop_rx, &wake_rx)
 			})
 			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))?;
 		Ok(Self {
@@ -140,7 +161,7 @@ struct Task {
 }
 
 impl Task {
-	fn run(mut self, monitor: &OwnedFd, stop: &OwnedFd, wake: &OwnedFd) {
+	fn run(mut self, monitor: &OwnedFd, deletions: &Deletions, stop: &OwnedFd, wake: &OwnedFd) {
 		// Pads that exist already.
 		for node in existing_nodes(&self.tag) {
 			self.add(&node);
@@ -153,7 +174,7 @@ impl Task {
 
 		let mut buffer = vec![0u8; 16 * 1024];
 		loop {
-			let mut fds = [monitor, stop, wake].map(|fd| libc::pollfd {
+			let mut fds = [monitor, stop, wake, &deletions.fd].map(|fd| libc::pollfd {
 				fd: fd.as_raw_fd(),
 				events: libc::POLLIN,
 				revents: 0,
@@ -170,6 +191,13 @@ impl Task {
 			}
 			if fds[1].revents != 0 {
 				return;
+			}
+			// Before the announcements: a new node can have the name of one that was deleted.
+			if fds[3].revents != 0 {
+				match deletions.read() {
+					Some(nodes) => nodes.iter().for_each(|node| self.remove(node)),
+					None => self.remove_missing(),
+				}
 			}
 			if fds[2].revents != 0 {
 				self.take_announcements(wake);
@@ -189,7 +217,7 @@ impl Task {
 			if !device_helper::is_allowed_node(&node) {
 				continue;
 			}
-			if processed_by_udev(&node) {
+			if node_ready(&node) {
 				self.add(&node);
 			} else {
 				self.expected.insert(node, Instant::now());
@@ -236,14 +264,7 @@ impl Task {
 					self.add(&node);
 				}
 			},
-			"remove" => {
-				self.expected.remove(&node);
-				// `|`, not `||`: remove it from both sets.
-				if self.added.remove(&node) | self.bound.remove(&node) {
-					request(&self.helper, &format!("remove {node}"));
-					tracing::debug!(node, "Removed a device node from the sandbox.");
-				}
-			},
+			"remove" => self.remove(&node),
 			_ => {},
 		}
 	}
@@ -263,6 +284,26 @@ impl Task {
 		}
 	}
 
+	fn remove(&mut self, node: &str) {
+		self.expected.remove(node);
+		// `|`, not `||`: remove it from both sets.
+		if self.added.remove(node) | self.bound.remove(node) {
+			request(&self.helper, &format!("remove {node}"));
+			tracing::debug!(node, "Removed a device node from the sandbox.");
+		}
+	}
+
+	/// Remove the nodes that no longer exist, for when deletions were lost.
+	fn remove_missing(&mut self) {
+		let nodes: Vec<String> = (self.added.iter().chain(&self.bound).chain(self.expected.keys()))
+			.filter(|node| !Path::new(node).exists())
+			.cloned()
+			.collect();
+		for node in nodes {
+			self.remove(&node);
+		}
+	}
+
 	fn add(&mut self, node: &str) {
 		if self.added.contains(node) || self.bound.contains(node) {
 			return;
@@ -274,14 +315,70 @@ impl Task {
 	}
 }
 
-/// Whether udevd has processed a node: its database entry (`/run/udev/data/c<major>:<minor>`)
-/// exists.
-pub(super) fn processed_by_udev(node: &str) -> bool {
+/// Whether a node is ready to bind, with the group and mode that udevd's rules give it: udevd has
+/// processed it (its database entry, `/run/udev/data/c<major>:<minor>`, exists). Without udevd's
+/// database (in a container that does not get it), when Moonshine may read and write it: before
+/// udevd's rules, only root may.
+pub(super) fn node_ready(node: &str) -> bool {
 	let Ok(stat) = rustix::fs::stat(node) else {
 		return false;
 	};
+	if !Path::new(UDEV_DATA).is_dir() {
+		return rustix::fs::access(node, rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK).is_ok();
+	}
 	let (major, minor) = (rustix::fs::major(stat.st_rdev), rustix::fs::minor(stat.st_rdev));
-	Path::new(&format!("/run/udev/data/c{major}:{minor}")).exists()
+	Path::new(&format!("{UDEV_DATA}/c{major}:{minor}")).exists()
+}
+
+/// An inotify watch for the nodes deleted from some folders.
+struct Deletions {
+	fd: OwnedFd,
+	/// The folder of each watch descriptor.
+	folders: HashMap<i32, String>,
+}
+
+impl Deletions {
+	/// Watch `folders`. A folder that does not exist is skipped.
+	fn watch(folders: &[&str]) -> io::Result<Self> {
+		use rustix::fs::inotify;
+
+		let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+		let mut watched = HashMap::new();
+		for folder in folders {
+			match inotify::add_watch(&fd, *folder, inotify::WatchFlags::DELETE | inotify::WatchFlags::ONLYDIR) {
+				Ok(wd) => {
+					watched.insert(wd, (*folder).to_string());
+				},
+				Err(e) => tracing::debug!("Cannot watch {folder}: {e}"),
+			}
+		}
+		Ok(Self { fd, folders: watched })
+	}
+
+	/// The nodes deleted since the last read, or `None` if the kernel dropped some.
+	fn read(&self) -> Option<Vec<String>> {
+		use rustix::fs::inotify;
+
+		let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+		let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
+		let mut nodes = Vec::new();
+		let mut complete = true;
+		loop {
+			match reader.next() {
+				Ok(event) => {
+					if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
+						complete = false;
+					}
+					if let (Some(folder), Some(name)) = (self.folders.get(&event.wd()), event.file_name()) {
+						nodes.push(format!("{folder}/{}", name.to_string_lossy()));
+					}
+				},
+				Err(rustix::io::Errno::INTR) => {},
+				Err(_) => break,
+			}
+		}
+		complete.then_some(nodes)
+	}
 }
 
 /// Send one request to the device helper and wait for its reply. Returns whether it succeeded.
@@ -475,6 +572,22 @@ fn open_monitor() -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn deleted_files_are_reported_with_their_folder() {
+		let temporary = tempfile::tempdir().unwrap();
+		let folder = temporary.path();
+		let file = folder.join("event7");
+		std::fs::write(&file, b"").unwrap();
+		let folder_name = folder.to_string_lossy().into_owned();
+
+		let deletions = Deletions::watch(&[&folder_name, "/nonexistent-moonshine-folder"]).unwrap();
+		assert_eq!(deletions.read(), Some(Vec::new()));
+		std::fs::remove_file(&file).unwrap();
+		std::fs::write(folder.join("kept"), b"").unwrap();
+
+		assert_eq!(deletions.read(), Some(vec![format!("{folder_name}/event7")]));
+	}
 
 	fn message(properties: &[&str]) -> Vec<u8> {
 		let mut body = Vec::new();

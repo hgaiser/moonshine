@@ -12,6 +12,8 @@
 //! - Before `UI_DEV_CREATE`, the proxy sets the device's `phys` to the session's tag (see
 //!   [`super::device_tag`]). The device task then adds the new device to the sandbox, and the
 //!   udev rule keeps it from the desktop's user. The application's own `UI_SET_PHYS` is ignored.
+//! - After `UI_DEV_CREATE`, the proxy also announces the device's nodes to the device task, which
+//!   gets no udev events in a container with its own network.
 //!
 //! This speaks the kernel's CUSE protocol (the FUSE protocol on `/dev/cuse`) itself, so it needs
 //! no `libfuse`. One thread serves the device: an event loop over `/dev/cuse`, a stop pipe and an
@@ -110,6 +112,7 @@ impl UinputProxy {
 		let server = Server {
 			cuse,
 			epoll,
+			tag: tag.to_string(),
 			phys_prefix: format!("{tag}uinput"),
 			created: 0,
 			files: HashMap::new(),
@@ -208,7 +211,7 @@ fn init(cuse: &OwnedFd, name: &str) -> Result<(), String> {
 fn wait_for_node(node: &Path) -> Result<(), String> {
 	let start = Instant::now();
 	while start.elapsed() < NODE_TIMEOUT {
-		if node.exists() && super::devices::processed_by_udev(&node.to_string_lossy()) {
+		if node.exists() && super::devices::node_ready(&node.to_string_lossy()) {
 			return Ok(());
 		}
 		std::thread::sleep(Duration::from_millis(20));
@@ -221,6 +224,25 @@ fn wait_for_node(node: &Path) -> Result<(), String> {
 		return Ok(());
 	}
 	Err(format!("{} did not appear", node.display()))
+}
+
+/// The event and joystick nodes of the input device `sysname` (`input<N>`). The kernel has made
+/// them when `UI_DEV_CREATE` returns.
+fn input_nodes(sysname: &str) -> Vec<String> {
+	if !sysname.starts_with("input") || !sysname.chars().all(|c| c.is_ascii_alphanumeric()) {
+		return Vec::new();
+	}
+	let Ok(entries) = std::fs::read_dir(Path::new("/sys/class/input").join(sysname)) else {
+		return Vec::new();
+	};
+	let mut nodes: Vec<String> = entries
+		.filter_map(Result::ok)
+		.map(|entry| entry.file_name().to_string_lossy().into_owned())
+		.filter(|name| name.starts_with("event") || name.starts_with("js"))
+		.map(|name| format!("/dev/input/{name}"))
+		.collect();
+	nodes.sort();
+	nodes
 }
 
 fn u32_at(buffer: &[u8], offset: usize) -> u32 {
@@ -277,6 +299,8 @@ impl Waiter {
 struct Server {
 	cuse: OwnedFd,
 	epoll: OwnedFd,
+	/// The session's device tag.
+	tag: String,
 	/// The devices' `phys` without the number.
 	phys_prefix: String,
 	/// The number of devices created, for the next `phys`.
@@ -507,10 +531,12 @@ impl Server {
 				// SAFETY: a buffer of the size in the ioctl number.
 				unsafe { libc::ioctl(fd, UI_GET_SYSNAME_64 as _, name.as_mut_ptr()) };
 				let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+				let sysname = String::from_utf8_lossy(&name[..end]);
 				tracing::debug!(
-					device = %String::from_utf8_lossy(&name[..end]),
+					device = %sysname,
 					"uinput proxy: an application in the sandbox created an input device."
 				);
+				super::devices::announce(&self.tag, &input_nodes(&sysname));
 			}
 			return ioctl_reply(&self.cuse, unique, result, &[]);
 		}
