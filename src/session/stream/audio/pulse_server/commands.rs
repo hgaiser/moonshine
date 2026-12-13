@@ -7,7 +7,7 @@ use crate::session::stream::audio::buffer::PlaybackBuffer;
 use crate::session::stream::audio::microphone::MICROPHONE_RATE;
 use crate::session::stream::audio::pulse_server::{
 	Client, ClientWriter, Error, PlaybackStream, RecordStream, SINK_NAME, SOURCE_INDEX, SOURCE_NAME, ServerState,
-	StreamState, microphone_spec, pop_missing,
+	StreamState, microphone_spec, pop_missing, refill_after_underrun, refill_demand,
 };
 use crate::session::stream::audio::record::RecordBuffer;
 use crate::session::stream::audio::{AudioChannels, log};
@@ -387,18 +387,20 @@ pub(super) fn handle_command(
 					//   deferred to the audio clock) for low startup latency.
 					if stream.state == StreamState::Corked {
 						let buf_len = stream.buffer.len_bytes();
-						let target = stream.buffer_attr.target_length as usize;
 						let min_req = stream.buffer_attr.minimum_request_length as usize;
-
-						// Reset accounting — any pre-cork in-flight requests are stale.
-						stream.missing = (target.saturating_sub(buf_len)) as i64;
-						stream.requested = 0;
+						let (needed, missing) = refill_after_underrun(
+							stream.buffer_attr.pre_buffering,
+							stream.buffer_attr.target_length,
+							buf_len,
+							stream.requested,
+						);
+						stream.missing = missing;
 
 						// pop_missing with in_prebuf=true bypasses the min_req gate,
 						// ensuring an immediate REQUEST even when missing < min_req.
 						let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, true);
 
-						stream.state = if req > 0 {
+						if req > 0 {
 							pulse::write_command_message(
 								&mut ClientWriter(&mut client.outgoing),
 								u32::MAX,
@@ -408,7 +410,9 @@ pub(super) fn handle_command(
 								}),
 								client.protocol_version,
 							)?;
-							StreamState::Prebuffering(req as u64)
+						}
+						stream.state = if needed > 0 {
+							StreamState::Prebuffering(needed as u64)
 						} else {
 							StreamState::Playing
 						};
@@ -422,12 +426,10 @@ pub(super) fn handle_command(
 		pulse::Command::FlushPlaybackStream(channel) => {
 			if let Some(stream) = client.playback_streams.get_mut(&channel) {
 				stream.buffer.clear();
-				// Discard all in-flight credit and accumulated demand, then re-seed
-				// missing = target_length so pop_missing immediately issues a fresh
-				// REQUEST on the next clock tick — mirroring PA's flush + handle_seek
-				// path which calls pop_missing right after flushing the queue.
-				stream.missing = stream.buffer_attr.target_length as i64;
-				stream.requested = 0;
+				stream.missing = refill_demand(stream.buffer_attr.target_length, 0, stream.requested);
+				if matches!(stream.state, StreamState::Prebuffering(_)) {
+					stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
+				}
 				stream.played_bytes = 0;
 				stream.read_offset = stream.write_offset;
 			}
@@ -508,12 +510,16 @@ pub(super) fn handle_command(
 			if let Some(stream) = client.playback_streams.get_mut(&channel)
 				&& matches!(stream.state, StreamState::Playing)
 			{
-				stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
-				// Mirror the underflow re-entry path: seed missing so pop_missing
-				// immediately issues a seeding REQUEST on the next clock tick, and
-				// discard stale in-flight credit accumulated while Playing.
-				stream.missing = stream.buffer_attr.pre_buffering as i64;
-				stream.requested = 0;
+				let (needed, missing) = refill_after_underrun(
+					stream.buffer_attr.pre_buffering,
+					stream.buffer_attr.target_length,
+					stream.buffer.len_bytes(),
+					stream.requested,
+				);
+				if needed > 0 {
+					stream.state = StreamState::Prebuffering(needed as u64);
+				}
+				stream.missing = missing;
 			}
 			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
 			Ok(())
@@ -553,9 +559,9 @@ pub(super) fn handle_command(
 
 				// Re-seed missing based on the new target so the next pop_missing()
 				// issues a correctly-sized REQUEST.
-				let new_target = stream.buffer_attr.target_length as usize;
+				let new_target = stream.buffer_attr.target_length;
 				let buf_len = stream.buffer.len_bytes();
-				stream.missing = (new_target.saturating_sub(buf_len + stream.requested)) as i64;
+				stream.missing = refill_demand(new_target, buf_len, stream.requested);
 
 				let buffer_attr = stream.buffer_attr;
 				write_reply(
@@ -854,11 +860,14 @@ pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, 
 
 	let buffer_len = stream.buffer.len_bytes();
 	let remaining = (stream.buffer_attr.max_length as usize).saturating_sub(buffer_len);
+	// The peer has already debited the complete write, even if the sink is full.
+	stream.requested -= payload.len() as i64;
 	let payload = if payload.len() > remaining {
+		stream.missing += (payload.len() - remaining) as i64;
 		pulse::write_command_message(
 			&mut ClientWriter(&mut client.outgoing),
 			u32::MAX,
-			&pulse::Command::Overflow(payload.len().saturating_sub(remaining) as u32),
+			&pulse::Command::Overflow(desc.channel),
 			client.protocol_version,
 		)?;
 		&payload[..remaining]
@@ -883,7 +892,6 @@ pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, 
 	}
 
 	stream.buffer.write(payload);
-	stream.requested = stream.requested.saturating_sub(payload.len());
 	stream.write_offset += payload.len() as u64;
 
 	Ok(())

@@ -67,14 +67,16 @@ struct PlaybackStream {
 	muted: bool,
 	/// Bytes consumed by the audio clock since the last REQUEST was sent.
 	/// Grows on every successful drain. Zeroed atomically when a REQUEST is issued.
-	/// Mirrors `pa_memblockq::missing` (signed to allow temporary negative values
-	/// from flush/seek, though in practice it never goes negative here).
+	/// Mirrors `pa_memblockq::missing`. Negative while the buffer and the client's
+	/// outstanding credit together hold more than the target length.
 	missing: i64,
 
 	/// Bytes we have sent a REQUEST for but have not yet received from the client.
 	/// Grows when a REQUEST is sent. Shrinks when the client writes data.
-	/// Mirrors `pa_memblockq::requested`.
-	requested: usize,
+	/// Mirrors `pa_memblockq::requested`. Negative when the client wrote ahead of
+	/// a REQUEST: libpulse debits every byte it sends from its writable balance,
+	/// and waits until REQUESTs make that balance positive again.
+	requested: i64,
 	played_bytes: u64,
 	write_offset: u64,
 	read_offset: u64,
@@ -276,17 +278,69 @@ pub(crate) struct PulseServer {
 /// The `in_prebuf` flag bypasses the `min_req` gate — when re-filling after
 /// an underrun the server should not wait for a full `min_req` chunk to
 /// accumulate before asking; any positive demand should be requested immediately.
-fn pop_missing(missing: &mut i64, requested: &mut usize, min_req: usize, in_prebuf: bool) -> usize {
+fn pop_missing(missing: &mut i64, requested: &mut i64, min_req: usize, in_prebuf: bool) -> usize {
 	if *missing <= 0 {
 		return 0;
 	}
 	if (*missing as usize) < min_req && !in_prebuf {
 		return 0;
 	}
-	let l = *missing as usize;
-	*requested += l;
-	*missing = 0;
+	// One native REQUEST carries a u32 length. Keep any remaining demand.
+	let l = (*missing).min(i64::from(u32::MAX)) as usize;
+	*requested += l as i64;
+	*missing -= l as i64;
 	l
+}
+
+/// The demand that brings the client's balance back to `target`.
+///
+/// `outstanding` is the signed in-flight credit (`PlaybackStream::requested`).
+/// It is kept, not discarded: the client still holds that credit, so a REQUEST
+/// for it again would grow the client's balance on every underrun.
+fn refill_demand(target: u32, buffered: usize, outstanding: i64) -> i64 {
+	i64::from(target) - buffered as i64 - outstanding
+}
+
+/// The bytes to buffer before playback starts again, and the demand to request.
+fn refill_after_underrun(prebuffer: u32, target: u32, buffered: usize, outstanding: i64) -> (usize, i64) {
+	(
+		(prebuffer as usize).saturating_sub(buffered),
+		refill_demand(target, buffered, outstanding),
+	)
+}
+
+#[cfg(test)]
+mod refill_tests {
+	use super::{pop_missing, refill_after_underrun};
+
+	#[test]
+	fn repeated_underruns_preserve_credit_for_a_late_writer() {
+		let mut outstanding = 23_040;
+		for _ in 0..8 {
+			let (needed, demand) = refill_after_underrun(23_040, 23_040, 0, outstanding);
+			let mut missing = demand;
+			assert_eq!(needed, 23_040);
+			assert_eq!(pop_missing(&mut missing, &mut outstanding, 1_920, true), 0);
+			assert_eq!(outstanding, 23_040);
+		}
+	}
+
+	#[test]
+	fn partial_buffer_and_outstanding_writes_count_toward_refill() {
+		assert_eq!(refill_after_underrun(12_000, 24_000, 960, 9_600), (11_040, 13_440));
+		assert_eq!(refill_after_underrun(960, 24_000, 960, 24_000), (0, -960));
+	}
+
+	#[test]
+	fn requests_restore_the_clients_signed_balance_after_a_write_ahead() {
+		// A burst wrote 76,800 bytes after a 23,040-byte request. Pulse
+		// clients wait until their writable balance becomes positive again.
+		let mut outstanding = 23_040i64 - 76_800;
+		let (needed, mut missing) = refill_after_underrun(23_040, 23_040, 0, outstanding);
+		assert_eq!(needed, 23_040);
+		assert_eq!(pop_missing(&mut missing, &mut outstanding, 1920, true), 76_800);
+		assert_eq!(outstanding, 23_040);
+	}
 }
 
 impl PulseServer {
@@ -729,12 +783,18 @@ impl PulseServer {
 						)?;
 
 						if stream.buffer_attr.pre_buffering > 0 && matches!(stream.state, StreamState::Playing) {
-							stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
-							// Seed missing = pre_buffering so pop_missing fires immediately
-							// in the REQUEST phase below (same tick, no one-tick delay).
-							// Reset requested — any stale in-flight credit is discarded.
-							stream.missing = stream.buffer_attr.pre_buffering as i64;
-							stream.requested = 0;
+							// Outstanding REQUESTs stay: a late writer still holds
+							// that credit, so only the rest of the target is requested.
+							let (needed, missing) = refill_after_underrun(
+								stream.buffer_attr.pre_buffering,
+								stream.buffer_attr.target_length,
+								buffer_len,
+								stream.requested,
+							);
+							if needed > 0 {
+								stream.state = StreamState::Prebuffering(needed as u64);
+							}
+							stream.missing = missing;
 						}
 						// Fall through to REQUEST phase — do NOT continue.
 					} else {
