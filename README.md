@@ -228,6 +228,13 @@ More device nodes for the applications, if the sandbox hides them:
 devices = ["/dev/uhid"]
 ```
 
+Files and folders that the applications must not see, such as Moonshine's private key and the list of paired clients. In the sandbox, a folder is empty and a file cannot be opened:
+
+```toml
+[sandbox]
+hide = ["~/.config/moonshine", "~/.local/share/moonshine/state.toml"]
+```
+
 More time for the applications to exit when a stream stops, for example for a game that saves when it exits:
 
 ```toml

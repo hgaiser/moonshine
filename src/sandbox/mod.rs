@@ -68,6 +68,12 @@ pub struct SandboxConfig {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub devices: Vec<PathBuf>,
 
+	/// Files and folders of the host that the applications must not see, for example
+	/// Moonshine's own private key. In the sandbox, a folder is empty and a file cannot be
+	/// opened. `~` and environment variables are expanded; paths that do not exist are skipped.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub hide: Vec<PathBuf>,
+
 	/// Seconds that the application gets to exit when the stream stops, before Moonshine kills
 	/// it. Moonshine sends SIGTERM to every process in the sandbox, and SIGKILL after this time.
 	/// Raise it for applications that save for longer when they exit.
@@ -80,6 +86,7 @@ impl Default for SandboxConfig {
 		Self {
 			deprecated_enabled: None,
 			devices: Vec::new(),
+			hide: Vec::new(),
 			stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
 		}
 	}
