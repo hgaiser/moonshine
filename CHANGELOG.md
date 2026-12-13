@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `stop_timeout_secs` to the `[sandbox]` table: how long applications get to exit when a stream stops, before Moonshine kills them (5 seconds by default).
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.

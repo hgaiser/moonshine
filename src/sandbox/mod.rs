@@ -46,8 +46,16 @@ const INIT_ARG: &str = "__moonshine-sandbox-init";
 /// The argument that makes the Moonshine binary run the device helper process.
 const DEVICES_ARG: &str = "__moonshine-sandbox-devices";
 
+/// How long an application gets to exit after Moonshine asks it to stop, by default.
+const DEFAULT_STOP_TIMEOUT_SECS: u64 = 5;
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
+fn is_default_stop_timeout_secs(secs: &u64) -> bool {
+	*secs == DEFAULT_STOP_TIMEOUT_SECS
+}
+
 /// The `[sandbox]` table.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
 	/// The old switch for the sandbox. Applications always run in a sandbox now; Moonshine warns
@@ -59,6 +67,29 @@ pub struct SandboxConfig {
 	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub devices: Vec<PathBuf>,
+
+	/// Seconds that the application gets to exit when the stream stops, before Moonshine kills
+	/// it. Moonshine sends SIGTERM to every process in the sandbox, and SIGKILL after this time.
+	/// Raise it for applications that save for longer when they exit.
+	#[serde(skip_serializing_if = "is_default_stop_timeout_secs")]
+	pub stop_timeout_secs: u64,
+}
+
+impl Default for SandboxConfig {
+	fn default() -> Self {
+		Self {
+			deprecated_enabled: None,
+			devices: Vec::new(),
+			stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+		}
+	}
+}
+
+impl SandboxConfig {
+	/// The time that the application gets to exit, before SIGKILL.
+	pub(crate) fn stop_timeout(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(self.stop_timeout_secs)
+	}
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.
@@ -286,5 +317,29 @@ impl TestGamepad {
 	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.
 	pub fn feedback(&self) -> Vec<String> {
 		self.feedback.try_iter().collect()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SandboxConfig;
+
+	#[test]
+	fn the_stop_timeout_defaults_to_five_seconds() {
+		let config: SandboxConfig = toml::from_str("").unwrap();
+		assert_eq!(config.stop_timeout_secs, 5);
+		assert_eq!(config, SandboxConfig::default());
+	}
+
+	#[test]
+	fn a_default_stop_timeout_is_not_written() {
+		assert_eq!(toml::to_string(&SandboxConfig::default()).unwrap(), "");
+		let config = SandboxConfig {
+			stop_timeout_secs: 30,
+			..SandboxConfig::default()
+		};
+		let text = toml::to_string(&config).unwrap();
+		assert_eq!(text.trim(), "stop_timeout_secs = 30");
+		assert_eq!(toml::from_str::<SandboxConfig>(&text).unwrap(), config);
 	}
 }
