@@ -867,7 +867,7 @@ pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, 
 		pulse::write_command_message(
 			&mut ClientWriter(&mut client.outgoing),
 			u32::MAX,
-			&pulse::Command::Overflow(payload.len().saturating_sub(remaining) as u32),
+			&pulse::Command::Overflow(desc.channel),
 			client.protocol_version,
 		)?;
 		&payload[..remaining]
