@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+- Keep a playback stream's request balance in step with the client: credit that the client still holds survives an underrun, cork and flush, and a write ahead of a request counts against it. Audio could stop for good after a write ahead, and its delay grew with each underrun.
 
 ## [v0.22.0] - 07-12-2026
 
