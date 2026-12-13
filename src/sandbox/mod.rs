@@ -59,6 +59,12 @@ pub struct SandboxConfig {
 	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub devices: Vec<PathBuf>,
+
+	/// Files and folders of the host that the applications must not see, for example
+	/// Moonshine's own private key. In the sandbox, a folder is empty and a file cannot be
+	/// opened. `~` and environment variables are expanded; paths that do not exist are skipped.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub hide: Vec<PathBuf>,
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.
