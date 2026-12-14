@@ -118,6 +118,8 @@ pub struct DeviceInfo {
 	pub paired_at: Option<u64>,
 	pub last_seen: Option<u64>,
 	pub streaming: bool,
+	/// What the device may do: Apollo's permission bits, which Nightjar reads too.
+	pub permissions: u32,
 }
 
 /// An application that a client can stream.
@@ -273,6 +275,11 @@ pub enum Action {
 	},
 	UnpairDevice {
 		fingerprint: String,
+	},
+	/// Set what a paired device may do (Apollo's permission bits).
+	SetPermissions {
+		fingerprint: String,
+		permissions: u32,
 	},
 	SaveApplication {
 		index: Option<usize>,

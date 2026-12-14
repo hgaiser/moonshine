@@ -16,6 +16,9 @@ pub struct DeviceRecord {
 
 	/// When the device last made a request, in seconds since the Unix epoch. Zero when unknown.
 	pub last_seen: u64,
+
+	/// What the device may do. A device paired before permissions existed may do everything.
+	pub permissions: crate::clients::Permissions,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

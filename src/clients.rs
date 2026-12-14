@@ -83,6 +83,57 @@ pub struct PairingRequest {
 	pub since: SystemTime,
 }
 
+/// What a paired device may do, as a bit mask. The bits are Apollo's (`crypto::PERM`), which
+/// Nightjar and other clients read from the `Permission` field of `/serverinfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Permissions(pub u32);
+
+impl Permissions {
+	/// Controller input.
+	pub const CONTROLLER: u32 = 1 << 8;
+	/// Touch input.
+	pub const TOUCH: u32 = 1 << 9;
+	/// Pen input.
+	pub const PEN: u32 = 1 << 10;
+	/// Mouse input.
+	pub const MOUSE: u32 = 1 << 11;
+	/// Keyboard input.
+	pub const KEYBOARD: u32 = 1 << 12;
+	/// Write the host's clipboard.
+	pub const CLIPBOARD_SET: u32 = 1 << 16;
+	/// Read the host's clipboard.
+	pub const CLIPBOARD_READ: u32 = 1 << 17;
+	/// See the applications.
+	pub const LIST: u32 = 1 << 24;
+	/// Watch the running stream (resume it).
+	pub const VIEW: u32 = 1 << 25;
+	/// Start and stop applications.
+	pub const LAUNCH: u32 = 1 << 26;
+
+	/// Every input.
+	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
+	/// Every permission Moonshine knows.
+	pub const ALL: Permissions =
+		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);
+
+	/// Whether any bit of `mask` is allowed.
+	pub fn allows(self, mask: u32) -> bool {
+		self.0 & mask != 0
+	}
+
+	/// Only the bits Moonshine knows.
+	pub fn known(self) -> Self {
+		Self(self.0 & Self::ALL.0)
+	}
+}
+
+impl Default for Permissions {
+	fn default() -> Self {
+		Self::ALL
+	}
+}
+
 /// A paired device.
 #[derive(Clone, Debug)]
 pub struct PairedDevice {
@@ -97,6 +148,9 @@ pub struct PairedDevice {
 
 	/// When the device last made a request, if known.
 	pub last_seen: Option<SystemTime>,
+
+	/// What the device may do.
+	pub permissions: Permissions,
 }
 
 /// How long a pairing request waits for its PIN before it is no longer listed.
@@ -179,6 +233,7 @@ impl ClientManager {
 				name: record.name,
 				paired_at: from_unix_secs(record.paired_at),
 				last_seen: from_unix_secs(record.last_seen),
+				permissions: record.permissions,
 			})
 			.collect())
 	}
@@ -188,6 +243,23 @@ impl ClientManager {
 		let name = name.trim().to_string();
 		self.state
 			.update_device(fingerprint, |record| record.name = name, |_, _| true)
+	}
+
+	/// Set what a paired device may do. Returns whether the device is paired.
+	pub fn set_permissions(&self, fingerprint: &str, permissions: Permissions) -> Result<bool, ()> {
+		let permissions = permissions.known();
+		self.state
+			.update_device(fingerprint, |record| record.permissions = permissions, |_, _| true)
+	}
+
+	/// What a paired device may do, or `None` when it is not paired.
+	pub fn permissions(&self, fingerprint: &str) -> Option<Permissions> {
+		self.state
+			.paired_devices()
+			.ok()?
+			.into_iter()
+			.find(|(paired, _)| paired == fingerprint)
+			.map(|(_, record)| record.permissions)
 	}
 
 	/// Unpair a device: it must pair again to stream. Returns whether the device was paired.
@@ -534,5 +606,21 @@ mod tests {
 	fn an_abandoned_request_no_longer_waits() {
 		let client = pending(SystemTime::now() - PAIRING_REQUEST_TIMEOUT - Duration::from_secs(1));
 		assert!(!client.waits_for_pin());
+	}
+
+	#[test]
+	fn a_device_paired_before_permissions_may_do_everything() {
+		let record: crate::state::DeviceRecord = toml::from_str("name = \"TV\"\npaired_at = 1\n").unwrap();
+		assert_eq!(record.permissions, Permissions::ALL);
+	}
+
+	#[test]
+	fn permissions_keep_apollos_bits() {
+		// Nightjar reads these bits from `Permission`: input 0x1f00, view and launch.
+		assert_eq!(Permissions::INPUT, 0x0000_1f00);
+		assert_eq!(Permissions::VIEW | Permissions::LAUNCH, 0x0600_0000);
+		assert_eq!(Permissions(u32::MAX).known(), Permissions::ALL);
+		assert!(Permissions(Permissions::VIEW).allows(Permissions::VIEW | Permissions::LAUNCH));
+		assert!(!Permissions(Permissions::LIST).allows(Permissions::LAUNCH));
 	}
 }

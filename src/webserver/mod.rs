@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
+use crate::clients::Permissions;
 use crate::{
 	ShutdownReason,
 	app_scanner::ApplicationManager,
@@ -364,10 +365,16 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
+					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LIST) {
+						return Ok(resp);
+					}
 					self.app_list().await
 				},
 				(&Method::GET, "/appasset") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LIST) {
 						return Ok(resp);
 					}
 					self.app_asset(params)
@@ -393,16 +400,27 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
+					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
+						return Ok(resp);
+					}
 					self.launch(params, local_address, peer_cert_fingerprint).await
 				},
 				(&Method::GET, "/resume") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
-					self.resume(params, local_address).await
+					if let Some(resp) =
+						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
+					{
+						return Ok(resp);
+					}
+					self.resume(params, local_address, peer_cert_fingerprint).await
 				},
 				(&Method::GET, "/cancel") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
 						return Ok(resp);
 					}
 					self.cancel().await
@@ -616,6 +634,14 @@ impl Webserver {
 		);
 		response += "<SupportedDisplayMode></SupportedDisplayMode>";
 		response += &format!("<PairStatus>{paired}</PairStatus>");
+		// Apollo's per-device permissions, for the paired device that asks.
+		if let Some(permissions) = peer_cert_fingerprint
+			.as_deref()
+			.filter(|_| paired == "1")
+			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
+		{
+			response += &format!("<Permission>{}</Permission>", permissions.0);
+		}
 		response += &crate::extensions::serverinfo_fields();
 		response += &format!(
 			"<currentgame>{}</currentgame>",
@@ -872,7 +898,10 @@ impl Webserver {
 		if initialize_result.is_err() {
 			return xml_error(400, "Failed to start session");
 		}
-		self.session_manager.set_session_client(peer_cert_fingerprint).await;
+		let permissions = self.device_permissions(&peer_cert_fingerprint);
+		self.session_manager
+			.set_session_client(peer_cert_fingerprint, permissions)
+			.await;
 
 		match tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -922,6 +951,7 @@ impl Webserver {
 		&self,
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
+		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
@@ -1010,6 +1040,10 @@ impl Webserver {
 				return xml_error(400, &message);
 			},
 		}
+		let permissions = self.device_permissions(&peer_cert_fingerprint);
+		self.session_manager
+			.set_session_client(peer_cert_fingerprint, permissions)
+			.await;
 
 		let mut response = "<root status_code=\"200\">".to_string();
 		if let Some(addr) = local_address {
@@ -1051,6 +1085,26 @@ impl Webserver {
 	/// Verify that the connecting client has presented a TLS certificate
 	/// that belongs to a paired client. Returns `None` if authorized,
 	/// or `Some(response)` with a 401 response if not.
+	/// What the device of a certificate may do; everything for one that is not paired.
+	fn device_permissions(&self, peer_cert_fingerprint: &Option<String>) -> Permissions {
+		peer_cert_fingerprint
+			.as_deref()
+			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
+			.unwrap_or_default()
+	}
+
+	/// A 403 reply when the paired client may not do any of `mask`, `None` when it may.
+	fn verify_permission(&self, peer_cert_fingerprint: &Option<String>, mask: u32) -> Option<Response<Full<Bytes>>> {
+		let permissions = peer_cert_fingerprint
+			.as_deref()
+			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))?;
+		if permissions.allows(mask) {
+			return None;
+		}
+		tracing::info!("A paired device asked for something its permissions do not allow (0x{mask:08x}).");
+		Some(xml_error(403, "Permission denied"))
+	}
+
 	fn verify_paired_client(&self, peer_cert_fingerprint: &Option<String>) -> Option<Response<Full<Bytes>>> {
 		match peer_cert_fingerprint {
 			Some(fingerprint) => match self.client_manager.is_cert_paired(fingerprint) {

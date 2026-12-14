@@ -1518,6 +1518,7 @@ impl Backend for UiBackend {
 				},
 				paired_at: device.paired_at.map(unix),
 				last_seen: device.last_seen.map(unix),
+				permissions: device.permissions.0,
 				fingerprint: device.fingerprint,
 			})
 			.collect();
@@ -1635,6 +1636,20 @@ impl Backend for UiBackend {
 					Ok(false) => Err("This device is no longer paired.".to_string()),
 					Err(()) => Err("Failed to save the name. Check the logs.".to_string()),
 				}
+			},
+			Action::SetPermissions {
+				fingerprint,
+				permissions,
+			} => match self
+				.client_manager
+				.set_permissions(&fingerprint, crate::clients::Permissions(permissions))
+			{
+				Ok(true) => Ok(
+					"Saved. A stream that runs keeps its permissions until the device starts or resumes it."
+						.to_string(),
+				),
+				Ok(false) => Err("This device is no longer paired.".to_string()),
+				Err(()) => Err("Failed to save the permissions. Check the logs.".to_string()),
 			},
 			Action::UnpairDevice { fingerprint } => {
 				let streaming = self
