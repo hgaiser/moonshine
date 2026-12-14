@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
+use crate::extensions::LaunchExtensions;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
@@ -159,13 +160,33 @@ impl RtspServer {
 		flags
 	}
 
-	#[allow(clippy::result_unit_err)]
-	pub fn description(&self) -> String {
-		self.description_for_surround_params(None)
-	}
+	/// The SDP of the DESCRIBE answer, with the extensions of a session launched with `extensions`.
+	fn description(&self, extensions: &LaunchExtensions, surround_params: Option<SurroundParams>) -> String {
+		// This is a very simple SDP description, the minimal that Moonlight requires.
+		// TODO: Fill this based on server settings.
+		// TODO: Use:
+		//       "a=x-ss-general.featureFlags: <FEATURE FLAGS>"
+		//       "x-nv-video[0].refPicInvalidation=1"
+		//       "a=rtpmap:98 AV1/90000" (For AV1 support)
+		//       "a=fmtp:97 surround-params=<SURROUND PARAMS>"
+		//       "<AUDIO STREAM MAPPING>"
+		let mut result = String::new();
 
-	fn description_for_surround_params(&self, surround_params: Option<SurroundParams>) -> String {
-		format_sdp_description(self.capabilities(), self.encryption_flags_supported(), surround_params)
+		result.push_str(&format!("a=x-ss-general.featureFlags:{}\n", self.capabilities()));
+		result.push_str(&format!(
+			"a=x-ss-general.encryptionSupported:{}\n",
+			self.encryption_flags_supported()
+		));
+		result.push_str("sprop-parameter-sets=AAAAAU\n");
+		result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
+		result.push_str("a=rtpmap:98 AV1/90000\n");
+		result.push_str("a=fmtp:96 packetization-mode=1\n");
+
+		result.push_str(&surround_param_lines(surround_params));
+
+		result.push_str(&crate::extensions::describe_lines(extensions));
+
+		result
 	}
 
 	fn handle_options_request(
@@ -256,14 +277,10 @@ impl RtspServer {
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let surround_params = self
-			.session_manager
-			.get_session_context()
-			.await
-			.ok()
-			.flatten()
-			.and_then(|ctx| ctx.surround_params);
-		let description = self.description_for_surround_params(surround_params);
+		let context = self.session_manager.get_session_context().await.ok().flatten();
+		let surround_params = context.as_ref().and_then(|context| context.surround_params);
+		let extensions = context.map(|context| context.extensions).unwrap_or_default();
+		let description = self.description(&extensions, surround_params);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -409,10 +426,17 @@ impl RtspServer {
 		let client_encryption_flags: u8 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
 
+		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
+		let launch_rate = match self.session_manager.get_session_context().await {
+			Ok(Some(context)) => Some(context.refresh_rate_millihz),
+			_ => None,
+		};
+
 		let mut video_stream_context = VideoStreamContext {
 			width,
 			height,
 			fps,
+			fps_millihz: exact_frame_rate(fps, launch_rate),
 			packet_size,
 			bitrate,
 			minimum_fec_packets,
@@ -625,22 +649,10 @@ impl RtspServer {
 	}
 }
 
-fn format_sdp_description(
-	capabilities: u8,
-	encryption_flags_supported: u8,
-	surround_params: Option<SurroundParams>,
-) -> String {
-	// This is a very simple SDP description, the minimal that Moonlight requires.
+/// The Opus layouts of the DESCRIBE answer. The client's own `surround_params` replace the layout with
+/// the same channels.
+fn surround_param_lines(surround_params: Option<SurroundParams>) -> String {
 	let mut result = String::new();
-
-	result.push_str(&format!("a=x-ss-general.featureFlags:{capabilities}\n"));
-	result.push_str(&format!(
-		"a=x-ss-general.encryptionSupported:{encryption_flags_supported}\n"
-	));
-	result.push_str("sprop-parameter-sets=AAAAAU\n");
-	result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
-	result.push_str("a=rtpmap:98 AV1/90000\n");
-	result.push_str("a=fmtp:96 packetization-mode=1\n");
 
 	// Emit surround-params for each Opus configuration.
 	// Moonlight selects the appropriate config at ANNOUNCE based on channel count and quality.
@@ -713,6 +725,15 @@ pub(crate) const MAX_REFERENCES: u32 = 16;
 /// moonlight-common-c sends 0, "host's choice", when its decoder supports reference frame
 /// invalidation, and 1 otherwise. The encoder predicts from one; the rest let invalidation
 /// reach back to a frame before the loss.
+/// The exact frame rate in thousandths of a frame per second: the launch's when it rounds to
+/// `fps`, the stream's frame rate, and `fps` itself otherwise.
+fn exact_frame_rate(fps: u32, launch_millihz: Option<u32>) -> u32 {
+	match launch_millihz {
+		Some(millihz) if millihz.saturating_add(500) / 1000 == fps => millihz,
+		_ => fps.saturating_mul(1000),
+	}
+}
+
 fn reference_frames(requested: u32, fps: u32) -> u32 {
 	match requested {
 		0 => (fps * INVALIDATION_WINDOW_MS)
@@ -754,6 +775,15 @@ mod tests {
 	}
 
 	#[test]
+	fn exact_frame_rate_follows_a_matching_launch() {
+		assert_eq!(exact_frame_rate(60, Some(59_940)), 59_940);
+		assert_eq!(exact_frame_rate(120, Some(119_880)), 119_880);
+		// The stream runs at another rate than the launch asked for.
+		assert_eq!(exact_frame_rate(30, Some(59_940)), 30_000);
+		assert_eq!(exact_frame_rate(60, None), 60_000);
+	}
+
+	#[test]
 	fn client_bitrate_conversion_rejects_overflow() {
 		assert_eq!(video_bitrate_bps(150_000), Some(150_000_000));
 		// The encoder accepts u32 bits/sec, so the RTSP value must fit this too.
@@ -774,7 +804,7 @@ mod tests {
 	#[test]
 	fn describe_advertises_negotiated_51_surround_params_for_moonlight() {
 		// Default (no surroundParams): emits standard normal (rotated) and high-quality (6 uncoupled).
-		let default_sdp = format_sdp_description(3, 5, None);
+		let default_sdp = surround_param_lines(None);
 		let default_51: Vec<&str> = default_sdp
 			.lines()
 			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
@@ -786,7 +816,7 @@ mod tests {
 		// 1st 6-ch entry (normal quality) is GFE-rotated so moonlight-common-c un-rotates to [0,1,4,5,2,3].
 		// 2nd 6-ch entry (high quality) is unrotated so moonlight-common-c parses [0,1,4,5,2,3] directly.
 		let sp = SurroundParams::parse("642014523").unwrap();
-		let sdp = format_sdp_description(3, 5, Some(sp));
+		let sdp = surround_param_lines(Some(sp));
 		let negotiated_51: Vec<&str> = sdp
 			.lines()
 			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))

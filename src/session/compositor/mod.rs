@@ -193,7 +193,8 @@ impl Default for CompositorConfig {
 pub(crate) struct CompositorContext {
 	pub width: u32,
 	pub height: u32,
-	pub refresh_rate: u32,
+	/// The refresh rate in thousandths of a hertz.
+	pub refresh_rate_millihz: u32,
 	pub hdr: bool,
 	/// The application's Steam integration (gamescope's `-e`).
 	pub steam_integration: bool,
@@ -251,7 +252,7 @@ impl From<&SessionContext> for CompositorContext {
 		Self {
 			width: ctx.resolution.0,
 			height: ctx.resolution.1,
-			refresh_rate: ctx.refresh_rate,
+			refresh_rate_millihz: ctx.refresh_rate_millihz,
 			hdr: ctx.hdr,
 			steam_integration: ctx.application.steam_integration,
 			shared_dir: None,
@@ -277,7 +278,7 @@ fn build_ferriscope_config(
 	ferriscope::CompositorConfig {
 		width: context.width,
 		height: context.height,
-		rate: context.refresh_rate as f64,
+		rate: f64::from(context.refresh_rate_millihz) / 1000.0,
 		render_node,
 		// The process-wide instance, so the Vulkan driver stays loaded between
 		// sessions (see `crate::gpu`).
@@ -352,6 +353,7 @@ impl Compositor {
 			steam = ferriscope_config.steam,
 			width = ferriscope_config.width,
 			height = ferriscope_config.height,
+			rate = ferriscope_config.rate,
 			"launching ferriscope compositor for session"
 		);
 
@@ -443,7 +445,7 @@ mod tests {
 		CompositorContext {
 			width: 2424,
 			height: 1080,
-			refresh_rate: 60,
+			refresh_rate_millihz: 60_000,
 			hdr: false,
 			steam_integration: false,
 			shared_dir: None,

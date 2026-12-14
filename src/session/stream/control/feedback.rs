@@ -7,6 +7,12 @@ pub(crate) enum FeedbackCommand {
 	SetLed(SetLedCommand),
 	EnableMotionEvent(EnableMotionEventCommand),
 	TriggerEffect(TriggerEffectCommand),
+	/// An extension message ([`crate::extensions`]): its type and the bytes after the length.
+	#[allow(dead_code)] // The first extension the host sends uses it.
+	Extension {
+		kind: u16,
+		body: Vec<u8>,
+	},
 }
 
 impl FeedbackCommand {
@@ -17,6 +23,13 @@ impl FeedbackCommand {
 			FeedbackCommand::SetLed(command) => command.as_packet().to_vec(),
 			FeedbackCommand::EnableMotionEvent(command) => command.as_packet().to_vec(),
 			FeedbackCommand::TriggerEffect(command) => command.as_packet().to_vec(),
+			FeedbackCommand::Extension { kind, body } => {
+				let mut packet = Vec::with_capacity(4 + body.len());
+				packet.extend(kind.to_le_bytes());
+				packet.extend((body.len() as u16).to_le_bytes());
+				packet.extend(body);
+				packet
+			},
 		}
 	}
 }

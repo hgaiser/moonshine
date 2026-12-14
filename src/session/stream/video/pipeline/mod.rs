@@ -386,7 +386,7 @@ async fn run_packet_consumer(
 	let mut reset_epoch = 0u32;
 	let mut latency_samples: Vec<LatencySample> = Vec::with_capacity(512);
 	let mut last_summary_time = std::time::Instant::now();
-	let frame_interval_us = 1_000_000 / ctx.fps as u128;
+	let frame_interval_us = 1_000_000_000 / ctx.fps_millihz.max(1) as u128;
 	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
 
@@ -792,7 +792,7 @@ impl VideoPipelineInner {
 				max: ctx.bitrate as u32,
 			},
 		})
-		.with_frame_rate(ctx.fps, 1)
+		.with_frame_rate(ctx.fps_millihz, 1000)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
 		// Each reference predicted from costs encode time (RADV H.264 takes ~75%
@@ -917,7 +917,7 @@ impl VideoPipelineInner {
 		let mut last_drop_warn: Option<std::time::Instant> = None;
 
 		// Encoding loop - receives frames from compositor.
-		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps as f64);
+		let frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(ctx.fps_millihz.max(1)));
 		let mut last_frame_time = std::time::Instant::now();
 
 		// DMA-BUF importer for zero-copy capture (initialized on first DMA-BUF frame).

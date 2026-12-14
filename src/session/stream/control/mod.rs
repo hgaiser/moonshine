@@ -22,6 +22,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
+mod extension;
 mod feedback;
 pub(crate) mod input;
 
@@ -128,12 +129,20 @@ enum ControlMessage<'a> {
 	FrameStats,
 	InputData(&'a [u8]),
 	RequestIdrFrame,
-	InvalidateReferenceFrames { first: u32, last: u32 },
+	InvalidateReferenceFrames {
+		first: u32,
+		last: u32,
+	},
 	StartB,
 	RumbleTriggers,
 	SetMotionEvent,
 	SetRgbLed,
 	SetTriggerEffect,
+	/// A message type stock Moonlight does not define: an extension, or one this host ignores.
+	Extension {
+		kind: u16,
+		body: &'a [u8],
+	},
 }
 
 impl<'a> ControlMessage<'a> {
@@ -155,7 +164,14 @@ impl<'a> ControlMessage<'a> {
 			return Err(());
 		}
 
-		match u16::from_le_bytes(buffer[..2].try_into().unwrap()).try_into()? {
+		let kind = u16::from_le_bytes(buffer[..2].try_into().unwrap());
+		let Ok(message_type) = ControlMessageType::try_from(kind) else {
+			return Ok(Self::Extension {
+				kind,
+				body: &buffer[4..],
+			});
+		};
+		match message_type {
 			ControlMessageType::Encrypted => {
 				if buffer.len() < MINIMUM_ENCRYPTED_LENGTH {
 					tracing::warn!(
@@ -510,7 +526,8 @@ async fn run_control_loop(
 	let timeout = Duration::from_secs(stream_timeout);
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
+	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
+	let mut extensions = extension::Extensions::new(feedback_tx.clone());
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -543,10 +560,11 @@ async fn run_control_loop(
 			sequence_number += 1;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
+		// Send the feedback messages that are waiting. Without a client they are dropped.
+		while let Ok(command) = feedback_rx.try_recv() {
+			let Some(peer_id) = connected_peer else {
+				continue;
+			};
 			tracing::debug!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let key = context.keys_rx.borrow().remote_input_key.clone();
@@ -632,6 +650,9 @@ async fn run_control_loop(
 					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
+					},
+					ControlMessage::Extension { kind, body } => {
+						extensions.handle(kind, body);
 					},
 					skipped_message => {
 						tracing::trace!("Skipped control message: {skipped_message:?}");
