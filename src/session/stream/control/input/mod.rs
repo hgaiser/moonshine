@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -21,6 +22,7 @@ use self::{
 	mouse::{MouseButton, MouseMoveAbsolute, MouseMoveRelative, MouseScrollHorizontal, MouseScrollVertical},
 };
 
+use crate::clients::Permissions;
 use crate::session::stream::control::FeedbackCommand;
 
 pub(crate) mod gamepad;
@@ -75,6 +77,22 @@ enum InputEvent {
 }
 
 impl InputEvent {
+	/// The permission ([`Permissions`] bit) a device needs to send this input.
+	fn permission(&self) -> u32 {
+		match self {
+			Self::KeyDown(_) | Self::KeyUp(_) | Self::Utf8Text(_) => Permissions::KEYBOARD,
+			Self::MouseMoveAbsolute(_)
+			| Self::MouseMoveRelative(_)
+			| Self::MouseButtonDown(_)
+			| Self::MouseButtonUp(_)
+			| Self::MouseScrollVertical(_)
+			| Self::MouseScrollHorizontal(_) => Permissions::MOUSE,
+			Self::Touch(_) => Permissions::TOUCH,
+			Self::Pen(_) => Permissions::PEN,
+			_ => Permissions::CONTROLLER,
+		}
+	}
+
 	fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
 		if buffer.len() < 4 {
 			tracing::warn!(
@@ -140,6 +158,8 @@ impl InputEvent {
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
 	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	/// The inputs the session's device may send ([`Permissions`] bits).
+	permissions: Arc<AtomicU32>,
 }
 
 impl InputHandler {
@@ -148,6 +168,7 @@ impl InputHandler {
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		device_tag: String,
+		permissions: Arc<AtomicU32>,
 	) -> Result<Self, ()> {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 
@@ -167,10 +188,19 @@ impl InputHandler {
 			});
 		});
 
-		Ok(Self { compositor, gamepad_tx })
+		Ok(Self {
+			compositor,
+			gamepad_tx,
+			permissions,
+		})
 	}
 
 	async fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+		let needed = event.permission();
+		if self.permissions.load(Ordering::Relaxed) & needed == 0 {
+			tracing::trace!("Dropping input the device may not send: {event:?}");
+			return Ok(());
+		}
 		match event {
 			InputEvent::KeyDown(key) => {
 				if let Some(code) = key.to_linux_keycode() {

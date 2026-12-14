@@ -4,6 +4,27 @@ import { snap, prev, confirming } from "./state.js";
 import { act } from "./api.js";
 
 const editing = new Set();
+const showingPermissions = new Set();
+
+// Apollo's permission bits, which Nightjar reads from /serverinfo.
+const PERMISSIONS = [
+  ["Watch and resume the stream", 1 << 25],
+  ["Start and stop applications", 1 << 26],
+  ["See the applications", 1 << 24],
+  ["Keyboard", 1 << 12],
+  ["Mouse", 1 << 11],
+  ["Touch", 1 << 9],
+  ["Pen", 1 << 10],
+  ["Controllers", 1 << 8],
+  ["Send its clipboard to this computer", 1 << 16],
+  ["Read the clipboard of this computer", 1 << 17],
+];
+
+function permissionsPanel(c) {
+  return `<div class="confirm permissions" data-permissions>
+    ${PERMISSIONS.map(([label, bit]) => `<label class="switch"><input type="checkbox" data-bit="${bit}" ${(c.permissions & bit) ? "checked" : ""}><span>${esc(label)}</span></label>`).join("")}
+  </div>`;
+}
 
 export function renderPair() {
   const el = $("#pair-panel"), p = snap.pairing;
@@ -49,7 +70,8 @@ export function renderClients() {
           : `<div class="row-title">${esc(c.name)}${c.streaming ? '<span class="pill ok">Streaming</span>' : ""}</div>`}
         <div class="row-sub">Paired ${rel(c.paired_at)} · Last seen ${rel(c.last_seen)} · <span class="mono">${esc(c.fingerprint.slice(0, 8))}</span></div>
       </div>
-      <div class="row-actions">${editing.has(c.fingerprint) ? "" : `<button class="btn sm" data-edit>Rename</button><button class="btn sm danger" data-unpair>Unpair</button>`}</div>
+      <div class="row-actions">${editing.has(c.fingerprint) ? "" : `<button class="btn sm" data-edit>Rename</button><button class="btn sm" data-perms aria-expanded="${showingPermissions.has(c.fingerprint)}">Permissions</button><button class="btn sm danger" data-unpair>Unpair</button>`}</div>
+      ${showingPermissions.has(c.fingerprint) ? permissionsPanel(c) : ""}
       ${confirming.has(c.fingerprint) ? `<div class="confirm"><span>Unpair ${esc(c.name)}? It must pair again with a new PIN to stream.${c.streaming ? " Its stream stops." : ""}</span><button class="btn sm" data-keep>Keep</button><button class="btn sm danger solid" data-yes>Unpair</button></div>` : ""}
     </div>`).join("") : `<p class="empty-note">No devices are paired yet.</p>`;
   $$("#client-list .row").forEach(row => {
@@ -57,6 +79,12 @@ export function renderClients() {
     if (b("[data-edit]")) b("[data-edit]").onclick = () => { editing.add(fp); renderClients(); const i = $(`[data-fp="${fp}"] input`); i.focus(); i.select(); };
     if (b("[data-cancel]")) b("[data-cancel]").onclick = () => { editing.delete(fp); renderClients(); };
     if (b("[data-rename]")) b("[data-rename]").onsubmit = async e => { e.preventDefault(); const r = await act("rename_device", { fingerprint: fp, name: b("input").value }); if (r.ok) { editing.delete(fp); prev.devices = null; } };
+    if (b("[data-perms]")) b("[data-perms]").onclick = () => { if (!showingPermissions.delete(fp)) showingPermissions.add(fp); renderClients(); };
+    $$("[data-bit]", row).forEach(box => box.onchange = async () => {
+      const mask = $$("[data-bit]", row).reduce((m, b) => b.checked ? m | Number(b.dataset.bit) : m, 0);
+      const r = await act("set_permissions", { fingerprint: fp, permissions: mask });
+      if (r.ok) prev.devices = null; else box.checked = !box.checked;
+    });
     if (b("[data-unpair]")) b("[data-unpair]").onclick = () => { confirming.add(fp); renderClients(); };
     if (b("[data-keep]")) b("[data-keep]").onclick = () => { confirming.delete(fp); renderClients(); };
     if (b("[data-yes]")) b("[data-yes]").onclick = async () => { confirming.delete(fp); await act("unpair_device", { fingerprint: fp }); };

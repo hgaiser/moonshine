@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use async_shutdown::ShutdownManager;
 use manager::SessionShutdownReason;
@@ -172,6 +172,7 @@ impl InitializedSession {
 		stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: StatsSender,
 		sandbox: SandboxConfig,
+		input_permissions: Arc<AtomicU32>,
 	) -> Result<Self, ()> {
 		// Create HDR metadata watch channel.
 		let (hdr_metadata_tx, hdr_metadata_rx) = watch::channel(HdrModeState::new(context.hdr));
@@ -202,7 +203,14 @@ impl InitializedSession {
 		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
 		// them.
 		let device_tag = crate::sandbox::device_tag(&session_name);
-		let control_stream = ControlStream::new(control_config, address, handles.input, device_tag, stop.clone())?;
+		let control_stream = ControlStream::new(
+			control_config,
+			address,
+			handles.input,
+			device_tag,
+			input_permissions,
+			stop.clone(),
+		)?;
 
 		Ok(Self {
 			context,

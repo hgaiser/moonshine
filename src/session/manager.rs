@@ -1,11 +1,13 @@
 use crate::sandbox::SandboxConfig;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::ShutdownReason;
+use crate::clients::Permissions;
 use crate::gpu::GpuContext;
 use crate::session::InitializedSession;
 use crate::session::SessionContext;
@@ -161,6 +163,10 @@ struct SessionManagerInner {
 	/// Certificate fingerprint of the client that launched the current session, if known.
 	session_client: Option<String>,
 
+	/// The inputs the session's client may send ([`crate::clients::Permissions`] bits). Every
+	/// session's input handler shares it, so a resume by another device applies its own.
+	input_permissions: Arc<AtomicU32>,
+
 	/// When the current session was initialized.
 	session_started: Option<SystemTime>,
 
@@ -265,6 +271,7 @@ impl SessionManager {
 			video_start: None,
 			audio_start: None,
 			session_client: None,
+			input_permissions: Arc::new(AtomicU32::new(Permissions::INPUT)),
 			session_started: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
@@ -366,10 +373,14 @@ impl SessionManager {
 	}
 
 	/// Record which client launched the current session.
-	pub(crate) async fn set_session_client(&self, fingerprint: Option<String>) {
+	/// The device that streams the session now, and what it may do.
+	pub(crate) async fn set_session_client(&self, fingerprint: Option<String>, permissions: Permissions) {
 		let mut guard = self.inner.lock().await;
 		if guard.session.is_some() {
 			guard.session_client = fingerprint;
+			guard
+				.input_permissions
+				.store(permissions.0 & Permissions::INPUT, Ordering::Relaxed);
 		}
 	}
 
@@ -423,6 +434,9 @@ impl SessionManager {
 		let stop = guard.stop.clone();
 		let stats_tx = guard.stats_tx.clone();
 		let sandbox = guard.sandbox.clone();
+		// Until a device is known (the browser, or a launch without a certificate), any input.
+		guard.input_permissions.store(Permissions::INPUT, Ordering::Relaxed);
+		let input_permissions = guard.input_permissions.clone();
 		let session = InitializedSession::new(
 			compositor_config,
 			video_config,
@@ -435,6 +449,7 @@ impl SessionManager {
 			stop,
 			stats_tx,
 			sandbox,
+			input_permissions,
 		)
 		.await?;
 		guard.session = Some(SessionState::Initialized(session));
