@@ -616,6 +616,7 @@ impl Webserver {
 		);
 		response += "<SupportedDisplayMode></SupportedDisplayMode>";
 		response += &format!("<PairStatus>{paired}</PairStatus>");
+		response += &crate::extensions::serverinfo_fields();
 		response += &format!(
 			"<currentgame>{}</currentgame>",
 			session_context.clone().map(|s| s.application_id).unwrap_or(0)
@@ -784,14 +785,13 @@ impl Webserver {
 				return xml_error(400, &message);
 			},
 		};
-		let refresh_rate: u32 = match mode_parts[2].parse() {
-			Ok(refresh_rate) => refresh_rate,
-			Err(e) => {
-				let message = format!("Failed to parse refresh rate: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
+		// Apollo-family clients send a fractional rate, such as 59.94.
+		let Some(refresh_rate_millihz) = parse_refresh_rate(mode_parts[2]) else {
+			let message = format!("Failed to parse refresh rate '{}'.", mode_parts[2]);
+			tracing::warn!("{message}");
+			return xml_error(400, &message);
 		};
+		let refresh_rate = (refresh_rate_millihz + 500) / 1000;
 
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
@@ -840,6 +840,7 @@ impl Webserver {
 
 		let hdr_mode: u32 = params.remove("hdrMode").and_then(|s| s.parse().ok()).unwrap_or(0);
 		let hdr = hdr_mode != 0;
+		let extensions = crate::extensions::LaunchExtensions::from_params(&mut params);
 
 		let application = match self.application_manager.find(application_id) {
 			Some(application) => application,
@@ -857,10 +858,12 @@ impl Webserver {
 				application_id,
 				resolution: (width, height),
 				refresh_rate,
+				refresh_rate_millihz,
 				keys: SessionKeys::new(remote_input_key, remote_input_key_id),
 				audio_channels,
 				audio_channel_mask,
 				hdr,
+				extensions,
 			})
 			.await;
 
@@ -1072,6 +1075,21 @@ impl Webserver {
 /// lets clients reach us over whichever family mDNS advertised (avahi publishes
 /// both an A and AAAA record), avoiding the "online/offline" flip-flop that
 /// happens when one family has no listener.
+/// A refresh rate in hertz, such as `60` or `59.94`, in thousandths of a hertz. Digits after
+/// the third decimal are ignored. `None` outside 1 to 1000 Hz.
+fn parse_refresh_rate(value: &str) -> Option<u32> {
+	let (whole, fraction) = value.trim().split_once('.').unwrap_or((value.trim(), ""));
+	if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+		return None;
+	}
+	let whole: u32 = whole.parse().ok().filter(|hz| *hz <= 1000)?;
+	let mut thousandths = 0;
+	for (i, digit) in fraction.bytes().take(3).enumerate() {
+		thousandths += u32::from(digit - b'0') * 10u32.pow(2 - i as u32);
+	}
+	Some(whole * 1000 + thousandths).filter(|millihz| (1000..=1_000_000).contains(millihz))
+}
+
 fn bind_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
 	let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
 	if address.is_ipv6() {
@@ -1217,4 +1235,23 @@ fn escape_xml(input: impl AsRef<str>) -> String {
 		.replace(">", "&gt;")
 		.replace("\"", "&quot;")
 		.replace("'", "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn refresh_rates_parse_to_millihertz() {
+		assert_eq!(parse_refresh_rate("60"), Some(60_000));
+		assert_eq!(parse_refresh_rate("59.94"), Some(59_940));
+		assert_eq!(parse_refresh_rate("119.880"), Some(119_880));
+		assert_eq!(parse_refresh_rate("23.9761"), Some(23_976));
+		assert_eq!(parse_refresh_rate("0"), None);
+		assert_eq!(parse_refresh_rate("1001"), None);
+		assert_eq!(parse_refresh_rate("-60"), None);
+		assert_eq!(parse_refresh_rate("60."), Some(60_000));
+		assert_eq!(parse_refresh_rate(".5"), None);
+		assert_eq!(parse_refresh_rate("6O"), None);
+	}
 }

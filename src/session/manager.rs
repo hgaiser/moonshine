@@ -643,10 +643,12 @@ impl SessionManager {
 			application_id: request.application_id,
 			resolution: (request.width, request.height),
 			refresh_rate: request.fps,
+			refresh_rate_millihz: request.fps * 1000,
 			keys: SessionKeys::new(key, i64::from_le_bytes(key_id) & 0x7fff_ffff),
 			audio_channels: request.audio_channels,
 			audio_channel_mask: channel_mask(request.audio_channels),
 			hdr: request.hdr,
+			extensions: Default::default(),
 		})
 		.await
 		.map_err(|()| failed.clone())?;
@@ -665,6 +667,7 @@ impl SessionManager {
 			width: request.width,
 			height: request.height,
 			fps: request.fps,
+			fps_millihz: request.fps * 1000,
 			// Moonlight's default, for a Moonlight client that takes the session over.
 			packet_size: 1392,
 			bitrate: request.bitrate,

@@ -457,6 +457,10 @@ pub struct VideoStreamContext {
 	/// Frames per second of the video stream.
 	pub fps: u32,
 
+	/// The exact frame rate, in thousandths of a frame per second: `fps` rounded is this, but
+	/// a client may ask for 59.94.
+	pub fps_millihz: u32,
+
 	/// Size of each encoded packet in bytes.
 	pub packet_size: usize,
 

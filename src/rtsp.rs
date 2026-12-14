@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
+use crate::extensions::LaunchExtensions;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
@@ -158,8 +159,8 @@ impl RtspServer {
 		flags
 	}
 
-	#[allow(clippy::result_unit_err)]
-	pub fn description(&self) -> String {
+	/// The SDP of the DESCRIBE answer, with the extensions of a session launched with `extensions`.
+	pub fn description(&self, extensions: &LaunchExtensions) -> String {
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		// TODO: Fill this based on server settings.
 		// TODO: Use:
@@ -203,6 +204,8 @@ impl RtspServer {
 			}
 			result.push_str(&format!("a=fmtp:97 surround-params={}\n", params));
 		}
+
+		result.push_str(&crate::extensions::describe_lines(extensions));
 
 		result
 	}
@@ -295,7 +298,11 @@ impl RtspServer {
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let description = self.description();
+		let extensions = match self.session_manager.get_session_context().await {
+			Ok(Some(context)) => context.extensions,
+			_ => LaunchExtensions::default(),
+		};
+		let description = self.description(&extensions);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -441,10 +448,17 @@ impl RtspServer {
 		let client_encryption_flags: u8 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
 
+		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
+		let launch_rate = match self.session_manager.get_session_context().await {
+			Ok(Some(context)) => Some(context.refresh_rate_millihz),
+			_ => None,
+		};
+
 		let mut video_stream_context = VideoStreamContext {
 			width,
 			height,
 			fps,
+			fps_millihz: exact_frame_rate(fps, launch_rate),
 			packet_size,
 			bitrate,
 			minimum_fec_packets,
@@ -698,6 +712,15 @@ pub(crate) const MAX_REFERENCES: u32 = 16;
 /// moonlight-common-c sends 0, "host's choice", when its decoder supports reference frame
 /// invalidation, and 1 otherwise. The encoder predicts from one; the rest let invalidation
 /// reach back to a frame before the loss.
+/// The exact frame rate in thousandths of a frame per second: the launch's when it rounds to
+/// `fps`, the stream's frame rate, and `fps` itself otherwise.
+fn exact_frame_rate(fps: u32, launch_millihz: Option<u32>) -> u32 {
+	match launch_millihz {
+		Some(millihz) if millihz.saturating_add(500) / 1000 == fps => millihz,
+		_ => fps.saturating_mul(1000),
+	}
+}
+
 fn reference_frames(requested: u32, fps: u32) -> u32 {
 	match requested {
 		0 => (fps * INVALIDATION_WINDOW_MS)
@@ -736,6 +759,15 @@ mod tests {
 		assert_eq!(read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap(), 2);
 		let error = read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap_err();
 		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+	}
+
+	#[test]
+	fn exact_frame_rate_follows_a_matching_launch() {
+		assert_eq!(exact_frame_rate(60, Some(59_940)), 59_940);
+		assert_eq!(exact_frame_rate(120, Some(119_880)), 119_880);
+		// The stream runs at another rate than the launch asked for.
+		assert_eq!(exact_frame_rate(30, Some(59_940)), 30_000);
+		assert_eq!(exact_frame_rate(60, None), 60_000);
 	}
 
 	#[test]

@@ -6,6 +6,7 @@ pub mod clients;
 pub mod config;
 pub(crate) mod crypto;
 pub mod discovery;
+pub mod extensions;
 pub mod gpu;
 pub mod healthcheck;
 pub mod rtsp;

@@ -97,8 +97,11 @@ pub struct SessionContext {
 	/// Resolution of the video stream (width, height).
 	pub resolution: (u32, u32),
 
-	/// Refresh rate of the video stream (in Hz).
+	/// Refresh rate of the video stream (in Hz), rounded.
 	pub refresh_rate: u32,
+
+	/// The exact refresh rate, in thousandths of a hertz (59.94 Hz is 59940).
+	pub refresh_rate_millihz: u32,
 
 	/// Encryption keys for encoding traffic.
 	pub keys: SessionKeys,
@@ -111,6 +114,9 @@ pub struct SessionContext {
 
 	/// If true, the compositor will be launched with HDR support.
 	pub hdr: bool,
+
+	/// The protocol extensions the client asked for at launch.
+	pub extensions: crate::extensions::LaunchExtensions,
 }
 
 /// The state of the session. This enum enforces the session lifecycle:

@@ -726,6 +726,7 @@ async fn run_benchmark(
 		application_id: 1,
 		resolution: (width, height),
 		refresh_rate: target_fps,
+		refresh_rate_millihz: target_fps * 1000,
 		keys: SessionKeys::Keys(SessionKeyData {
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
@@ -733,6 +734,7 @@ async fn run_benchmark(
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
 		hdr: args.hdr,
+		extensions: Default::default(),
 	};
 
 	tracing::info!("Initializing session...");
@@ -771,6 +773,7 @@ async fn run_benchmark(
 		width,
 		height,
 		fps: target_fps,
+		fps_millihz: target_fps * 1000,
 		packet_size: 1400,
 		bitrate: args.bitrate,
 		minimum_fec_packets: 2,
