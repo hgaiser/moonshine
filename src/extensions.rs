@@ -38,6 +38,10 @@ pub struct LaunchExtensions {
 	/// The share of video FEC (`rlFecPercentage`: `host`, `auto` or a percentage), with the
 	/// client's loss reports for `auto` (control message 0x5539).
 	pub fec: FecChoice,
+	/// LTR frames the client acknowledges with control message 0x0350 (`rlLtrAck=1`): the
+	/// encoder keeps the newest one it acknowledged, to recover from a loss longer than its
+	/// reference window without a key frame.
+	pub ltr_ack: bool,
 }
 
 impl LaunchExtensions {
@@ -51,6 +55,7 @@ impl LaunchExtensions {
 				.remove("rlFecPercentage")
 				.and_then(|value| FecChoice::parse(&value))
 				.unwrap_or_default(),
+			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 		}
 	}
 }
@@ -137,7 +142,8 @@ pub fn serverinfo_fields() -> String {
 		 <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
 		 <LaunchCurtainVersion>1</LaunchCurtainVersion>\
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
-		 <FecControlVersion>1</FecControlVersion>"
+		 <FecControlVersion>1</FecControlVersion>\
+		 <LtrAckVersion>1</LtrAckVersion>"
 	)
 }
 
@@ -162,6 +168,21 @@ mod tests {
 			describe_lines(&launch),
 			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x553C\n"
 		);
+	}
+
+	#[test]
+	fn only_a_one_asks_for_ltr_acknowledgements() {
+		for (value, expected) in [("1", true), (" 1 ", true), ("0", false), ("true", false), ("", false)] {
+			let mut params = HashMap::from([("rlLtrAck".to_string(), value.to_string())]);
+			assert_eq!(
+				LaunchExtensions::from_params(&mut params).ltr_ack,
+				expected,
+				"{value:?}"
+			);
+			assert!(params.is_empty());
+		}
+		assert!(!LaunchExtensions::from_params(&mut HashMap::new()).ltr_ack);
+		assert!(serverinfo_fields().contains("<LtrAckVersion>1</LtrAckVersion>"));
 	}
 
 	#[test]

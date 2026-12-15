@@ -714,6 +714,7 @@ impl SessionManager {
 			audio_bitrate: None,
 			counters: Default::default(),
 			fec_choice: Default::default(),
+			acknowledged_references: false,
 			fec_percent: Default::default(),
 		};
 		let audio = AudioStreamContext {

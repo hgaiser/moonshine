@@ -57,6 +57,10 @@ enum RtpFlag {
 	StartOfFrame = 0x4,
 }
 
+/// In `extraFlags`: the frame is a long-term reference the client acknowledges with control
+/// message 0x0350 once it decoded it.
+pub(crate) const EXTRA_FLAG_LTR_FRAME: u8 = 0x01;
+
 /// The frame types of the video frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -98,11 +102,13 @@ fn write_rtp_header(buf: &mut [u8], sequence_number: u16, timestamp: u32) {
 }
 
 /// Write an NvVideoPacket directly into a byte slice.
+#[allow(clippy::too_many_arguments)]
 fn write_nv_video_packet(
 	buf: &mut [u8],
 	stream_packet_index: u32,
 	frame_index: u32,
 	flags: u8,
+	extra_flags: u8,
 	multi_fec_flags: u8,
 	multi_fec_blocks: u8,
 	fec_info: u32,
@@ -110,7 +116,7 @@ fn write_nv_video_packet(
 	buf[0..4].copy_from_slice(&stream_packet_index.to_le_bytes());
 	buf[4..8].copy_from_slice(&frame_index.to_le_bytes());
 	buf[8] = flags;
-	buf[9] = 0; // reserved
+	buf[9] = extra_flags;
 	buf[10] = multi_fec_flags;
 	buf[11] = multi_fec_blocks;
 	buf[12..16].copy_from_slice(&fec_info.to_le_bytes());
@@ -232,6 +238,7 @@ impl Packetizer {
 		&mut self,
 		encoded_data: &[u8],
 		frame_type: FrameType,
+		extra_flags: u8,
 		requested_packet_size: usize,
 		minimum_fec_packets: u32,
 		fec_percentage: u8,
@@ -360,6 +367,7 @@ impl Packetizer {
 					*sequence_number << 8,
 					frame_number,
 					flags,
+					extra_flags,
 					// A PyroWave packet that starts with a block is marked for record framing.
 					if record_starts.is_some_and(|starts| starts.get(data_shard_index) == Some(&true)) {
 						MULTI_FEC_FLAGS | RECORD_START
@@ -449,6 +457,7 @@ impl Packetizer {
 		&mut self,
 		encoded_data: &[u8],
 		frame_type: FrameType,
+		extra_flags: u8,
 		requested_packet_size: usize,
 		minimum_fec_packets: u32,
 		fec_percentage: u8,
@@ -532,6 +541,7 @@ impl Packetizer {
 					*sequence_number << 8,
 					frame_number,
 					flags,
+					extra_flags,
 					MULTI_FEC_FLAGS | gf16::MULTI_FEC_FLAG,
 					((block_index.min(3) as u8) << 4) | last_block_index,
 					u32::from(fec_percentage) << 4,
@@ -647,7 +657,7 @@ mod tests {
 		] {
 			let data = frame(shards);
 			let batch = packetizer()
-				.packetize(&data, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0, None)
+				.packetize(&data, FrameType::Key, 0, 80, 2, 20, 1, &mut 0, 0, 0, None)
 				.unwrap();
 			let blocks = blocks(&batch);
 			let wire: Vec<_> = blocks.iter().map(|block| counts(block[0])).collect();
@@ -665,7 +675,7 @@ mod tests {
 	#[test]
 	fn oversized_frame_does_not_consume_sequence_numbers() {
 		let mut sequence = 77;
-		let result = packetizer().packetize(&frame(4093), FrameType::Key, 80, 2, 20, 1, &mut sequence, 0, 0, None);
+		let result = packetizer().packetize(&frame(4093), FrameType::Key, 0, 80, 2, 20, 1, &mut sequence, 0, 0, None);
 		assert!(result.is_err());
 		assert_eq!(sequence, 77);
 	}
@@ -679,6 +689,7 @@ mod tests {
 				.packetize(
 					&frame(data_shards),
 					FrameType::Key,
+					0,
 					80,
 					minimum,
 					percentage,
