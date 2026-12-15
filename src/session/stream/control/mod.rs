@@ -22,7 +22,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
-mod extension;
+pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
 
@@ -529,7 +529,11 @@ async fn run_control_loop(
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
 	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
-	let mut extensions = extension::Extensions::new(feedback_tx.clone(), video_handle.clone());
+	let mut extensions = extension::Extensions::new(
+		feedback_tx.clone(),
+		video_handle.clone(),
+		input_handler.compositor().clone(),
+	);
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;

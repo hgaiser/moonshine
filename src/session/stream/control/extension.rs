@@ -5,8 +5,43 @@
 use tokio::sync::mpsc;
 
 use super::FeedbackCommand;
+use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
-use crate::session::stream::video::rate::{RATE_CHANGE_MESSAGE, RateRequest};
+use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
+
+/// Control message type of a change of the stream's size and frame rate.
+pub const RECONFIGURE_MESSAGE: u16 = 0x5532;
+
+/// A request for a new stream size and frame rate (0x5532).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reconfigure {
+	pub width: u32,
+	pub height: u32,
+	pub fps_millihz: u32,
+}
+
+impl Reconfigure {
+	/// The sizes a request may set, per side.
+	const SIDES: std::ops::RangeInclusive<u32> = 256..=8192;
+
+	/// Parses a request: version u8 (1), reserved u8, width u16, height u16, reserved u16,
+	/// fps_millihz u32, little-endian. Sizes outside 256 to 8192, odd sizes and rates outside
+	/// 10 to 500 fps are refused.
+	pub fn parse(body: &[u8]) -> Option<Self> {
+		if body.len() < 12 || body[0] != 1 {
+			return None;
+		}
+		let side = |at: usize| u32::from(u16::from_le_bytes([body[at], body[at + 1]]));
+		let request = Self {
+			width: side(2),
+			height: side(4),
+			fps_millihz: u32::from_le_bytes(body[8..12].try_into().expect("four bytes")),
+		};
+		let valid_side = |value: u32| Self::SIDES.contains(&value) && value.is_multiple_of(2);
+		(valid_side(request.width) && valid_side(request.height) && FRAME_RATES_MILLIHZ.contains(&request.fps_millihz))
+			.then_some(request)
+	}
+}
 
 /// Handles the extension messages of one client's control stream.
 pub(crate) struct Extensions {
@@ -14,19 +49,48 @@ pub(crate) struct Extensions {
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
 	/// The stream's video, for rate changes.
 	video: VideoStreamHandle,
+	/// The compositor, whose output follows the stream's size and frame rate.
+	compositor: CompositorInput,
 }
 
 impl Extensions {
-	pub fn new(feedback_tx: mpsc::Sender<FeedbackCommand>, video: VideoStreamHandle) -> Self {
-		Self { feedback_tx, video }
+	pub fn new(
+		feedback_tx: mpsc::Sender<FeedbackCommand>,
+		video: VideoStreamHandle,
+		compositor: CompositorInput,
+	) -> Self {
+		Self {
+			feedback_tx,
+			video,
+			compositor,
+		}
 	}
 
 	/// Handles a message of type `kind` with the bytes after its type and length.
 	pub fn handle(&mut self, kind: u16, body: &[u8]) {
 		match kind {
 			RATE_CHANGE_MESSAGE => self.change_rate(body),
+			RECONFIGURE_MESSAGE => self.reconfigure(body),
 			_ => tracing::trace!("Ignoring control message 0x{kind:04x} of {} bytes.", body.len()),
 		}
+	}
+
+	/// A request for a new size and frame rate: the compositor's output changes to it, and the
+	/// encoder follows with the first frame of the new size, a key frame.
+	fn reconfigure(&self, body: &[u8]) {
+		let Some(request) = Reconfigure::parse(body) else {
+			tracing::debug!("Ignoring an invalid reconfigure of {} bytes.", body.len());
+			return;
+		};
+		tracing::info!(
+			"Client asks for {}x{} at {} mHz.",
+			request.width,
+			request.height,
+			request.fps_millihz
+		);
+		self.video.reshape(request.width, request.height, request.fps_millihz);
+		self.compositor
+			.set_mode(request.width, request.height, request.fps_millihz);
 	}
 
 	/// A request to change the bitrate or frame rate. The encode loop applies it between frames;
@@ -39,8 +103,13 @@ impl Extensions {
 		tracing::debug!("Client asks for a rate change: {request:?}");
 		let answer = self.video.change_rate(request);
 		let feedback_tx = self.feedback_tx.clone();
+		let compositor = self.compositor.clone();
 		tokio::spawn(async move {
 			if let Ok(result) = answer.await {
+				if request.fps_millihz != 0 && result.rate.status == Status::Applied {
+					let (width, height) = compositor.size();
+					compositor.set_mode(width, height, result.fps_millihz);
+				}
 				let _ = feedback_tx
 					.send(FeedbackCommand::Extension {
 						kind: RATE_CHANGE_MESSAGE,
@@ -49,5 +118,39 @@ impl Extensions {
 					.await;
 			}
 		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn reconfigure(width: u16, height: u16, fps_millihz: u32) -> Vec<u8> {
+		let mut body = vec![1, 0];
+		body.extend(width.to_le_bytes());
+		body.extend(height.to_le_bytes());
+		body.extend([0, 0]);
+		body.extend(fps_millihz.to_le_bytes());
+		body
+	}
+
+	#[test]
+	fn a_reconfigure_parses() {
+		assert_eq!(
+			Reconfigure::parse(&reconfigure(1920, 1080, 59_940)),
+			Some(Reconfigure {
+				width: 1920,
+				height: 1080,
+				fps_millihz: 59_940
+			})
+		);
+	}
+
+	#[test]
+	fn an_unusable_reconfigure_is_refused() {
+		assert_eq!(Reconfigure::parse(&reconfigure(1921, 1080, 60_000)), None);
+		assert_eq!(Reconfigure::parse(&reconfigure(128, 1080, 60_000)), None);
+		assert_eq!(Reconfigure::parse(&reconfigure(1920, 1080, 5_000)), None);
+		assert_eq!(Reconfigure::parse(&reconfigure(1920, 1080, 60_000)[..11]), None);
 	}
 }

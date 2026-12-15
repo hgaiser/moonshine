@@ -528,7 +528,7 @@ pub(crate) struct VideoStreamHandle {
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
-	rate_tx: mpsc::UnboundedSender<rate::PendingRateChange>,
+	rate_tx: mpsc::UnboundedSender<rate::StreamChange>,
 }
 
 impl VideoStreamHandle {
@@ -570,8 +570,17 @@ impl VideoStreamHandle {
 	/// has applied it, or never when the stream has stopped.
 	pub fn change_rate(&self, request: rate::RateRequest) -> tokio::sync::oneshot::Receiver<rate::RateResult> {
 		let (reply, answer) = tokio::sync::oneshot::channel();
-		let _ = self.rate_tx.send(rate::PendingRateChange { request, reply });
+		let _ = self.rate_tx.send(rate::StreamChange::Rate { request, reply });
 		answer
+	}
+
+	/// Encode frames of a new size and frame rate, from the first frame of that size on.
+	pub fn reshape(&self, width: u32, height: u32, fps_millihz: u32) {
+		let _ = self.rate_tx.send(rate::StreamChange::Reshape(rate::Shape {
+			width,
+			height,
+			fps_millihz,
+		}));
 	}
 
 	/// The start signal, for external triggering (e.g. bench binary).

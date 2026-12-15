@@ -26,7 +26,9 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
 use crate::session::stream::video::packetizer::{FrameType, Packetizer};
-use crate::session::stream::video::rate::{self, Outcome, PendingRateChange, RateRequest, RateResult, Reason, Status};
+use crate::session::stream::video::rate::{
+	self, Outcome, RateRequest, RateResult, Reason, Shape, Status, StreamChange,
+};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
 	EncodedFrame, FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange,
@@ -611,7 +613,7 @@ impl VideoPipeline {
 		start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
-		rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
+		rate_rx: mpsc::UnboundedReceiver<StreamChange>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
@@ -684,7 +686,7 @@ impl VideoPipelineInner {
 		mut start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
-		rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
+		rate_rx: mpsc::UnboundedReceiver<StreamChange>,
 	) {
 		tracing::debug!("Starting video pipeline.");
 
@@ -741,6 +743,41 @@ impl VideoPipelineInner {
 		tracing::debug!("Video pipeline stopped.");
 	}
 
+	/// Apply the changes the client asked for since the last call.
+	fn apply_changes(
+		&self,
+		changes: &mut mpsc::UnboundedReceiver<StreamChange>,
+		encoder: &mut StreamEncoder,
+		bitrate_kbps: &mut u32,
+		wanted: &mut Shape,
+	) {
+		while let Ok(change) = changes.try_recv() {
+			match change {
+				StreamChange::Rate { request, reply } => {
+					let result = self.change_rate(encoder, request, bitrate_kbps, wanted);
+					tracing::info!(
+						"Rate change {}: {} kb/s ({:?}), {} mHz ({:?}).",
+						request.serial,
+						result.bitrate_kbps,
+						result.bitrate.status,
+						result.fps_millihz,
+						result.rate.status
+					);
+					let _ = reply.send(result);
+				},
+				StreamChange::Reshape(next) => {
+					tracing::info!(
+						"Client asks for {}x{} at {} mHz.",
+						next.width,
+						next.height,
+						next.fps_millihz
+					);
+					*wanted = next;
+				},
+			}
+		}
+	}
+
 	/// Apply a client's request to change the bitrate or frame rate. The bitrate goes to the
 	/// encoder on its next frame, without a key frame.
 	fn change_rate(
@@ -748,7 +785,7 @@ impl VideoPipelineInner {
 		encoder: &mut StreamEncoder,
 		request: RateRequest,
 		bitrate_kbps: &mut u32,
-		fps_millihz: u32,
+		wanted: &mut Shape,
 	) -> RateResult {
 		let bitrate = if request.bitrate_kbps == 0 {
 			Outcome::UNCHANGED
@@ -776,33 +813,39 @@ impl VideoPipelineInner {
 		} else if !rate::FRAME_RATES_MILLIHZ.contains(&request.fps_millihz) {
 			Outcome::new(Status::Refused, Reason::Invalid)
 		} else {
-			// The compositor runs at the rate of the launch.
-			Outcome::new(Status::Refused, Reason::Disabled)
+			// The control stream sets the compositor to it; the encoder follows with its next frame.
+			wanted.fps_millihz = request.fps_millihz;
+			Outcome::APPLIED
 		};
 		RateResult {
 			bitrate_kbps: *bitrate_kbps,
-			fps_millihz,
+			fps_millihz: wanted.fps_millihz,
 			bitrate,
 			rate,
 		}
 	}
 
 	fn create_encoder(&self) -> Result<(VideoContext, StreamEncoder), String> {
-		let ctx = &self.context;
-
 		// A new video context (its own device) on the process-wide instance (see
 		// `crate::gpu`).
 		let context = self
 			.gpu
 			.video_context()
 			.map_err(|e| format!("Failed to create video context: {e}"))?;
+		let encoder = self.new_encoder(context.clone(), Shape::of(&self.context))?;
+		Ok((context, encoder))
+	}
+
+	/// An encoder for frames of `shape`, at the launch's bitrate.
+	fn new_encoder(&self, context: VideoContext, shape: Shape) -> Result<StreamEncoder, String> {
+		let ctx = &self.context;
 
 		// Convert our video format to pixelforge's codec.
 		let codec = match ctx.video_format {
 			VideoFormat::H264 => Codec::H264,
 			VideoFormat::Hevc => Codec::H265,
 			VideoFormat::Av1 => Codec::AV1,
-			VideoFormat::PyroWave => return self.create_pyrowave(context),
+			VideoFormat::PyroWave => return self.create_pyrowave(context, shape),
 		};
 
 		// Convert pixel format.
@@ -824,9 +867,9 @@ impl VideoPipelineInner {
 
 		// Create encode configuration.
 		let config = match codec {
-			Codec::H264 => EncodeConfig::h264(ctx.width, ctx.height),
-			Codec::H265 => EncodeConfig::h265(ctx.width, ctx.height),
-			Codec::AV1 => EncodeConfig::av1(ctx.width, ctx.height),
+			Codec::H264 => EncodeConfig::h264(shape.width, shape.height),
+			Codec::H265 => EncodeConfig::h265(shape.width, shape.height),
+			Codec::AV1 => EncodeConfig::av1(shape.width, shape.height),
 		}
 		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
 		.with_chroma_format(pixel_format)
@@ -843,14 +886,14 @@ impl VideoPipelineInner {
 				max: ctx.bitrate as u32,
 			},
 		})
-		.with_frame_rate(ctx.fps_millihz, 1000)
+		.with_frame_rate(shape.fps_millihz, 1000)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
 		// Each reference predicted from costs encode time (RADV H.264 takes ~75%
 		// longer with two than with one); invalidation recovers from the whole
 		// window either way.
 		.with_active_reference_frames(1)
-		.with_virtual_buffer_size_ms(1000 / ctx.fps)
+		.with_virtual_buffer_size_ms(1_000_000 / shape.fps_millihz.max(1))
 		.with_initial_virtual_buffer_size_ms(0);
 
 		// The healthcheck doesn't advertise formats the GPU can't encode, so only a client
@@ -867,12 +910,12 @@ impl VideoPipelineInner {
 			)
 		})?;
 
-		Ok((context, StreamEncoder::Video(encoder)))
+		Ok(StreamEncoder::Video(encoder))
 	}
 
 	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a
 	/// frame's format or colour changes.
-	fn create_pyrowave(&self, context: VideoContext) -> Result<(VideoContext, StreamEncoder), String> {
+	fn create_pyrowave(&self, context: VideoContext, shape: Shape) -> Result<StreamEncoder, String> {
 		let ctx = &self.context;
 		if !context.supports_pyrowave() {
 			return Err("This GPU cannot run PyroWave".to_string());
@@ -884,16 +927,16 @@ impl VideoPipelineInner {
 		let (source, color) = session_colors(ctx.dynamic_range, ctx.full_range);
 		let stream = PyroWaveStream::new(
 			context.clone(),
-			ctx.width,
-			ctx.height,
+			shape.width,
+			shape.height,
 			chroma,
 			ctx.dynamic_range == VideoDynamicRange::Hdr,
 			ctx.bitrate as u64,
-			ctx.fps,
+			shape.fps_millihz.div_ceil(1000),
 			Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)),
 			color,
 		);
-		Ok((context, StreamEncoder::PyroWave(stream)))
+		Ok(StreamEncoder::PyroWave(stream))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -912,7 +955,7 @@ impl VideoPipelineInner {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
-		mut rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
+		mut rate_rx: mpsc::UnboundedReceiver<StreamChange>,
 	) -> Result<(), String> {
 		let ctx = &self.context;
 
@@ -969,7 +1012,7 @@ impl VideoPipelineInner {
 		let mut last_drop_warn: Option<std::time::Instant> = None;
 
 		// Encoding loop - receives frames from compositor.
-		let frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(ctx.fps_millihz.max(1)));
+		let mut frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(ctx.fps_millihz.max(1)));
 		let mut last_frame_time = std::time::Instant::now();
 
 		// DMA-BUF importer for zero-copy capture (initialized on first DMA-BUF frame).
@@ -1001,7 +1044,10 @@ impl VideoPipelineInner {
 		// The client's bitrate (in its unit) and the frame rate the stream runs at, which the
 		// client may change (see `rate`).
 		let mut bitrate_kbps = ctx.launch_bitrate_kbps;
-		let fps_millihz = ctx.fps_millihz;
+		// The shape the encoder was made for, and the one the client asked for. The encoder is
+		// made again with the first frame of the size asked for.
+		let mut shape = Shape::of(ctx);
+		let mut wanted = shape;
 
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
@@ -1068,8 +1114,8 @@ impl VideoPipelineInner {
 			loop {
 				match invalidate_request_rx.try_recv() {
 					Ok((first, last)) => {
-						let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
-						let last_display_order = frame_number_base + (last.max(1) as u64 - 1);
+						let first_display_order = frame_number_base.wrapping_add(first.max(1) as u64 - 1);
+						let last_display_order = frame_number_base.wrapping_add(last.max(1) as u64 - 1);
 						if covered_by(last_invalidation, first_display_order, last_display_order) {
 							tracing::trace!(
 								"Skipping reference frame invalidation from client frame {first}, already answered"
@@ -1098,18 +1144,7 @@ impl VideoPipelineInner {
 			}
 
 			// Apply the client's bitrate and frame rate changes.
-			while let Ok(PendingRateChange { request, reply }) = rate_rx.try_recv() {
-				let result = self.change_rate(&mut encoder, request, &mut bitrate_kbps, fps_millihz);
-				tracing::info!(
-					"Rate change {}: {} kb/s ({:?}), {} mHz ({:?}).",
-					request.serial,
-					result.bitrate_kbps,
-					result.bitrate.status,
-					result.fps_millihz,
-					result.rate.status
-				);
-				let _ = reply.send(result);
-			}
+			self.apply_changes(&mut rate_rx, &mut encoder, &mut bitrate_kbps, &mut wanted);
 
 			// Try to receive a frame from compositor (with timeout).
 			let received_frame = match frames.recv_timeout(frame_interval) {
@@ -1273,6 +1308,47 @@ impl VideoPipelineInner {
 				};
 
 				let t2_imported = std::time::Instant::now();
+
+				// A frame of a new size, or of the size asked for with a new frame rate: the
+				// encoder is made again for it, and its first frame is a key frame. A change that
+				// came while waiting for the frame applies first, so a new size and rate make one
+				// encoder.
+				self.apply_changes(&mut rate_rx, &mut encoder, &mut bitrate_kbps, &mut wanted);
+				let resized = (width, height) != (shape.width, shape.height);
+				let reshaped =
+					(width, height) == (wanted.width, wanted.height) && wanted.fps_millihz != shape.fps_millihz;
+				if resized || reshaped {
+					let next = Shape {
+						width,
+						height,
+						fps_millihz: wanted.fps_millihz,
+					};
+					let mut next_encoder = self.new_encoder(context.clone(), next)?;
+					// Made at the launch's bitrate, the peak; then at the client's.
+					if bitrate_kbps != ctx.launch_bitrate_kbps {
+						let bitrate = ctx.encoder_bitrate(bitrate_kbps, self.config.fec_percentage);
+						if let Err(e) = next_encoder.set_bitrate(bitrate as u32) {
+							tracing::warn!("The new encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000);
+						}
+					}
+					tracing::info!(
+						"Encoding {}x{} at {} mHz from now on (was {}x{} at {} mHz).",
+						next.width,
+						next.height,
+						next.fps_millihz,
+						shape.width,
+						shape.height,
+						shape.fps_millihz
+					);
+					encoder = next_encoder;
+					shape = next;
+					frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(shape.fps_millihz.max(1)));
+					// The new encoder numbers its frames from 0; the client's frame indices carry on.
+					frame_number_base = frame_number_base.wrapping_sub(submitted_count);
+					submitted_count = 0;
+					last_invalidation = None;
+					pending_recovery = false;
+				}
 
 				// Tell the encoder what this frame is, and what the stream says about
 				// it. Both can change between frames (the render path, or HDR content

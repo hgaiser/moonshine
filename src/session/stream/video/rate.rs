@@ -40,8 +40,6 @@ pub enum Reason {
 	None = 0,
 	/// The value is out of range.
 	Invalid = 1,
-	/// The host does not change this value.
-	Disabled = 2,
 	/// Out of the range the host allows.
 	HostLimit = 4,
 	/// Out of the range the encoder allows.
@@ -129,10 +127,35 @@ impl RateResult {
 	}
 }
 
-/// A request on its way to the encode loop, with where its answer goes.
-pub(crate) struct PendingRateChange {
-	pub request: RateRequest,
-	pub reply: oneshot::Sender<RateResult>,
+/// The size and frame rate an encoder is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+	pub width: u32,
+	pub height: u32,
+	pub fps_millihz: u32,
+}
+
+impl Shape {
+	/// The shape of the launch.
+	pub fn of(context: &super::VideoStreamContext) -> Self {
+		Self {
+			width: context.width,
+			height: context.height,
+			fps_millihz: context.fps_millihz,
+		}
+	}
+}
+
+/// A change on its way to the encode loop.
+pub(crate) enum StreamChange {
+	/// A bitrate and frame rate request (0x553C), with where its answer goes.
+	Rate {
+		request: RateRequest,
+		reply: oneshot::Sender<RateResult>,
+	},
+	/// A new size and frame rate (0x5532). The compositor makes frames of the new size; the
+	/// encoder follows with the first of them.
+	Reshape(Shape),
 }
 
 /// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate
@@ -179,7 +202,7 @@ mod tests {
 			bitrate_kbps: 10_000,
 			fps_millihz: 60_000,
 			bitrate: Outcome::APPLIED,
-			rate: Outcome::new(Status::Refused, Reason::Disabled),
+			rate: Outcome::new(Status::Refused, Reason::Invalid),
 		};
 		let body = result.encode(9);
 		assert_eq!(body.len(), 20);
@@ -187,7 +210,7 @@ mod tests {
 		assert_eq!(&body[4..8], &9u32.to_le_bytes());
 		assert_eq!(&body[8..12], &10_000u32.to_le_bytes());
 		assert_eq!(&body[12..16], &60_000u32.to_le_bytes());
-		assert_eq!(&body[16..], &[1, 0, 3, 2]);
+		assert_eq!(&body[16..], &[1, 0, 3, 1]);
 	}
 
 	#[test]

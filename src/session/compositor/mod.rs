@@ -377,7 +377,7 @@ impl Compositor {
 			let _ = compositor.stop();
 			return Err(());
 		}
-		handles.input.connect(ferriscope_handles.input);
+		handles.input.connect(ferriscope_handles.input, ferriscope_handles.mode);
 
 		// `LaunchedCompositor` is a short-lived "ready" handle in Moonshine: it
 		// is dropped once the display names have been read, so it must not own

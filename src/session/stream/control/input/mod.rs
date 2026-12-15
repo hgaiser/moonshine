@@ -282,6 +282,11 @@ impl InputHandler {
 		Ok(())
 	}
 
+	/// The compositor that input goes to.
+	pub fn compositor(&self) -> &CompositorInput {
+		&self.compositor
+	}
+
 	pub async fn handle_raw_input(&self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let event = InputEvent::from_bytes(event)?;
 		self.handle_input(event, feedback).await
