@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
 
+use crate::session::stream::video::gf16;
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
@@ -165,6 +166,8 @@ pub(crate) struct Packetizer {
 	last_key_id: i64,
 	/// Monotonically increasing IV counter (one increment per encrypted shard).
 	gcm_iv_counter: u64,
+	/// The GF(2^16) encoder, reshaped for each block.
+	gf16_encoder: Option<reed_solomon_simd::ReedSolomonEncoder>,
 }
 
 impl Packetizer {
@@ -176,6 +179,7 @@ impl Packetizer {
 			cipher: None,
 			last_key_id: i64::MIN,
 			gcm_iv_counter: 0,
+			gf16_encoder: None,
 		}
 	}
 
@@ -423,30 +427,7 @@ impl Packetizer {
 				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
 			}
 
-			// Encrypt each shard if video encryption is enabled.
-			if let Some(cipher) = &self.cipher {
-				for shard_index in 0..total_shards {
-					// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
-					let mut iv = [0u8; 12];
-					iv[..8].copy_from_slice(&self.gcm_iv_counter.to_le_bytes());
-					iv[11] = b'V';
-					self.gcm_iv_counter += 1;
-
-					let nonce = Nonce::from_slice(&iv);
-
-					// Encrypt the shard data in-place, returning a detached 16-byte tag.
-					let shard_data = shard_buf.shard_mut(shard_index);
-					let tag = cipher
-						.encrypt_in_place_detached(nonce, b"", shard_data)
-						.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
-
-					// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
-					let prefix = shard_buf.prefix_mut(shard_index);
-					prefix[..12].copy_from_slice(&iv);
-					prefix[12..16].copy_from_slice(&frame_number.to_le_bytes());
-					prefix[16..32].copy_from_slice(&tag);
-				}
-			}
+			self.encrypt(&mut shard_buf, total_shards, frame_number)?;
 
 			let t_extend = Instant::now();
 			all_shards.extend(shard_buf.into_batch());
@@ -460,6 +441,144 @@ impl Packetizer {
 		);
 
 		Ok(all_shards)
+	}
+
+	/// Packetize an encoded frame with GF(2^16) FEC (see [`gf16`]), for a client that asked for it.
+	#[allow(clippy::too_many_arguments)]
+	pub fn packetize_gf16(
+		&mut self,
+		encoded_data: &[u8],
+		frame_type: FrameType,
+		requested_packet_size: usize,
+		minimum_fec_packets: u32,
+		fec_percentage: u8,
+		frame_number: u32,
+		sequence_number: &mut u32,
+		rtp_timestamp: u32,
+		frame_processing_latency: u16,
+	) -> Result<ShardBatch, ()> {
+		self.maybe_update_cipher();
+
+		let shard_size = gf16::shard_size(requested_packet_size - NV_VIDEO_PACKET_SIZE).ok_or(())?;
+		let frame_len = VIDEO_FRAME_HEADER_SIZE + encoded_data.len();
+		let nr_data_shards = frame_len.div_ceil(shard_size);
+		let Some(blocks) = gf16::blocks(nr_data_shards, fec_percentage, minimum_fec_packets) else {
+			tracing::warn!("Encoded frame {frame_number} needs {nr_data_shards} packets, exceeding the wire limit.");
+			return Err(());
+		};
+		let header = VideoFrameHeader {
+			header_type: 0x01,
+			frame_processing_latency,
+			frame_type: frame_type as u8,
+			last_payload_len: (frame_len - (nr_data_shards - 1) * shard_size) as u32,
+		};
+		let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
+		header.serialize(&mut header_bytes);
+
+		let shard_offset = PAYLOAD_OFFSET + gf16::BLOCK_HEADER_SIZE;
+		let packet_size = shard_offset + shard_size;
+		let prefix_size = if self.cipher.is_some() { ENC_PREFIX_SIZE } else { 0 };
+		let block_count = blocks.len();
+		// Moonlight's 2-bit block fields cannot count 16 blocks; the block header does.
+		let last_block_index = ((block_count - 1).min(3) as u8) << 6;
+		let mut all_shards = ShardBatch::empty();
+		for (block_index, &(start, data_shards, parity_shards)) in blocks.iter().enumerate() {
+			let total_shards = data_shards + parity_shards;
+			let mut shard_buf = ShardBuf::new(total_shards, packet_size, prefix_size);
+			for index in 0..data_shards {
+				let offset = (start + index) * shard_size;
+				copy_header_and_data(
+					&mut shard_buf.shard_mut(index)[shard_offset..],
+					&header_bytes,
+					encoded_data,
+					offset,
+					shard_size.min(frame_len - offset),
+				);
+			}
+			if parity_shards > 0 {
+				let failed = |e| tracing::warn!("Failed to encode GF(2^16) parity: {e}");
+				let encoder = match self.gf16_encoder.as_mut() {
+					Some(encoder) => {
+						encoder.reset(data_shards, parity_shards, shard_size).map_err(failed)?;
+						encoder
+					},
+					None => self.gf16_encoder.insert(
+						reed_solomon_simd::ReedSolomonEncoder::new(data_shards, parity_shards, shard_size)
+							.map_err(failed)?,
+					),
+				};
+				for index in 0..data_shards {
+					encoder
+						.add_original_shard(&shard_buf.shard_mut(index)[shard_offset..])
+						.map_err(failed)?;
+				}
+				let result = encoder.encode().map_err(failed)?;
+				for (index, recovery) in result.recovery_iter().enumerate() {
+					shard_buf.shard_mut(data_shards + index)[shard_offset..].copy_from_slice(recovery);
+				}
+			}
+			for index in 0..total_shards {
+				let shard = shard_buf.shard_mut(index);
+				write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
+				let mut flags = RtpFlag::ContainsPicData as u8;
+				if index == 0 {
+					flags |= RtpFlag::StartOfFrame as u8;
+				}
+				if index + 1 == data_shards {
+					flags |= RtpFlag::EndOfFrame as u8;
+				}
+				write_nv_video_packet(
+					&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+					*sequence_number << 8,
+					frame_number,
+					flags,
+					MULTI_FEC_FLAGS | gf16::MULTI_FEC_FLAG,
+					((block_index.min(3) as u8) << 4) | last_block_index,
+					u32::from(fec_percentage) << 4,
+				);
+				let block = gf16::BlockHeader {
+					shard_index: index as u16,
+					data_shards: data_shards as u16,
+					parity_shards: parity_shards as u16,
+					block_index: block_index as u8,
+					block_count: block_count as u8,
+				};
+				shard[PAYLOAD_OFFSET..shard_offset].copy_from_slice(&block.encode());
+				*sequence_number += 1;
+			}
+			self.encrypt(&mut shard_buf, total_shards, frame_number)?;
+			all_shards.extend(shard_buf.into_batch());
+		}
+		Ok(all_shards)
+	}
+
+	/// Encrypts each of the `count` shards of `shard_buf` in place, if video encryption is on.
+	fn encrypt(&mut self, shard_buf: &mut ShardBuf, count: usize, frame_number: u32) -> Result<(), ()> {
+		let Some(cipher) = &self.cipher else {
+			return Ok(());
+		};
+		for shard_index in 0..count {
+			// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
+			let mut iv = [0u8; 12];
+			iv[..8].copy_from_slice(&self.gcm_iv_counter.to_le_bytes());
+			iv[11] = b'V';
+			self.gcm_iv_counter += 1;
+
+			let nonce = Nonce::from_slice(&iv);
+
+			// Encrypt the shard data in-place, returning a detached 16-byte tag.
+			let shard_data = shard_buf.shard_mut(shard_index);
+			let tag = cipher
+				.encrypt_in_place_detached(nonce, b"", shard_data)
+				.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
+
+			// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
+			let prefix = shard_buf.prefix_mut(shard_index);
+			prefix[..12].copy_from_slice(&iv);
+			prefix[12..16].copy_from_slice(&frame_number.to_le_bytes());
+			prefix[16..32].copy_from_slice(&tag);
+		}
+		Ok(())
 	}
 
 	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {

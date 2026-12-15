@@ -699,6 +699,7 @@ impl SessionManager {
 			// The browser frames PyroWave itself.
 			pyrowave_records: false,
 			capture_timing: false,
+			fec_gf16: false,
 			chroma_sampling_type: if request.yuv444 && video_format == VideoFormat::PyroWave {
 				VideoChromaSampling::Yuv444
 			} else {

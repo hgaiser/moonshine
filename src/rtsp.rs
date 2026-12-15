@@ -476,6 +476,11 @@ impl RtspServer {
 		let pyrowave_records = video_format == VideoFormat::PyroWave && pyrowave_features & 1 != 0;
 		let capture_timing: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-video.captureTiming").unwrap_or(0);
 		let capture_timing = capture_timing == 1;
+		let fec_gf16: u32 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].fecGf16").unwrap_or(0);
+		let fec_gf16 = fec_gf16 == 1;
+		if fec_gf16 {
+			tracing::info!("Client asks for GF(2^16) video FEC.");
+		}
 
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
@@ -542,6 +547,7 @@ impl RtspServer {
 			hlg,
 			pyrowave_records,
 			capture_timing,
+			fec_gf16,
 			chroma_sampling_type,
 			max_reference_frames,
 			full_range,

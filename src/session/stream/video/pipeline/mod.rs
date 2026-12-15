@@ -26,6 +26,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
 use crate::session::stream::control::capture_timing;
+use crate::session::stream::video::gf16;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
 use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{
@@ -503,7 +504,8 @@ async fn run_packet_consumer(
 				.capture_timing
 				.then(|| capture_timing::host_micros(frame_context.created_at));
 			let header = 8 + if capture_time.is_some() { 8 } else { 0 };
-			let records = (ctx.pyrowave_records && ctx.video_format == VideoFormat::PyroWave)
+			// GF(2^16) FEC rebuilds whole frames, so records are not needed with it.
+			let records = (ctx.pyrowave_records && !ctx.fec_gf16 && ctx.video_format == VideoFormat::PyroWave)
 				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE, header))
 				.flatten();
 			if let Some(records) = &records {
@@ -512,18 +514,33 @@ async fn run_packet_consumer(
 			if let Some(time) = capture_time {
 				packet.data.splice(0..0, time.to_le_bytes());
 			}
-			match packetizer.packetize(
-				&packet.data,
-				frame_type,
-				ctx.packet_size,
-				ctx.minimum_fec_packets,
-				config.fec_percentage,
-				frame_number,
-				&mut sequence_number,
-				rtp_timestamp,
-				latency_100us,
-				records.as_ref().map(|records| records.record_starts.as_slice()),
-			) {
+			let shards = if ctx.fec_gf16 {
+				packetizer.packetize_gf16(
+					&packet.data,
+					frame_type,
+					ctx.packet_size,
+					ctx.minimum_fec_packets,
+					config.fec_percentage,
+					frame_number,
+					&mut sequence_number,
+					rtp_timestamp,
+					latency_100us,
+				)
+			} else {
+				packetizer.packetize(
+					&packet.data,
+					frame_type,
+					ctx.packet_size,
+					ctx.minimum_fec_packets,
+					config.fec_percentage,
+					frame_number,
+					&mut sequence_number,
+					rtp_timestamp,
+					latency_100us,
+					records.as_ref().map(|records| records.record_starts.as_slice()),
+				)
+			};
+			match shards {
 				Ok(shards) => BatchPayload::Shards(shards),
 				// Drop just this frame rather than tearing down the session: the
 				// client sees a gap (the frame number was already consumed) and
@@ -980,8 +997,11 @@ impl VideoPipelineInner {
 			color,
 		);
 		// A native client takes at most as many packets per frame as its FEC blocks hold.
-		if ctx.pyrowave_records {
-			let capture_time = if ctx.capture_timing { 8 } else { 0 };
+		let capture_time = if ctx.capture_timing { 8 } else { 0 };
+		if ctx.fec_gf16 {
+			let capacity = gf16::frame_capacity(ctx.packet_size - NV_VIDEO_PACKET_SIZE);
+			stream.limit_frame_bytes(capacity.saturating_sub(8 + capture_time));
+		} else if ctx.pyrowave_records {
 			stream.limit_frame_bytes(
 				packetizer::frame_capacity(ctx.packet_size, self.config.fec_percentage).saturating_sub(capture_time),
 			);
