@@ -481,6 +481,9 @@ pub struct VideoStreamContext {
 	/// Dynamic range of the video stream.
 	pub dynamic_range: VideoDynamicRange,
 
+	/// Whether HDR is HLG rather than PQ (Nightjar's `x-rl-video[0].hdrFormat`).
+	pub hlg: bool,
+
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,
 

@@ -98,36 +98,44 @@ fn range(full_range: bool) -> ColorRange {
 	}
 }
 
+/// The HDR stream colour of a session: HDR10, or HLG for a client that picked it.
+fn hdr_color(range: ColorRange, hlg: bool) -> StreamColor {
+	match hlg {
+		true => StreamColor::Hlg { range },
+		false => StreamColor::Hdr10 { range },
+	}
+}
+
 /// What a session's frames hold and what its stream says, before any frame
-/// says otherwise: sRGB as BT.709, or PQ as HDR10.
-fn session_colors(dynamic_range: VideoDynamicRange, full_range: bool) -> (ColorSpec, StreamColor) {
+/// says otherwise: sRGB as BT.709, or PQ as HDR10 (or HLG).
+fn session_colors(dynamic_range: VideoDynamicRange, hlg: bool, full_range: bool) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match dynamic_range {
 		VideoDynamicRange::Sdr => (ColorSpec::Srgb, StreamColor::Sdr { range }),
-		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, StreamColor::Hdr10 { range }),
+		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, hdr_color(range, hlg)),
 	}
 }
 
 /// What an HDR session's frame holds, and what the stream becomes for it: SDR
-/// frames stay BT.709, HDR frames become BT.2020+PQ.
-fn frame_colors(frame: FrameColorSpace, full_range: bool) -> (ColorSpec, StreamColor) {
+/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG).
+fn frame_colors(frame: FrameColorSpace, hlg: bool, full_range: bool) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match frame {
 		FrameColorSpace::Srgb => (ColorSpec::Srgb, StreamColor::Sdr { range }),
-		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, StreamColor::Hdr10 { range }),
-		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, StreamColor::Hdr10 { range }),
+		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, hlg)),
+		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, hlg)),
 	}
 }
 
-/// Whether the encoder currently writes an HDR10 stream.
+/// Whether the encoder currently writes an HDR stream.
 fn is_hdr(encoder: &StreamEncoder) -> bool {
-	matches!(encoder.color(), StreamColor::Hdr10 { .. })
+	matches!(encoder.color(), StreamColor::Hdr10 { .. } | StreamColor::Hlg { .. })
 }
 
 /// Whether the consumer puts HDR metadata in the encoder's key frames: a video codec's, while it
-/// writes HDR10. A PyroWave frame header has no place for it.
+/// writes HDR10. A PyroWave frame header has no place for it, and HLG carries none.
 fn injects_hdr(encoder: &StreamEncoder) -> bool {
-	matches!(encoder, StreamEncoder::Video(_)) && is_hdr(encoder)
+	matches!(encoder, StreamEncoder::Video(_)) && matches!(encoder.color(), StreamColor::Hdr10 { .. })
 }
 
 /// Whether an invalidation request for the lost display orders `first..=last`
@@ -880,7 +888,7 @@ impl VideoPipelineInner {
 		// The stream's colour, and the RGB frames the compositor hands over. The
 		// frames' real format and colour space are only known per frame; the
 		// encoding loop reconfigures the encoder to them as they arrive.
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range);
 
 		// Create encode configuration.
 		let config = match codec {
@@ -941,7 +949,7 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv420 => PyroWaveChroma::Yuv420,
 			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
 		};
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range);
 		let stream = PyroWaveStream::new(
 			context.clone(),
 			shape.width,
@@ -1392,8 +1400,8 @@ impl VideoPipelineInner {
 				// 203 nits).
 				let content = color_space(&frame.info.colour);
 				let (frame_source, stream_color) = match ctx.dynamic_range {
-					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.full_range),
-					VideoDynamicRange::Hdr => frame_colors(content, ctx.full_range),
+					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range),
+					VideoDynamicRange::Hdr => frame_colors(content, ctx.hlg, ctx.full_range),
 				};
 				let was_hdr = is_hdr(&encoder);
 				encoder

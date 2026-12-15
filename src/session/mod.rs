@@ -451,6 +451,7 @@ impl ActiveSession {
 					running.dynamic_range, video.dynamic_range
 				)
 			}),
+			(running.hlg != video.hlg).then(|| format!("HLG {} (asked: {})", running.hlg, video.hlg)),
 			(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
 				format!(
 					"chroma {:?} (asked: {:?})",
