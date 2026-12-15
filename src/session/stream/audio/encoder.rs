@@ -19,6 +19,15 @@ const NR_PARITY_SHARDS: usize = 2;
 const NR_TOTAL_SHARDS: usize = NR_DATA_SHARDS + NR_PARITY_SHARDS;
 const MAX_SHARD_SIZE: usize = 2048_usize.div_ceil(16) * 16;
 
+/// The largest audio datagram clients read (moonlight-common-c and Nightjar both read 1400 bytes).
+const MAX_DATAGRAM_SIZE: usize = 1400;
+
+/// The largest Opus packet whose datagrams stay within [`MAX_DATAGRAM_SIZE`]: a parity datagram
+/// adds the RTP and FEC headers, and AES-CBC pads to whole blocks with at least one byte. Only
+/// a layout whose bitrate is too high for 5 ms packets reaches it, and none of ours is.
+pub(super) const MAX_OPUS_PACKET_SIZE: usize =
+	(MAX_DATAGRAM_SIZE - std::mem::size_of::<RtpHeader>() - std::mem::size_of::<AudioFecHeader>()) / 16 * 16 - 1;
+
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
 /// packet duration (in milliseconds) for each successive RTP sequence number.
 /// Using a 90 kHz clock here makes packets in the same FEC block disagree on
@@ -182,9 +191,8 @@ impl AudioEncoderInner {
 		let mut base_sequence_number = 0u16;
 		let mut base_timestamp = 0u32;
 
-		// A buffer for an audio sample after it has been encoded.
-		// TODO: Decide the correct size for this buffer.
-		let mut encoded_audio = vec![0u8; 1400];
+		// A buffer for an audio sample after it has been encoded; its size caps the packet.
+		let mut encoded_audio = vec![0u8; MAX_OPUS_PACKET_SIZE];
 
 		// Pre-seed the recycling pipeline with empty frames.
 		for _ in 0..3 {

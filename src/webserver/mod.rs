@@ -990,6 +990,7 @@ impl Webserver {
 			AudioChannels::Stereo => "stereo",
 			AudioChannels::Surround51 => "5.1",
 			AudioChannels::Surround71 => "7.1",
+			AudioChannels::Surround714 => "7.1.4",
 		};
 		// The running encoders stay as they are, so a client that wants another audio layout or
 		// dynamic range could not decode the stream. (A browser can start a session that differs

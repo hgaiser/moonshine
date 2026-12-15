@@ -95,6 +95,8 @@ pub enum AudioChannels {
 	Stereo = 2,
 	Surround51 = 6,
 	Surround71 = 8,
+	/// 7.1 with four height speakers, for clients that list it.
+	Surround714 = 12,
 }
 
 /// The client asked for a channel count the sink does not support.
@@ -117,6 +119,7 @@ impl TryFrom<u8> for AudioChannels {
 			2 => Ok(Self::Stereo),
 			6 => Ok(Self::Surround51),
 			8 => Ok(Self::Surround71),
+			12 => Ok(Self::Surround714),
 			_ => Err(AudioChannelError(val)),
 		}
 	}
@@ -152,6 +155,20 @@ impl AudioChannels {
 				pulse::ChannelPosition::SideLeft,
 				pulse::ChannelPosition::SideRight,
 			]),
+			AudioChannels::Surround714 => pulse::ChannelMap::new([
+				pulse::ChannelPosition::FrontLeft,
+				pulse::ChannelPosition::FrontRight,
+				pulse::ChannelPosition::FrontCenter,
+				pulse::ChannelPosition::Lfe,
+				pulse::ChannelPosition::RearLeft,
+				pulse::ChannelPosition::RearRight,
+				pulse::ChannelPosition::SideLeft,
+				pulse::ChannelPosition::SideRight,
+				pulse::ChannelPosition::TopFrontLeft,
+				pulse::ChannelPosition::TopFrontRight,
+				pulse::ChannelPosition::TopRearLeft,
+				pulse::ChannelPosition::TopRearRight,
+			]),
 			AudioChannels::Stereo => pulse::ChannelMap::stereo(),
 		}
 	}
@@ -162,6 +179,9 @@ impl AudioChannels {
 			AudioChannels::Surround71 => {
 				c"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right"
 			},
+			AudioChannels::Surround714 => {
+				c"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right,top-front-left,top-front-right,top-rear-left,top-rear-right"
+			},
 			AudioChannels::Stereo => c"front-left,front-right",
 		}
 	}
@@ -170,6 +190,7 @@ impl AudioChannels {
 		match self {
 			AudioChannels::Surround51 => c"Surround 5.1 Output",
 			AudioChannels::Surround71 => c"Surround 7.1 Output",
+			AudioChannels::Surround714 => c"Surround 7.1.4 Output",
 			AudioChannels::Stereo => c"Stereo Output",
 		}
 	}
@@ -178,6 +199,7 @@ impl AudioChannels {
 		match self {
 			AudioChannels::Surround51 => c"6",
 			AudioChannels::Surround71 => c"8",
+			AudioChannels::Surround714 => c"12",
 			AudioChannels::Stereo => c"2",
 		}
 	}
@@ -221,7 +243,7 @@ pub struct OpusStreamConfig {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
-	pub mapping: [u8; 8],
+	pub mapping: [u8; 12],
 	pub bitrate: u32,
 }
 
@@ -230,7 +252,7 @@ pub(crate) const OPUS_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 96_000,
 };
 
@@ -238,7 +260,7 @@ pub(crate) const OPUS_HIGH_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 512_000,
 };
 
@@ -246,7 +268,7 @@ pub(crate) const OPUS_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 4,
 	coupled_streams: 2,
-	mapping: [0, 1, 4, 5, 2, 3, 0, 0],
+	mapping: [0, 1, 4, 5, 2, 3, 0, 0, 0, 0, 0, 0],
 	bitrate: 256_000,
 };
 
@@ -254,7 +276,7 @@ pub(crate) const OPUS_HIGH_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 6,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 0, 0],
+	mapping: [0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0],
 	bitrate: 1_536_000,
 };
 
@@ -262,7 +284,7 @@ pub(crate) const OPUS_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 5,
 	coupled_streams: 3,
-	mapping: [0, 1, 4, 5, 6, 7, 2, 3],
+	mapping: [0, 1, 4, 5, 6, 7, 2, 3, 0, 0, 0, 0],
 	bitrate: 450_000,
 };
 
@@ -270,9 +292,39 @@ pub(crate) const OPUS_HIGH_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 8,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 6, 7],
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0],
 	bitrate: 2_048_000,
 };
+
+/// 7.1.4: front, center and LFE, rear and side pairs coupled, the four heights mono.
+pub(crate) const OPUS_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 8,
+	coupled_streams: 4,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 600_000,
+};
+
+/// 7.1.4 at high quality: a mono stream per channel, at 176 kb/s each. More does not fit: a 5 ms
+/// packet must stay within the encoder's packet limit, and at a constant bitrate the encoder
+/// fills the first streams and starves the last ones when it does not.
+pub(crate) const OPUS_HIGH_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 12,
+	coupled_streams: 0,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 2_112_000,
+};
+
+impl OpusStreamConfig {
+	/// The configuration as `channels,streams,coupled,mapping...`, the comma form that also
+	/// carries channel numbers above 9.
+	pub(crate) fn comma_params(&self) -> String {
+		let mut values = vec![self.channels as u8, self.streams, self.coupled_streams];
+		values.extend_from_slice(&self.mapping[..self.channels as usize]);
+		values.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+	}
+}
 
 /// All standard configurations, ordered for RTSP DESCRIBE emission.
 pub(crate) const ALL_AUDIO_CONFIGS: [&OpusStreamConfig; 6] = [
@@ -312,6 +364,8 @@ impl AudioConfig {
 			(AudioChannels::Surround51, true) => OPUS_HIGH_SURROUND51,
 			(AudioChannels::Surround71, false) => OPUS_SURROUND71,
 			(AudioChannels::Surround71, true) => OPUS_HIGH_SURROUND71,
+			(AudioChannels::Surround714, false) => OPUS_SURROUND714,
+			(AudioChannels::Surround714, true) => OPUS_HIGH_SURROUND714,
 			(_, false) => OPUS_STEREO,
 			(_, true) => OPUS_HIGH_STEREO,
 		};
@@ -526,6 +580,29 @@ fn spawn_handle_audio_packets(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn surround_714_is_described_in_the_comma_form() {
+		assert_eq!(OPUS_SURROUND714.comma_params(), "12,8,4,0,1,2,3,4,5,6,7,8,9,10,11");
+		assert_eq!(
+			OPUS_HIGH_SURROUND714.comma_params(),
+			"12,12,0,0,1,2,3,4,5,6,7,8,9,10,11"
+		);
+		assert_eq!(AudioChannels::try_from(12), Ok(AudioChannels::Surround714));
+		assert_eq!(AudioChannels::Surround714.map().num_channels(), 12);
+	}
+
+	#[test]
+	fn every_layout_fits_a_packet() {
+		// The shortest packets Moonlight asks for are 5 ms. A stream adds up to 2 bytes of framing.
+		for config in ALL_AUDIO_CONFIGS
+			.into_iter()
+			.chain([&OPUS_SURROUND714, &OPUS_HIGH_SURROUND714])
+		{
+			let bytes = config.bitrate as usize * 5 / 8000 + 2 * config.streams as usize;
+			assert!(bytes <= encoder::MAX_OPUS_PACKET_SIZE, "{config:?} needs {bytes} bytes");
+		}
+	}
 
 	/// Writes surround test packets for a browser channel-order check: for each surround
 	/// configuration and each input channel (in the sink's order), Opus packets with a tone in that

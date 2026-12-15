@@ -18,6 +18,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoDynamicRange;
@@ -203,6 +204,17 @@ impl RtspServer {
 				params.push_str(&format!("{}", m));
 			}
 			result.push_str(&format!("a=fmtp:97 surround-params={}\n", params));
+		}
+
+		// 7.1.4, which the digit form cannot carry: Nightjar's attributes, then the comma form of
+		// `surround-params` that other 7.1.4 clients read. Stock clients look for `6` or `8` only.
+		result.push_str(&format!("a=x-rl-audio.layout714:{}\n", OPUS_SURROUND714.comma_params()));
+		result.push_str(&format!(
+			"a=x-rl-audio.layout714Hq:{}\n",
+			OPUS_HIGH_SURROUND714.comma_params()
+		));
+		for config in [OPUS_SURROUND714, OPUS_HIGH_SURROUND714] {
+			result.push_str(&format!("a=fmtp:97 surround-params={}\n", config.comma_params()));
 		}
 
 		result.push_str(&crate::extensions::describe_lines(extensions));
