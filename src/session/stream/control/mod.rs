@@ -22,6 +22,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
+pub(crate) mod capture_timing;
 pub(crate) mod clipboard;
 pub(crate) mod cursor;
 pub(crate) mod extension;
@@ -307,6 +308,8 @@ fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Ve
 pub(crate) struct ControlStreamContext {
 	pub keys_rx: SessionKeysReceiver,
 	pub hdr: bool,
+	/// The client asked for capture times, so it sends capture clock probes.
+	pub capture_timing: bool,
 }
 
 impl ControlStreamContext {
@@ -316,10 +319,11 @@ impl ControlStreamContext {
 	/// `hdr_effective` may differ from `ctx.hdr` when the client requested HDR but
 	/// the GPU does not support an HDR-capable DMA-BUF format (compositor falls back
 	/// to SDR and reports `hdr = false` in `CompositorReady`).
-	pub fn new(ctx: &SessionContext, hdr_effective: bool) -> Self {
+	pub fn new(ctx: &SessionContext, hdr_effective: bool, capture_timing: bool) -> Self {
 		Self {
 			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
 			hdr: hdr_effective,
+			capture_timing,
 		}
 	}
 }
@@ -595,6 +599,8 @@ async fn run_control_loop(
 	// Moves the session when the client's address changes.
 	let mut roaming = roaming::Roaming::new();
 	let mut send_hdr_mode = false;
+	// The answer to a capture clock probe, sent after the event is handled.
+	let mut clock_reply = None;
 	let mut audio_triggered = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
@@ -795,6 +801,12 @@ async fn run_control_loop(
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
 					},
+					ControlMessage::Extension {
+						kind: capture_timing::CLOCK_REQUEST_MESSAGE,
+						body,
+					} if context.capture_timing => {
+						clock_reply = capture_timing::clock_reply(body, std::time::Instant::now());
+					},
 					ControlMessage::Extension { kind, body } => {
 						extensions.handle(kind, body);
 					},
@@ -805,6 +817,27 @@ async fn run_control_loop(
 			},
 			Ok(None) => (),
 			Err(_) => break,
+		}
+
+		if let Some(reply) = clock_reply.take()
+			&& let Some(peer_id) = connected_peer
+		{
+			let payload = FeedbackCommand::Extension {
+				kind: capture_timing::CLOCK_REPLY_MESSAGE,
+				body: reply.to_vec(),
+			}
+			.as_packet();
+			let key = context.keys_rx.borrow().remote_input_key.clone();
+			send_to_peer_as(
+				&mut host,
+				peer_id,
+				&key,
+				sequence_number,
+				&payload,
+				"capture clock",
+				PacketMode::Unsequenced,
+			);
+			sequence_number += 1;
 		}
 
 		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.

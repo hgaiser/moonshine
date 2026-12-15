@@ -25,6 +25,7 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
+use crate::session::stream::control::capture_timing;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
 use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{
@@ -497,11 +498,19 @@ async fn run_packet_consumer(
 			})
 		} else {
 			// Record framing lets a native client show a PyroWave frame that lost packets.
+			// The capture time goes in front of the frame, after the frame header.
+			let capture_time = ctx
+				.capture_timing
+				.then(|| capture_timing::host_micros(frame_context.created_at));
+			let header = 8 + if capture_time.is_some() { 8 } else { 0 };
 			let records = (ctx.pyrowave_records && ctx.video_format == VideoFormat::PyroWave)
-				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE))
+				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE, header))
 				.flatten();
 			if let Some(records) = &records {
 				packet.data.clone_from(&records.data);
+			}
+			if let Some(time) = capture_time {
+				packet.data.splice(0..0, time.to_le_bytes());
 			}
 			match packetizer.packetize(
 				&packet.data,
@@ -972,7 +981,10 @@ impl VideoPipelineInner {
 		);
 		// A native client takes at most as many packets per frame as its FEC blocks hold.
 		if ctx.pyrowave_records {
-			stream.limit_frame_bytes(packetizer::frame_capacity(ctx.packet_size, self.config.fec_percentage));
+			let capture_time = if ctx.capture_timing { 8 } else { 0 };
+			stream.limit_frame_bytes(
+				packetizer::frame_capacity(ctx.packet_size, self.config.fec_percentage).saturating_sub(capture_time),
+			);
 		}
 		Ok(StreamEncoder::PyroWave(stream))
 	}

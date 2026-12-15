@@ -787,6 +787,7 @@ async fn run_benchmark(
 		},
 		hlg: false,
 		pyrowave_records: false,
+		capture_timing: false,
 		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
 		full_range: false,
