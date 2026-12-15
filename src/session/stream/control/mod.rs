@@ -23,6 +23,7 @@ use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
 pub(crate) mod clipboard;
+pub(crate) mod cursor;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
@@ -481,14 +482,57 @@ fn send_to_peer(
 	payload: &[u8],
 	label: &str,
 ) {
+	send_to_peer_as(
+		host,
+		peer_id,
+		key,
+		sequence_number,
+		payload,
+		label,
+		PacketMode::ReliableSequenced,
+	);
+}
+
+/// Like [`send_to_peer`], in the given mode.
+fn send_to_peer_as(
+	host: &mut Host,
+	peer_id: tokio_enet::PeerId,
+	key: &[u8],
+	sequence_number: u32,
+	payload: &[u8],
+	label: &str,
+	mode: PacketMode,
+) {
 	if let Ok(packet) = encode_control(key, sequence_number, payload)
 		&& let Some(peer) = host.peer_mut(peer_id)
 		&& peer.state() == PeerState::Connected
 	{
 		let _ = peer
-			.send(0, Packet::new(packet.as_slice(), PacketMode::ReliableSequenced))
+			.send(0, Packet::new(packet.as_slice(), mode))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
 	}
+}
+
+/// Send a cursor message, then advance `sequence_number`.
+fn send_cursor(
+	host: &mut Host,
+	peer_id: tokio_enet::PeerId,
+	key: &[u8],
+	sequence_number: &mut u32,
+	message: &cursor::Message,
+) {
+	let payload = FeedbackCommand::Extension {
+		kind: message.kind,
+		body: message.body.clone(),
+	}
+	.as_packet();
+	let mode = if message.reliable {
+		PacketMode::ReliableSequenced
+	} else {
+		PacketMode::Unsequenced
+	};
+	send_to_peer_as(host, peer_id, key, *sequence_number, &payload, "cursor", mode);
+	*sequence_number += 1;
 }
 
 /// Build and send an HDR mode control message, then advance `sequence_number`.
@@ -541,6 +585,8 @@ async fn run_control_loop(
 	);
 	// What the session's apps copy, for clipboard sync.
 	let mut copies = input_handler.compositor().copies();
+	// The cursor, for a client that draws it.
+	let mut cursor_updates = input_handler.compositor().cursor_updates();
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -589,6 +635,42 @@ async fn run_control_loop(
 			}
 		}
 
+		// The cursor's changes, for a client that draws it. Only the newest position goes.
+		let mut position = None;
+		loop {
+			let update = match cursor_updates.try_recv() {
+				Ok(update) => update,
+				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+					// Changes were lost: ask for the whole state again.
+					if extensions.cursor_active() {
+						input_handler.compositor().set_cursor_separate(true);
+					}
+					continue;
+				},
+				Err(_) => break,
+			};
+			if matches!(update, ferriscope::CursorUpdate::Position { .. }) {
+				position = Some(update);
+				continue;
+			}
+			// A position before a change of look goes first.
+			for update in position.take().into_iter().chain([update]) {
+				if let Some(peer_id) = connected_peer
+					&& let Some(message) = extensions.cursor(&update)
+				{
+					let key = context.keys_rx.borrow().remote_input_key.clone();
+					send_cursor(&mut host, peer_id, &key, &mut sequence_number, &message);
+				}
+			}
+		}
+		if let Some(update) = position
+			&& let Some(peer_id) = connected_peer
+			&& let Some(message) = extensions.cursor(&update)
+		{
+			let key = context.keys_rx.borrow().remote_input_key.clone();
+			send_cursor(&mut host, peer_id, &key, &mut sequence_number, &message);
+		}
+
 		// Send the feedback messages that are waiting. Without a client they are dropped.
 		while let Ok(command) = feedback_rx.try_recv() {
 			let Some(peer_id) = connected_peer else {
@@ -612,6 +694,7 @@ async fn run_control_loop(
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				if connected_peer == Some(peer_id) {
 					connected_peer = None;
+					extensions.client_left();
 				}
 			},
 			Ok(Some(Event::Intercepted { address, data })) => {
@@ -747,6 +830,7 @@ async fn run_control_loop(
 		}
 	}
 
+	extensions.client_left();
 	tracing::debug!("Control stream stopped.");
 
 	// Notify the client of graceful termination before closing the connection.

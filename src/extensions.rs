@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
+use crate::session::stream::control::cursor::{CURSOR_POSITION_MESSAGE, CURSOR_REQUEST_MESSAGE, CURSOR_SHAPE_VERSION};
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
@@ -39,7 +40,12 @@ impl LaunchExtensions {
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
-const CONTROL_IDS: &[u16] = &[RECONFIGURE_MESSAGE, TRANSPORT_FEEDBACK_MESSAGE];
+const CONTROL_IDS: &[u16] = &[
+	RECONFIGURE_MESSAGE,
+	TRANSPORT_FEEDBACK_MESSAGE,
+	CURSOR_REQUEST_MESSAGE,
+	CURSOR_POSITION_MESSAGE,
+];
 
 /// The control message types the host accepts for a session launched with `launch`.
 pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
@@ -99,7 +105,8 @@ pub fn serverinfo_fields() -> String {
 		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
 		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
 		 <AudioLayouts>15</AudioLayouts>\
-		 <HdrFormats>{HDR_FORMATS}</HdrFormats>"
+		 <HdrFormats>{HDR_FORMATS}</HdrFormats>\
+		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>"
 	)
 }
 
@@ -111,7 +118,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x5540,0x5542\n"
 		);
 	}
 
@@ -122,7 +129,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x553C\n"
 		);
 	}
 

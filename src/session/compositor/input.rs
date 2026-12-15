@@ -9,7 +9,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ferriscope::{ClipboardData, ClipboardReceiver, ClipboardSender, DisplayMode, InputEvent, InputSender, ModeSender};
+use ferriscope::{
+	ClipboardData, ClipboardReceiver, ClipboardSender, CursorControl, CursorReceiver, CursorUpdate, DisplayMode,
+	InputEvent, InputSender, ModeSender,
+};
 use tokio::sync::broadcast;
 
 /// The compositor's seat and output mode, connected once the compositor has launched.
@@ -22,6 +25,9 @@ pub(crate) struct CompositorInput {
 	clipboard: Arc<OnceLock<ClipboardSender>>,
 	/// What the session's apps copy.
 	copies: broadcast::Sender<ClipboardData>,
+	cursor: Arc<OnceLock<CursorControl>>,
+	/// The cursor's changes while it is apart from the frames.
+	cursor_updates: broadcast::Sender<CursorUpdate>,
 	/// The compositor output size, which absolute and touch input map onto: the width in the
 	/// high 32 bits, the height in the low.
 	size: Arc<AtomicU64>,
@@ -34,21 +40,30 @@ impl CompositorInput {
 			mode: Arc::default(),
 			clipboard: Arc::default(),
 			copies: broadcast::channel(4).0,
+			cursor: Arc::default(),
+			cursor_updates: broadcast::channel(256).0,
 			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
 
-	/// Connect the launched compositor's seat, output and clipboard.
+	/// Connect the launched compositor's seat, output, clipboard and cursor.
 	pub(super) fn connect(
 		&self,
 		sender: InputSender,
 		mode: ModeSender,
-		clipboard: ClipboardSender,
-		copies: ClipboardReceiver,
+		(clipboard, copies): (ClipboardSender, ClipboardReceiver),
+		(cursor, cursor_updates): (CursorControl, CursorReceiver),
 	) {
 		let _ = self.sender.set(sender);
 		let _ = self.mode.set(mode);
 		let _ = self.clipboard.set(clipboard);
+		let _ = self.cursor.set(cursor);
+		let updates = self.cursor_updates.clone();
+		let _ = std::thread::Builder::new().name("cursor".to_string()).spawn(move || {
+			while let Some(update) = cursor_updates.recv() {
+				let _ = updates.send(update);
+			}
+		});
 		// The apps' copies, for whoever listens; this ends with the compositor.
 		let broadcast = self.copies.clone();
 		let _ = std::thread::Builder::new()
@@ -65,6 +80,19 @@ impl CompositorInput {
 		if let Some(clipboard) = self.clipboard.get() {
 			let _ = clipboard.set(data);
 		}
+	}
+
+	/// Take the cursor out of the frames and report it (`true`, which also reports the whole
+	/// state again), or put it back in the frames (`false`).
+	pub(crate) fn set_cursor_separate(&self, separate: bool) {
+		if let Some(cursor) = self.cursor.get() {
+			let _ = cursor.set_separate(separate);
+		}
+	}
+
+	/// The cursor's changes from now on, while it is apart from the frames.
+	pub(crate) fn cursor_updates(&self) -> broadcast::Receiver<CursorUpdate> {
+		self.cursor_updates.subscribe()
 	}
 
 	/// What the session's apps copy from now on.
