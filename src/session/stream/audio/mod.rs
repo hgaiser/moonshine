@@ -19,7 +19,10 @@ use crate::session::stream::{StartSignal, StartWaiter};
 use self::encoder::AudioEncoder;
 use self::microphone::Microphone;
 pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
+pub(crate) use self::pcm::AudioCodec;
 use self::pulse_server::PulseServer;
+pub(crate) use self::redundancy::PathLoss;
+use self::redundancy::Repeater;
 
 /// Where the audio stream sends its packets.
 #[derive(Clone, Debug, Default)]
@@ -57,7 +60,7 @@ impl AudioHandle {
 /// Size of the RTP header in front of each audio packet.
 const RTP_HEADER_SIZE: usize = 12;
 
-/// The RTP payload type of Opus data packets; FEC packets have another type.
+/// The RTP payload type of Opus (and PCM) data packets; FEC packets have another type.
 const OPUS_PAYLOAD_TYPE: u8 = 97;
 
 mod buffer;
@@ -65,8 +68,10 @@ mod encoder;
 mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
+pub(crate) mod pcm;
 mod pulse_server;
 mod record;
+mod redundancy;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -528,6 +533,40 @@ pub struct AudioStreamContext {
 	pub encrypt_audio: bool,
 	/// Whether the client's microphone packets use single PKCS#7 framing (`x-rl-mic.framing:1`).
 	pub microphone_single_framing: bool,
+	/// The codec the client picked (`x-rl-audio.codec`).
+	pub codec: AudioCodec,
+	/// Repeat audio packets while the client reports loss (`x-rl-audio.redundancy:1`, when the
+	/// repeats fit in the client's bitrate).
+	pub redundancy: bool,
+}
+
+impl AudioStreamContext {
+	/// The audio in each packet, in microseconds.
+	pub fn packet_us(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => match self.packet_duration_ms {
+				5 | 10 => self.packet_duration_ms * 1000,
+				_ => 1_000_000 / pulse_server::DEFAULT_CLOCK_RATE_HZ,
+			},
+			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
+		}
+	}
+
+	/// The bits per second of one copy of each audio data packet, on the wire.
+	pub fn data_wire_bps(&self) -> u64 {
+		let payload = match self.codec {
+			AudioCodec::Opus => {
+				(u64::from(self.audio_config.stream_config.bitrate) * u64::from(self.packet_us()) / 8_000_000) as usize
+			},
+			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
+		};
+		redundancy::wire_bps(payload, self.packet_us(), self.encrypt_audio)
+	}
+
+	/// Whether one more copy of each audio packet fits in the client's bitrate.
+	pub fn repeats_fit(&self, client_kbps: u32) -> bool {
+		redundancy::repeats_fit(self.data_wire_bps(), client_kbps)
+	}
 }
 
 pub(crate) struct AudioStream {
@@ -593,10 +632,13 @@ impl AudioStream {
 		})
 	}
 
+	/// `path_loss` holds the client's loss reports, which turn on repeated packets for a client
+	/// that takes them.
 	pub fn start(
 		self,
 		context: AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
+		path_loss: Arc<PathLoss>,
 	) -> Result<(StartSignal, AudioHandle), ()> {
 		log::stream_start(&context);
 
@@ -608,8 +650,9 @@ impl AudioStream {
 		// Gate for encoder and packet handler.
 		let start = StartSignal::new();
 
-		// Create packet channel and spawn handler — gated behind start.
-		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(10);
+		// Create packet channel and spawn handler — gated behind start. PCM in 1 ms packets makes
+		// about eight datagrams for each 5 ms of audio.
+		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(64);
 		let (sink_tx, sink_rx) = watch::channel(AudioSink::GameStream);
 		let (microphone, microphone_handle) = if self.microphone {
 			let (microphone, handle) = Microphone::new();
@@ -622,7 +665,19 @@ impl AudioStream {
 			plain: Arc::new(AtomicBool::new(false)),
 			microphone: microphone_handle,
 		};
-		spawn_handle_audio_packets(packet_rx, self.udp_socket, start.waiter(), self.stop.clone(), sink_rx);
+		let repeats = context.redundancy.then(|| {
+			let distance = redundancy::repeat_distance(context.packet_us());
+			tracing::info!("Audio packets go out twice, {distance} packet(s) apart, while the client reports loss.");
+			(Repeater::new(distance), path_loss)
+		});
+		spawn_handle_audio_packets(
+			packet_rx,
+			self.udp_socket,
+			start.waiter(),
+			self.stop.clone(),
+			sink_rx,
+			repeats,
+		);
 		if let (Some(socket), Some(microphone)) = (self.microphone_socket, handle.microphone.clone()) {
 			microphone_stream::spawn(
 				socket,
@@ -653,6 +708,7 @@ impl AudioStream {
 		AudioEncoder::spawn(
 			SINK_SAMPLE_RATE,
 			context.packet_duration_ms,
+			context.codec,
 			&context.audio_config.stream_config,
 			frame_rx,
 			frame_recycle_tx,
@@ -668,12 +724,14 @@ impl AudioStream {
 	}
 }
 
+/// `repeats`: repeat data packets while the client reports loss.
 fn spawn_handle_audio_packets(
 	mut packet_rx: mpsc::Receiver<Vec<u8>>,
 	socket: UdpSocket,
 	mut start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
 	sink: watch::Receiver<AudioSink>,
+	mut repeats: Option<(Repeater, Arc<PathLoss>)>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop).await {
@@ -701,10 +759,20 @@ fn spawn_handle_audio_packets(
 								if packet.len() > RTP_HEADER_SIZE && packet[1] & 0x7f == OPUS_PAYLOAD_TYPE {
 									let _ = browser.try_send(packet[RTP_HEADER_SIZE..].to_vec());
 								}
-							} else if let Some(client_address) = client_address
-								&& let Err(e) = socket.send_to(packet.as_slice(), client_address).await {
+							} else if let Some(client_address) = client_address {
+								if let Err(e) = socket.send_to(packet.as_slice(), client_address).await {
 									tracing::warn!("Failed to send packet to client: {e}");
 								}
+								// Parity packets are not repeated: a data packet is worth more.
+								if let Some((repeater, loss)) = repeats.as_mut()
+									&& packet.len() > RTP_HEADER_SIZE
+									&& packet[1] & 0x7f == OPUS_PAYLOAD_TYPE
+									&& let Some(repeat) = repeater.sent(packet, loss.recent(std::time::Instant::now()))
+									&& let Err(e) = socket.send_to(repeat.as_slice(), client_address).await
+								{
+									tracing::warn!("Failed to send a repeated packet to client: {e}");
+								}
+							}
 						},
 						_ => {
 							tracing::debug!("Audio packet channel closed.");
@@ -831,6 +899,7 @@ mod tests {
 			start.waiter(),
 			stop.clone(),
 			watch::channel(AudioSink::GameStream).1,
+			None,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();

@@ -167,6 +167,12 @@ impl Extensions {
 			return;
 		};
 		tracing::trace!("FEC report: {report:?}");
+		let shards = report.data_shards + report.parity_shards;
+		if shards > 0 {
+			self.video
+				.path_loss()
+				.report(f64::from(report.missing_shards) / f64::from(shards));
+		}
 		if !self.video.fec_auto() {
 			return;
 		}
@@ -281,6 +287,7 @@ impl Extensions {
 			.get_or_insert_with(|| CongestionController::new(ceiling));
 		let sample = controller.sample(&report, self.video.send_log(), now);
 		tracing::trace!("Path: {sample:?}");
+		self.video.path_loss().report(sample.loss);
 		if let Some(kbps) = controller.update(sample, now) {
 			tracing::info!(
 				"Arrival reports set the bitrate to {kbps} kb/s (loss {:.1}%, queue {:?}).",

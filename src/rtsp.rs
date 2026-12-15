@@ -20,6 +20,7 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::audio::microphone_stream;
+use crate::session::stream::audio::pcm;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 use crate::session::stream::cipher::{self, Cipher, SessionCiphers};
 use crate::session::stream::control::ControlStreamConfig;
@@ -597,6 +598,23 @@ impl RtspServer {
 		let audio_config =
 			AudioConfig::from_channels_with_surround_params(channels, channel_mask, high_quality, surround_params);
 
+		// The codec a Nightjar client picked from `x-rl-audio.codecs`, Opus otherwise.
+		let audio_attribute = |name: &str| get_optional_sdp_attribute::<String>(&sdp_session, name);
+		let audio_choice = match pcm::negotiate(
+			audio_attribute(pcm::CODEC_ATTRIBUTE).as_deref(),
+			audio_attribute(pcm::PCM_FORMAT_ATTRIBUTE).as_deref(),
+			audio_attribute(pcm::REDUNDANCY_ATTRIBUTE).as_deref(),
+		) {
+			Ok(choice) => choice,
+			Err(reason) => {
+				// The client does not wait for an answer to its choice: it would misread any other
+				// audio, so the stream does not start.
+				tracing::warn!("Refusing the stream: {reason}.");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
+		};
+		let audio_bitrate = audio_choice.codec.bitrate(&audio_config) as usize;
+
 		tracing::debug!(
 			"Audio config: {} channels, mask=0x{:x}, high_quality={}, config={:?}",
 			audio_config.channels,
@@ -607,19 +625,15 @@ impl RtspServer {
 
 		// Moonlight sends the bitrate the user picked so the host can fit the
 		// stream's FEC and other traffic inside it.
-		let video_bitrate = video_bitrate_within(
-			bitrate,
-			self.video_config.fec_percentage,
-			audio_config.stream_config.bitrate as usize,
-		);
+		let video_bitrate = video_bitrate_within(bitrate, self.video_config.fec_percentage, audio_bitrate);
 		tracing::info!(
 			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {bitrate_kbps} kb/s.",
 			video_bitrate / 1_000
 		);
 		video_stream_context.bitrate = video_bitrate;
-		video_stream_context.audio_bitrate = Some(audio_config.stream_config.bitrate as usize);
+		video_stream_context.audio_bitrate = Some(audio_bitrate);
 
-		let audio_stream_context = AudioStreamContext {
+		let mut audio_stream_context = AudioStreamContext {
 			packet_duration_ms: packet_duration,
 			qos: audio_qos_type != "0",
 			audio_config,
@@ -628,7 +642,18 @@ impl RtspServer {
 				&sdp_session,
 				microphone_stream::FRAMING_ATTRIBUTE,
 			) == Some(1),
+			codec: audio_choice.codec,
+			redundancy: false,
 		};
+		if audio_choice.redundancy {
+			audio_stream_context.redundancy = audio_stream_context.repeats_fit(bitrate_kbps as u32);
+			if !audio_stream_context.redundancy {
+				tracing::info!(
+					"The client takes repeated audio packets, but {} kb/s of repeats do not fit in its {bitrate_kbps} kb/s.",
+					audio_stream_context.data_wire_bps() / 1000
+				);
+			}
+		}
 
 		if self
 			.session_manager

@@ -809,6 +809,8 @@ async fn run_benchmark(
 		audio_config: AudioConfig::default(),
 		encrypt_audio: false,
 		microphone_single_framing: false,
+		codec: Default::default(),
+		redundancy: false,
 	};
 
 	tracing::info!("Setting stream contexts...");
