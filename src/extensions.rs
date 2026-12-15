@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
+use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
 
 /// What a client asked for at launch, beyond the stock parameters.
@@ -34,7 +35,7 @@ impl LaunchExtensions {
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
-const CONTROL_IDS: &[u16] = &[RECONFIGURE_MESSAGE];
+const CONTROL_IDS: &[u16] = &[RECONFIGURE_MESSAGE, TRANSPORT_FEEDBACK_MESSAGE];
 
 /// The control message types the host accepts for a session launched with `launch`.
 pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
@@ -76,7 +77,10 @@ mod tests {
 
 	#[test]
 	fn every_launch_lists_reconfigure() {
-		assert_eq!(describe_lines(&LaunchExtensions::default()), "a=x-rl-control:0x5532\n");
+		assert_eq!(
+			describe_lines(&LaunchExtensions::default()),
+			"a=x-rl-control:0x5532,0x5547\n"
+		);
 	}
 
 	#[test]
@@ -84,6 +88,6 @@ mod tests {
 		let mut params = HashMap::from([("rlRateChange".to_string(), "1".to_string())]);
 		let launch = LaunchExtensions::from_params(&mut params);
 		assert!(params.is_empty());
-		assert_eq!(describe_lines(&launch), "a=x-rl-control:0x5532,0x553C\n");
+		assert_eq!(describe_lines(&launch), "a=x-rl-control:0x5532,0x5547,0x553C\n");
 	}
 }

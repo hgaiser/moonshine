@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use super::FeedbackCommand;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
+use crate::session::stream::video::congestion::{ArrivalReport, CongestionController, TRANSPORT_FEEDBACK_MESSAGE};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
 
 /// Control message type of a change of the stream's size and frame rate.
@@ -51,6 +52,8 @@ pub(crate) struct Extensions {
 	video: VideoStreamHandle,
 	/// The compositor, whose output follows the stream's size and frame rate.
 	compositor: CompositorInput,
+	/// The bitrate controller, from the first arrival report on.
+	congestion: Option<CongestionController>,
 }
 
 impl Extensions {
@@ -63,6 +66,7 @@ impl Extensions {
 			feedback_tx,
 			video,
 			compositor,
+			congestion: None,
 		}
 	}
 
@@ -71,7 +75,31 @@ impl Extensions {
 		match kind {
 			RATE_CHANGE_MESSAGE => self.change_rate(body),
 			RECONFIGURE_MESSAGE => self.reconfigure(body),
+			TRANSPORT_FEEDBACK_MESSAGE => self.arrivals(body),
 			_ => tracing::trace!("Ignoring control message 0x{kind:04x} of {} bytes.", body.len()),
+		}
+	}
+
+	/// A report of when video packets arrived: the bitrate follows what the path takes.
+	fn arrivals(&mut self, body: &[u8]) {
+		let Some(report) = ArrivalReport::parse(body) else {
+			tracing::debug!("Ignoring a malformed arrival report of {} bytes.", body.len());
+			return;
+		};
+		let now = std::time::Instant::now();
+		let ceiling = self.video.launch_bitrate_kbps();
+		let controller = self
+			.congestion
+			.get_or_insert_with(|| CongestionController::new(ceiling));
+		let sample = controller.sample(&report, self.video.send_log(), now);
+		tracing::trace!("Path: {sample:?}");
+		if let Some(kbps) = controller.update(sample, now) {
+			tracing::info!(
+				"Arrival reports set the bitrate to {kbps} kb/s (loss {:.1}%, queue {:?}).",
+				sample.loss * 100.0,
+				sample.queue.unwrap_or_default()
+			);
+			self.video.limit_bitrate(kbps);
 		}
 	}
 

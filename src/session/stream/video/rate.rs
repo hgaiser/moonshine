@@ -156,6 +156,8 @@ pub(crate) enum StreamChange {
 	/// A new size and frame rate (0x5532). The compositor makes frames of the new size; the
 	/// encoder follows with the first of them.
 	Reshape(Shape),
+	/// The most the path takes now, in kb/s of the client's unit (see `congestion`).
+	Congestion(u32),
 }
 
 /// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate

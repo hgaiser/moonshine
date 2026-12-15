@@ -12,6 +12,7 @@ use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
+pub(crate) mod congestion;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
@@ -529,6 +530,10 @@ pub(crate) struct VideoStreamHandle {
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
 	rate_tx: mpsc::UnboundedSender<rate::StreamChange>,
+	/// When each video datagram was sent, for the client's arrival reports.
+	send_log: Arc<congestion::SendLog>,
+	/// The bitrate the client launched with, in kb/s.
+	launch_bitrate_kbps: u32,
 }
 
 impl VideoStreamHandle {
@@ -572,6 +577,22 @@ impl VideoStreamHandle {
 		let (reply, answer) = tokio::sync::oneshot::channel();
 		let _ = self.rate_tx.send(rate::StreamChange::Rate { request, reply });
 		answer
+	}
+
+	/// When each video datagram was sent.
+	pub fn send_log(&self) -> &congestion::SendLog {
+		&self.send_log
+	}
+
+	/// The bitrate the client launched with, in kb/s: the most a bitrate change may set.
+	pub fn launch_bitrate_kbps(&self) -> u32 {
+		self.launch_bitrate_kbps
+	}
+
+	/// Hold the encoder to at most `kbps` (in the client's unit) for the path's sake; the
+	/// client's own bitrate stays the ceiling.
+	pub fn limit_bitrate(&self, kbps: u32) {
+		let _ = self.rate_tx.send(rate::StreamChange::Congestion(kbps));
 	}
 
 	/// Encode frames of a new size and frame rate, from the first frame of that size on.
@@ -686,6 +707,8 @@ impl VideoStream {
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
 
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
+		let send_log = Arc::new(congestion::SendLog::new());
+		let launch_bitrate_kbps = context.launch_bitrate_kbps;
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -696,6 +719,8 @@ impl VideoStream {
 			resume_pending.clone(),
 			stop.clone(),
 			sink_rx.clone(),
+			send_log.clone(),
+			context.encrypt_video,
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -726,10 +751,13 @@ impl VideoStream {
 			resume_pending,
 			sink: Arc::new(sink_tx),
 			rate_tx,
+			send_log,
+			launch_bitrate_kbps,
 		})
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
 	socket: UdpGsoSocket,
@@ -738,6 +766,8 @@ fn spawn_handle_video_packets(
 	resume_pending: Arc<AtomicBool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
+	send_log: Arc<congestion::SendLog>,
+	encrypted: bool,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -803,6 +833,15 @@ fn spawn_handle_video_packets(
 							if let Some(addr) = client_address {
 								if shards.shard_count() == 0 {
 									continue;
+								}
+
+								// The send time of each datagram, for the client's arrival reports.
+								// Taken before the send, so a full socket buffer counts as a queue.
+								let now = std::time::Instant::now();
+								for shard in shards.as_bytes().chunks(shards.shard_size().max(1)) {
+									if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
+										send_log.record(id, now);
+									}
 								}
 
 								// Sends are wrapped in wrap_cancel so a socket that
@@ -884,6 +923,8 @@ mod tests {
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			Arc::new(congestion::SendLog::new()),
+			false,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -910,6 +951,8 @@ mod tests {
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			Arc::new(congestion::SendLog::new()),
+			false,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
