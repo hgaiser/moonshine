@@ -14,6 +14,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioHandle;
 use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::control::{InputHandler, KeepAlive};
@@ -53,6 +54,9 @@ pub struct SessionKeyData {
 
 	/// AES GCM initialization vector for video / audio / control messages.
 	pub remote_input_key_id: i64,
+
+	/// The session ciphers the client picked in its ANNOUNCE: how the streams use the key.
+	pub ciphers: SessionCiphers,
 }
 
 pub(crate) type SessionKeysReceiver = watch::Receiver<SessionKeyData>;
@@ -70,6 +74,7 @@ impl SessionKeys {
 		Self::Keys(SessionKeyData {
 			remote_input_key,
 			remote_input_key_id,
+			ciphers: SessionCiphers::default(),
 		})
 	}
 

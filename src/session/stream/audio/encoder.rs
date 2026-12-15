@@ -10,6 +10,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::RtpHeader;
 use crate::session::stream::StartWaiter;
+use crate::session::stream::cipher::{Aead, AeadCache, TAG_SIZE, stream_nonce};
 
 use crate::session::stream::audio::OpusStreamConfig;
 use crate::session::stream::audio::pulse_server::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
@@ -27,6 +28,10 @@ const MAX_DATAGRAM_SIZE: usize = 1400;
 /// a layout whose bitrate is too high for 5 ms packets reaches it, and none of ours is.
 pub(super) const MAX_OPUS_PACKET_SIZE: usize =
 	(MAX_DATAGRAM_SIZE - std::mem::size_of::<RtpHeader>() - std::mem::size_of::<AudioFecHeader>()) / 16 * 16 - 1;
+
+/// The largest Opus packet of an AEAD stream: its datagrams add the tag.
+pub(super) const MAX_AEAD_OPUS_PACKET_SIZE: usize =
+	MAX_DATAGRAM_SIZE - std::mem::size_of::<RtpHeader>() - std::mem::size_of::<AudioFecHeader>() - TAG_SIZE;
 
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
 /// packet duration (in milliseconds) for each successive RTP sequence number.
@@ -49,6 +54,11 @@ impl AudioRtpClock {
 			next_timestamp_ms: 0,
 			packet_duration_ms,
 		}
+	}
+
+	/// The timestamp [`Self::next_timestamp`] returns next.
+	fn peek(&self) -> u32 {
+		self.next_timestamp_ms
 	}
 
 	fn next_timestamp(&mut self) -> u32 {
@@ -138,6 +148,29 @@ impl AudioEncoder {
 	}
 }
 
+/// The RTP header of an audio packet.
+fn audio_header(sequence_number: u16, timestamp: u32, ssrc: u32) -> [u8; 12] {
+	let mut header = [0u8; 12];
+	header[0] = 0x80;
+	header[1] = 97;
+	header[2..4].copy_from_slice(&sequence_number.to_be_bytes());
+	header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+	header[8..12].copy_from_slice(&ssrc.to_be_bytes());
+	header
+}
+
+/// The payload of an AEAD audio packet with `header`: the sealed Opus packet, then the tag. The
+/// counter is the header's SSRC (the rollover count) above its sequence number.
+fn seal_audio(aead: &Aead, key_id: u32, header: &[u8; 12], opus: &[u8]) -> Option<Vec<u8>> {
+	let sequence_number = u16::from_be_bytes([header[2], header[3]]);
+	let rollover = u32::from_be_bytes(header[8..12].try_into().ok()?);
+	let counter = (u64::from(rollover) << 16) | u64::from(sequence_number);
+	let mut payload = opus.to_vec();
+	let tag = aead.seal(&stream_nonce(key_id, counter), header, &mut payload)?;
+	payload.extend_from_slice(&tag);
+	Some(payload)
+}
+
 struct AudioEncoderInner {}
 
 impl AudioEncoderInner {
@@ -190,6 +223,11 @@ impl AudioEncoderInner {
 		// These values will be used for the parity shards, but they need to be copied from the first data shard.
 		let mut base_sequence_number = 0u16;
 		let mut base_timestamp = 0u32;
+		let mut base_ssrc = 0u32;
+
+		// How often the sequence number wrapped: with it, the 64-bit counter of AEAD packets.
+		let mut rollover = 0u32;
+		let mut aead = AeadCache::new(Aead::audio);
 
 		// A buffer for an audio sample after it has been encoded; its size caps the packet.
 		let mut encoded_audio = vec![0u8; MAX_OPUS_PACKET_SIZE];
@@ -211,8 +249,20 @@ impl AudioEncoderInner {
 				},
 			};
 
+			// Read current keys from watch channel.
+			let keys = keys_rx.borrow().clone();
+			// A browser gets plain Opus, over a connection that is encrypted already.
+			let encrypt = encrypt && !plain.load(Ordering::Relaxed);
+			// A client that asked for AEAD audio (`x-rl-audio.aead:1`) gets it when audio is encrypted.
+			let sealed = encrypt && keys.ciphers.audio_aead;
+			let limit = if sealed {
+				MAX_AEAD_OPUS_PACKET_SIZE
+			} else {
+				MAX_OPUS_PACKET_SIZE
+			};
+
 			// Timestamp advances only after a packet has been successfully encoded.
-			let encoded_size = match encoder.encode_float(&frame.buf, &mut encoded_audio) {
+			let encoded_size = match encoder.encode_float(&frame.buf, &mut encoded_audio[..limit]) {
 				Ok(encoded_size) => encoded_size,
 				Err(e) => {
 					tracing::warn!("Failed to encode audio: {e}");
@@ -228,12 +278,35 @@ impl AudioEncoderInner {
 				},
 			};
 
-			// Read current keys from watch channel.
-			let keys = &*keys_rx.borrow();
+			// The header the packet will have. An AEAD packet carries the rollover count in the
+			// SSRC, and authenticates the header.
+			let ssrc = if sealed { rollover } else { 0 };
+			let header = audio_header(sequence_number, rtp_clock.peek(), ssrc);
 
-			// Encrypt the audio data if encryption is enabled. A browser gets plain Opus, over a
-			// connection that is encrypted already.
-			let payload = match encrypt && !plain.load(Ordering::Relaxed) {
+			// Encrypt the audio data if encryption is enabled.
+			let payload = match encrypt {
+				true if sealed => {
+					aead.update(&keys);
+					let payload = aead.get().and_then(|aead| {
+						seal_audio(
+							aead,
+							keys.remote_input_key_id as u32,
+							&header,
+							&encoded_audio[..encoded_size],
+						)
+					});
+					match payload {
+						Some(payload) => payload,
+						None => {
+							tracing::warn!("Failed to seal audio.");
+							let _ = frame_recycle_tx.try_send(AudioFrame {
+								buf: frame.buf,
+								capture_ts_ms: 0,
+							});
+							continue;
+						},
+					}
+				},
 				true => {
 					let iv = keys.remote_input_key_id as u32 + sequence_number as u32;
 					let mut iv = iv.to_be_bytes().to_vec();
@@ -266,17 +339,23 @@ impl AudioEncoderInner {
 				rtp_header.packet_type = 97u8.to_be();
 				rtp_header.sequence_number = sequence_number.to_be();
 				rtp_header.timestamp = timestamp.to_be();
-				rtp_header.ssrc = 0;
+				rtp_header.ssrc = ssrc.to_be();
 
 				// For FEC, copy the sequence number and timestamp of the first of the sequence of audio packets.
 				if (sequence_number as usize).is_multiple_of(NR_DATA_SHARDS) {
 					// Copy some values, but note that they are big-endian (as expected by Moonlight).
 					base_sequence_number = rtp_header.sequence_number;
 					base_timestamp = rtp_header.timestamp;
+					// A client of AEAD audio rebuilds a lost packet's header, which it authenticates,
+					// with the block's SSRC.
+					base_ssrc = rtp_header.ssrc;
 				}
 			}
 
 			sequence_number = sequence_number.wrapping_add(1);
+			if sequence_number == 0 {
+				rollover = rollover.wrapping_add(1);
+			}
 
 			// Copy the payload to the shard.
 			unsafe {
@@ -344,7 +423,7 @@ impl AudioEncoderInner {
 						fec_header.payload_type = 97u8.to_be();
 						fec_header.base_sequence_number = base_sequence_number;
 						fec_header.base_timestamp = base_timestamp;
-						fec_header.ssrc = 0u32;
+						fec_header.ssrc = base_ssrc;
 					}
 
 					let parity_shard_size =
@@ -371,7 +450,43 @@ impl AudioEncoderInner {
 
 #[cfg(test)]
 mod tests {
-	use super::AudioRtpClock;
+	use super::*;
+	use crate::session::SessionKeyData;
+	use crate::session::stream::cipher::{Cipher, SessionCiphers};
+
+	#[test]
+	fn aead_packets_carry_the_rollover_and_authenticate_the_header() {
+		for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
+			let keys = SessionKeyData {
+				remote_input_key: vec![3; 16],
+				remote_input_key_id: 9,
+				ciphers: SessionCiphers {
+					cipher,
+					audio_aead: true,
+				},
+			};
+			let aead = Aead::audio(cipher, &keys).unwrap();
+			let header = audio_header(0xFFFF, 1234, 2);
+			assert_eq!(header, [0x80, 97, 0xFF, 0xFF, 0, 0, 0x04, 0xD2, 0, 0, 0, 2]);
+			let payload = seal_audio(&aead, 9, &header, &[5; 30]).unwrap();
+			assert_eq!(payload.len(), 30 + TAG_SIZE);
+
+			// The client opens it with the counter from the header, and the header as associated
+			// data.
+			let (body, tag) = payload.split_at(30);
+			let nonce = stream_nonce(9, (2 << 16) | 0xFFFF);
+			let mut opus = body.to_vec();
+			assert!(aead.open(&nonce, &header, &mut opus, tag.try_into().unwrap()));
+			assert_eq!(opus, [5; 30]);
+
+			// A changed timestamp (as a wrong FEC rebuild would make) or SSRC fails.
+			for index in [4, 11] {
+				let mut other = header;
+				other[index] ^= 1;
+				assert!(!aead.open(&nonce, &other, &mut body.to_vec(), tag.try_into().unwrap()));
+			}
+		}
+	}
 
 	#[test]
 	fn timestamps_match_moonlight_audio_fec_block_layout() {

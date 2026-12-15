@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use crate::session::stream::cipher;
 use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
 use crate::session::stream::control::cursor::{CURSOR_POSITION_MESSAGE, CURSOR_REQUEST_MESSAGE, CURSOR_SHAPE_VERSION};
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
@@ -95,6 +96,8 @@ pub fn describe_lines(launch: &LaunchExtensions) -> String {
 	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
 	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
 	lines.push_str("a=x-rl-video.fecGf16:1\n");
+	// Session ciphers, picked with `x-rl-cipher.choice` and `x-rl-audio.aead`.
+	lines.push_str(&format!("a=x-rl-cipher:{}\n", cipher::OFFERED));
 	let ids = control_ids(launch);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
@@ -143,7 +146,9 @@ pub fn serverinfo_fields() -> String {
 		 <LaunchCurtainVersion>1</LaunchCurtainVersion>\
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
-		 <LtrAckVersion>1</LtrAckVersion>"
+		 <LtrAckVersion>1</LtrAckVersion>\
+		 <SessionCiphers>{}</SessionCiphers>",
+		cipher::OFFERED
 	)
 }
 
@@ -155,7 +160,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539\n"
 		);
 	}
 
@@ -166,7 +171,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x553C\n"
 		);
 	}
 
@@ -195,5 +200,11 @@ mod tests {
 			assert_eq!(hdr_format(value), None);
 		}
 		assert!(serverinfo_fields().contains("<HdrFormats>131</HdrFormats>"));
+	}
+
+	#[test]
+	fn all_session_ciphers_are_offered() {
+		assert!(serverinfo_fields().contains("<SessionCiphers>7</SessionCiphers>"));
+		assert!(describe_lines(&LaunchExtensions::default()).contains("a=x-rl-cipher:7\n"));
 	}
 }

@@ -21,6 +21,7 @@ use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::{AudioChannels, AudioConfig};
+use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
@@ -318,13 +319,22 @@ impl SessionManager {
 		&self,
 		video_stream_context: VideoStreamContext,
 		audio_stream_context: AudioStreamContext,
+		ciphers: SessionCiphers,
 	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
+		// The streams read the ciphers with the keys, so a client that takes a running session over
+		// gets its own.
+		let set_ciphers = |guard: &SessionManagerInner| {
+			if let Some(keys_tx) = &guard.keys_tx {
+				keys_tx.send_if_modified(|keys| std::mem::replace(&mut keys.ciphers, ciphers) != ciphers);
+			}
+		};
 		match guard.session.as_ref() {
 			Some(SessionState::Launched(_)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				guard.video_stream_context = Some(video_stream_context);
 				guard.audio_stream_context = Some(audio_stream_context);
+				set_ciphers(&guard);
 				Ok(())
 			},
 			Some(SessionState::Initialized(_)) => {
@@ -344,6 +354,7 @@ impl SessionManager {
 					return Err(());
 				}
 				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
+				set_ciphers(&guard);
 				Ok(())
 			},
 			None => {
@@ -732,7 +743,13 @@ impl SessionManager {
 			// encrypted audio (Moonlight does on a LAN), and the running encoder must match.
 			encrypt_audio: true,
 		};
-		if self.set_stream_context(video, audio).await.is_err() || self.start_session().await.is_err() {
+		// A browser gets plain media; a Moonlight client that takes over sends its own ciphers.
+		if self
+			.set_stream_context(video, audio, SessionCiphers::default())
+			.await
+			.is_err()
+			|| self.start_session().await.is_err()
+		{
 			let _ = self.stop_session().await;
 			return Err(failed);
 		}
@@ -754,7 +771,13 @@ impl SessionManager {
 		}
 
 		if let Some(keys_tx) = &guard.keys_tx {
-			keys_tx.send_replace(keys);
+			// The ciphers stay until the client's ANNOUNCE.
+			keys_tx.send_modify(|current| {
+				*current = SessionKeyData {
+					ciphers: current.ciphers,
+					..keys
+				}
+			});
 		} else {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
 			return Err(());

@@ -20,6 +20,7 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::microphone_stream;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
+use crate::session::stream::cipher::{self, Cipher, SessionCiphers};
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoDynamicRange;
@@ -527,6 +528,18 @@ impl RtspServer {
 		let client_encryption_flags: u8 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
 
+		// The session ciphers a Nightjar client picked from `x-rl-cipher`. A choice the host did not
+		// offer is refused: the client would decrypt with it, and every packet would fail.
+		let choice = sdp_attribute_text(&sdp_session, cipher::CHOICE_ATTRIBUTE);
+		let Some(cipher) = Cipher::from_choice(choice) else {
+			tracing::warn!("Client asked for session cipher {choice:?}, which is not offered.");
+			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+		};
+		let audio_aead = cipher::audio_aead_requested(sdp_attribute_text(&sdp_session, cipher::AUDIO_AEAD_ATTRIBUTE));
+		if cipher != Cipher::default() || audio_aead {
+			tracing::info!("Client asks for {cipher:?} video and control, AEAD audio and microphone {audio_aead}.");
+		}
+
 		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
 		let (launch_rate, fec_choice, acknowledged_references) = match self.session_manager.get_session_context().await
 		{
@@ -639,7 +652,11 @@ impl RtspServer {
 
 		if self
 			.session_manager
-			.set_stream_context(video_stream_context, audio_stream_context)
+			.set_stream_context(
+				video_stream_context,
+				audio_stream_context,
+				SessionCiphers { cipher, audio_aead },
+			)
 			.await
 			.is_err()
 		{
@@ -776,6 +793,11 @@ fn rtsp_response(
 	rtsp_types::Response::builder(version, status)
 		.header(headers::CSEQ, cseq.to_string())
 		.build(Vec::new())
+}
+
+/// The text of an SDP attribute, or `None` when it is absent or has no value.
+fn sdp_attribute_text<'a>(sdp_session: &'a sdp_types::Session, attribute: &str) -> Option<&'a str> {
+	sdp_session.get_first_attribute_value(attribute).ok().flatten()
 }
 
 fn get_optional_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &str) -> Option<F> {
