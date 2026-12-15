@@ -458,7 +458,9 @@ async fn run_packet_consumer(
 			// Fall back to default HDR10 metadata when the content provides none
 			// (e.g. scRGB swapchains carry no mastering metadata), staying
 			// consistent with the control-stream HDR metadata.
-			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
+			let m = frame_context
+				.hdr_metadata
+				.unwrap_or_else(|| HdrMetadata::fallback_for(ctx.display_luminance));
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
 		}
 
@@ -1157,6 +1159,9 @@ impl VideoPipelineInner {
 		let mut shape = Shape::of(ctx);
 		let mut wanted = shape;
 
+		// The metadata of HDR content that declares none.
+		let hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
+
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
 			enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
@@ -1507,7 +1512,7 @@ impl VideoPipelineInner {
 					);
 				}
 
-				let frame_hdr_metadata = hdr_metadata(&frame.info.colour);
+				let frame_hdr_metadata = hdr_metadata(&frame.info.colour, hdr_fallback);
 
 				// Forward HDR mode state changes to the control stream.
 				// In HDR sessions, `enabled` reflects whether the current

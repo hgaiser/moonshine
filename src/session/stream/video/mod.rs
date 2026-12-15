@@ -533,6 +533,10 @@ pub struct VideoStreamContext {
 
 	/// The stream's share of video FEC in percent, set when the stream starts.
 	pub fec_percent: Arc<AtomicU8>,
+
+	/// The client's measured display, which HDR apps were told to target; it gives the HDR
+	/// metadata of content that declares none.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
 }
 
 impl VideoStreamContext {

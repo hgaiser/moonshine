@@ -86,6 +86,25 @@ impl HdrMetadata {
 			max_fall: 0,
 		}
 	}
+
+	/// The metadata of HDR content that declares none, in a session whose apps were told to
+	/// target `display` (the client's measured display, see `CompositorContext`): such content
+	/// was made for that display, so its range is the mastering range and its light levels.
+	/// Without a measured display, [`Self::fallback`].
+	pub fn fallback_for(display: Option<ferriscope::DisplayLuminance>) -> Self {
+		let Some(display) = display else {
+			return Self::fallback();
+		};
+		let nits = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
+		Self {
+			// In 0.0001 cd/m².
+			max_luminance: display.max.saturating_mul(10_000),
+			min_luminance: display.min,
+			max_cll: nits(display.max),
+			max_fall: nits(display.max_frame_average),
+			..Self::fallback()
+		}
+	}
 }
 
 /// The encoder colour space for ferriscope's frame colour description.
@@ -100,9 +119,10 @@ pub(crate) fn color_space(colour: &ferriscope::ColourMetadata) -> FrameColorSpac
 
 /// HDR10 static metadata for an HDR frame, in the encoder's SEI units.
 ///
-/// An HDR frame without mastering metadata gets [`HdrMetadata::fallback`],
-/// keeping any content light level the application sent.
-pub(crate) fn hdr_metadata(colour: &ferriscope::ColourMetadata) -> Option<HdrMetadata> {
+/// An HDR frame without mastering metadata gets `fallback` (see
+/// [`HdrMetadata::fallback_for`]), keeping any content light level the
+/// application sent.
+pub(crate) fn hdr_metadata(colour: &ferriscope::ColourMetadata, fallback: HdrMetadata) -> Option<HdrMetadata> {
 	if color_space(colour) == FrameColorSpace::Srgb {
 		return None;
 	}
@@ -117,7 +137,7 @@ pub(crate) fn hdr_metadata(colour: &ferriscope::ColourMetadata) -> Option<HdrMet
 			max_cll: 0,
 			max_fall: 0,
 		},
-		None => HdrMetadata::fallback(),
+		None => fallback,
 	};
 	if let Some(light) = colour.content_light {
 		metadata.max_cll = light.max_cll;
@@ -137,7 +157,7 @@ mod tests {
 		};
 		let sdr = ColourMetadata::default();
 		assert_eq!(color_space(&sdr), FrameColorSpace::Srgb);
-		assert_eq!(hdr_metadata(&sdr), None);
+		assert_eq!(hdr_metadata(&sdr, HdrMetadata::fallback()), None);
 
 		let xy = |x, y| Chromaticity { x, y };
 		let pq = ColourMetadata {
@@ -158,7 +178,7 @@ mod tests {
 			..sdr
 		};
 		assert_eq!(color_space(&pq), FrameColorSpace::Bt2020Pq);
-		let metadata = hdr_metadata(&pq).expect("HDR frame has metadata");
+		let metadata = hdr_metadata(&pq, HdrMetadata::fallback()).expect("HDR frame has metadata");
 		assert_eq!(
 			metadata.display_primaries,
 			[(34000, 16000), (13250, 34500), (7500, 3000)]
@@ -173,6 +193,37 @@ mod tests {
 			..sdr
 		};
 		assert_eq!(color_space(&scrgb), FrameColorSpace::ScrgbLinear);
-		assert_eq!(hdr_metadata(&scrgb), Some(HdrMetadata::fallback()));
+		assert_eq!(
+			hdr_metadata(&scrgb, HdrMetadata::fallback()),
+			Some(HdrMetadata::fallback())
+		);
+
+		// Content that declares its own metadata keeps it in a session for a measured display.
+		let measured = HdrMetadata::fallback_for(Some(DISPLAY));
+		assert_eq!(hdr_metadata(&pq, measured), Some(metadata));
+		assert_eq!(hdr_metadata(&scrgb, measured), Some(measured));
+	}
+
+	/// A 600 nit display with a 0.05 nit black and a 240 nit full-frame level.
+	const DISPLAY: ferriscope::DisplayLuminance = ferriscope::DisplayLuminance {
+		min: 500,
+		max: 600,
+		max_frame_average: 240,
+	};
+
+	#[test]
+	fn undeclared_content_was_made_for_the_measured_display() {
+		assert_eq!(HdrMetadata::fallback_for(None), HdrMetadata::fallback());
+		let measured = HdrMetadata::fallback_for(Some(DISPLAY));
+		assert_eq!(
+			measured,
+			HdrMetadata {
+				max_luminance: 6_000_000,
+				min_luminance: 500,
+				max_cll: 600,
+				max_fall: 240,
+				..HdrMetadata::fallback()
+			}
+		);
 	}
 }

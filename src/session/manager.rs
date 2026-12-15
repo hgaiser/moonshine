@@ -727,6 +727,8 @@ impl SessionManager {
 			fec_choice: Default::default(),
 			acknowledged_references: false,
 			fec_percent: Default::default(),
+			// A browser sends no calibration.
+			display_luminance: None,
 		};
 		let audio = AudioStreamContext {
 			microphone_single_framing: false,

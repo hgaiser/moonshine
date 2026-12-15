@@ -542,15 +542,19 @@ impl RtspServer {
 		}
 
 		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
-		let (launch_rate, fec_choice, acknowledged_references) = match self.session_manager.get_session_context().await
-		{
-			Ok(Some(context)) => (
-				Some(context.refresh_rate_millihz),
-				context.extensions.fec,
-				context.extensions.ltr_ack,
-			),
-			_ => (None, Default::default(), false),
-		};
+		let (launch_rate, fec_choice, acknowledged_references, display_luminance) =
+			match self.session_manager.get_session_context().await {
+				Ok(Some(context)) => (
+					Some(context.refresh_rate_millihz),
+					context.extensions.fec,
+					context.extensions.ltr_ack,
+					context
+						.extensions
+						.hdr_calibration
+						.map(|calibration| calibration.display_luminance()),
+				),
+				_ => (None, Default::default(), false, None),
+			};
 
 		let mut video_stream_context = VideoStreamContext {
 			width,
@@ -577,6 +581,7 @@ impl RtspServer {
 			fec_choice,
 			acknowledged_references,
 			fec_percent: Default::default(),
+			display_luminance,
 		};
 
 		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {

@@ -800,6 +800,7 @@ async fn run_benchmark(
 		fec_choice: Default::default(),
 		acknowledged_references: false,
 		fec_percent: Default::default(),
+		display_luminance: None,
 	};
 
 	let audio_ctx = AudioStreamContext {
