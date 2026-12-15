@@ -271,7 +271,7 @@ impl SessionManager {
 			video_start: None,
 			audio_start: None,
 			session_client: None,
-			input_permissions: Arc::new(AtomicU32::new(Permissions::INPUT)),
+			input_permissions: Arc::new(AtomicU32::new(Permissions::SESSION)),
 			session_started: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
@@ -380,7 +380,7 @@ impl SessionManager {
 			guard.session_client = fingerprint;
 			guard
 				.input_permissions
-				.store(permissions.0 & Permissions::INPUT, Ordering::Relaxed);
+				.store(permissions.0 & Permissions::SESSION, Ordering::Relaxed);
 		}
 	}
 
@@ -435,7 +435,7 @@ impl SessionManager {
 		let stats_tx = guard.stats_tx.clone();
 		let sandbox = guard.sandbox.clone();
 		// Until a device is known (the browser, or a launch without a certificate), any input.
-		guard.input_permissions.store(Permissions::INPUT, Ordering::Relaxed);
+		guard.input_permissions.store(Permissions::SESSION, Ordering::Relaxed);
 		let input_permissions = guard.input_permissions.clone();
 		let session = InitializedSession::new(
 			compositor_config,

@@ -2,9 +2,14 @@
 //! sends, which [`Extensions::handle`] takes, and those the host sends, as
 //! [`FeedbackCommand::Extension`].
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use tokio::sync::mpsc;
 
 use super::FeedbackCommand;
+use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
+use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::congestion::{ArrivalReport, CongestionController, TRANSPORT_FEEDBACK_MESSAGE};
@@ -54,6 +59,9 @@ pub(crate) struct Extensions {
 	compositor: CompositorInput,
 	/// The bitrate controller, from the first arrival report on.
 	congestion: Option<CongestionController>,
+	/// What the session's device may do ([`Permissions`] bits).
+	permissions: Arc<AtomicU32>,
+	clipboard: ClipboardSync,
 }
 
 impl Extensions {
@@ -61,13 +69,35 @@ impl Extensions {
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
 		video: VideoStreamHandle,
 		compositor: CompositorInput,
+		permissions: Arc<AtomicU32>,
 	) -> Self {
 		Self {
 			feedback_tx,
 			video,
 			compositor,
 			congestion: None,
+			permissions,
+			clipboard: ClipboardSync::new(),
 		}
+	}
+
+	fn allows(&self, bit: u32) -> bool {
+		self.permissions.load(Ordering::Relaxed) & bit != 0
+	}
+
+	/// An app copied: the message that gives it to the client, if the client takes it.
+	pub fn copied(&mut self, copy: &ferriscope::ClipboardData) -> Option<FeedbackCommand> {
+		let may_read = self.allows(Permissions::CLIPBOARD_READ);
+		let body = self.clipboard.copied(copy, may_read)?;
+		tracing::debug!(
+			"Sending an app's copy of {} bytes of {}.",
+			copy.data.len(),
+			copy.mime_type
+		);
+		Some(FeedbackCommand::Extension {
+			kind: CLIPBOARD_MESSAGE,
+			body,
+		})
 	}
 
 	/// Handles a message of type `kind` with the bytes after its type and length.
@@ -76,6 +106,12 @@ impl Extensions {
 			RATE_CHANGE_MESSAGE => self.change_rate(body),
 			RECONFIGURE_MESSAGE => self.reconfigure(body),
 			TRANSPORT_FEEDBACK_MESSAGE => self.arrivals(body),
+			CLIPBOARD_MESSAGE => {
+				let may_set = self.allows(Permissions::CLIPBOARD_SET);
+				if let Some(data) = self.clipboard.received(body, may_set) {
+					self.compositor.set_clipboard(data);
+				}
+			},
 			_ => tracing::trace!("Ignoring control message 0x{kind:04x} of {} bytes.", body.len()),
 		}
 	}

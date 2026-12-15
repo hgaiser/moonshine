@@ -22,6 +22,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
+pub(crate) mod clipboard;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
@@ -536,7 +537,10 @@ async fn run_control_loop(
 		feedback_tx.clone(),
 		video_handle.clone(),
 		input_handler.compositor().clone(),
+		input_handler.permissions(),
 	);
+	// What the session's apps copy, for clipboard sync.
+	let mut copies = input_handler.compositor().copies();
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -570,6 +574,19 @@ async fn run_control_loop(
 				"termination",
 			);
 			sequence_number += 1;
+		}
+
+		// The apps' copies, for a client that syncs the clipboard.
+		loop {
+			match copies.try_recv() {
+				Ok(copy) => {
+					if let Some(command) = extensions.copied(&copy) {
+						let _ = feedback_tx.try_send(command);
+					}
+				},
+				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+				Err(_) => break,
+			}
 		}
 
 		// Send the feedback messages that are waiting. Without a client they are dropped.
