@@ -7,12 +7,17 @@
 
 use std::time::{Duration, Instant};
 
-use super::{BatteryState, Feedback, GRAVITY, Identity, PadState, Profile, Reaction, TouchPoint, buttons, scale_i16};
+use super::{
+	BatteryState, Feedback, GRAVITY, Identity, PadState, Profile, Reaction, STEAM_HAPTIC_REPORT_MAX,
+	STEAM_SETTINGS_TRIPLES_MAX, TouchPoint, buttons, scale_i16,
+};
 
 const STATE_REPORT: u8 = 0x42;
 const BATTERY_REPORT: u8 = 0x43;
 const COMMAND_REPORT: u8 = 0x01;
 const RUMBLE_REPORT: u8 = 0x80;
+/// The last haptic output report (a haptic script).
+const LAST_HAPTIC_REPORT: u8 = 0x85;
 
 /// The size of every report, report ID included.
 const REPORT_SIZE: usize = 64;
@@ -20,6 +25,8 @@ const REPORT_SIZE: usize = 64;
 // Commands in the command report.
 const GET_ATTRIBUTES: u8 = 0x83;
 const GET_STRING_ATTRIBUTE: u8 = 0xAE;
+const SET_SETTINGS_VALUES: u8 = 0x87;
+const LOAD_DEFAULT_SETTINGS: u8 = 0x8E;
 
 // Attributes (tag, then a little-endian `u32`).
 const ATTRIBUTE_UNIQUE_ID: u8 = 0;
@@ -80,6 +87,9 @@ const BUTTON_MAP: &[(u32, u32)] = &[
 	(buttons::LEFT, BUTTON_DPAD_LEFT),
 	(buttons::RIGHT, BUTTON_DPAD_RIGHT),
 	(buttons::TOUCHPAD, RIGHT_TOUCHPAD_CLICK),
+	(buttons::RIGHT_PAD_CLICK, RIGHT_TOUCHPAD_CLICK),
+	(buttons::LEFT_TRIGGER_CLICK, LEFT_TRIGGER_CLICK),
+	(buttons::RIGHT_TRIGGER_CLICK, RIGHT_TRIGGER_CLICK),
 	(buttons::PADDLE1, BUTTON_R4),
 	(buttons::PADDLE2, BUTTON_L4),
 	(buttons::PADDLE3, BUTTON_R5),
@@ -203,6 +213,28 @@ impl SteamController {
 	}
 }
 
+/// A settings command (command, length, data) as writes for a client that applies them to its
+/// real pad: (register, low, high) triples in chunks, or a reset to the defaults.
+fn settings_writes(command: &[u8], reaction: &mut Reaction) {
+	match command {
+		[SET_SETTINGS_VALUES, length, data @ ..] => {
+			let data = &data[..usize::from(*length).min(data.len())];
+			let triples: Vec<[u8; 3]> = data.as_chunks::<3>().0.to_vec();
+			for chunk in triples.chunks(STEAM_SETTINGS_TRIPLES_MAX) {
+				reaction.feedback.push(Feedback::SteamSettings {
+					command: SET_SETTINGS_VALUES,
+					triples: chunk.to_vec(),
+				});
+			}
+		},
+		[LOAD_DEFAULT_SETTINGS, ..] => reaction.feedback.push(Feedback::SteamSettings {
+			command: LOAD_DEFAULT_SETTINGS,
+			triples: Vec::new(),
+		}),
+		_ => {},
+	}
+}
+
 impl Profile for SteamController {
 	fn identity(&self) -> Identity {
 		Identity {
@@ -303,9 +335,15 @@ impl Profile for SteamController {
 	}
 
 	fn output_report(&mut self, report: &[u8], _state: &PadState, reaction: &mut Reaction) {
+		// A client may play the haptic reports on its real pad; each goes to it as it is.
+		if let Some(&(RUMBLE_REPORT..=LAST_HAPTIC_REPORT)) = report.first() {
+			let length = report.len().min(STEAM_HAPTIC_REPORT_MAX);
+			reaction.feedback.push(Feedback::SteamHaptic(report[..length].to_vec()));
+		}
 		match report.first() {
 			Some(&COMMAND_REPORT) => {
 				self.command = report[1..].to_vec();
+				settings_writes(&self.command, reaction);
 			},
 			// Report ID, type, intensity (u16), then speed (u16) and gain of the left and the
 			// right motor.
@@ -320,7 +358,7 @@ impl Profile for SteamController {
 					});
 				}
 			},
-			// Haptic pulses and effects (trackpad clicks): the client has no such motors.
+			// Haptic pulses and effects (trackpad clicks): only a client that plays the reports.
 			_ => {},
 		}
 	}
@@ -441,7 +479,40 @@ mod tests {
 		pad.output_report(&[0x01, 0x87, 0x03, 0x30, 0x18, 0x00], &state, &mut reaction);
 		assert_eq!(&pad.feature_report(1).unwrap()[..3], &[0x01, 0x87, 0x00]);
 		assert_eq!(pad.feature_report(2), None);
-		assert!(reaction.feedback.is_empty());
+		// The settings write goes to a client that applies it to its real pad.
+		assert_eq!(
+			reaction.feedback,
+			[Feedback::SteamSettings {
+				command: 0x87,
+				triples: vec![[0x30, 0x18, 0x00]]
+			}]
+		);
+	}
+
+	#[test]
+	fn a_long_settings_write_comes_in_chunks() {
+		let mut pad = SteamController::new(MAC);
+		let mut reaction = Reaction::default();
+		let mut command = vec![0x01, 0x87, 30];
+		command.extend((0..30).map(|byte| byte as u8));
+		pad.output_report(&command, &PadState::default(), &mut reaction);
+		let counts: Vec<usize> = reaction
+			.feedback
+			.iter()
+			.map(|feedback| match feedback {
+				Feedback::SteamSettings { triples, .. } => triples.len(),
+				_ => 0,
+			})
+			.collect();
+		assert_eq!(counts, [9, 1]);
+		pad.output_report(&[0x01, 0x8E, 0x00], &PadState::default(), &mut reaction);
+		assert_eq!(
+			reaction.feedback.last(),
+			Some(&Feedback::SteamSettings {
+				command: 0x8E,
+				triples: Vec::new()
+			})
+		);
 	}
 
 	#[test]
@@ -453,16 +524,24 @@ mod tests {
 		pad.output_report(&report, &state, &mut reaction);
 		// The same strengths again are not sent twice.
 		pad.output_report(&report, &state, &mut reaction);
+		// Each report also goes as it is to a client that plays them, every time: Steam sends the
+		// same report again to keep a buzz going.
 		assert_eq!(
 			reaction.feedback,
-			[Feedback::Rumble {
-				low_frequency: 0x8000,
-				high_frequency: 0xFFFF
-			}]
+			[
+				Feedback::SteamHaptic(report.to_vec()),
+				Feedback::Rumble {
+					low_frequency: 0x8000,
+					high_frequency: 0xFFFF
+				},
+				Feedback::SteamHaptic(report.to_vec()),
+			]
 		);
-		// A haptic pulse is ignored.
-		pad.output_report(&[0x81, 0x00, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00], &state, &mut reaction);
-		assert_eq!(reaction.feedback.len(), 1);
+		// A haptic pulse is only for such a client.
+		let pulse = [0x81, 0x00, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00];
+		pad.output_report(&pulse, &state, &mut reaction);
+		assert_eq!(reaction.feedback.last(), Some(&Feedback::SteamHaptic(pulse.to_vec())));
+		assert_eq!(reaction.feedback.len(), 4);
 	}
 
 	#[test]

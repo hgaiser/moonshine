@@ -64,7 +64,10 @@ const RUST_HOST_VERSION: &str = "3.0.0";
 
 /// The extension fields of `/serverinfo`.
 pub fn serverinfo_fields() -> String {
-	format!("<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>")
+	format!(
+		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
+		 <ControllerIdentityVersion>1</ControllerIdentityVersion>"
+	)
 }
 
 #[cfg(test)]
