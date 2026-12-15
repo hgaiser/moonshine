@@ -16,8 +16,11 @@ use std::collections::HashMap;
 use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
 use crate::session::stream::control::cursor::{CURSOR_POSITION_MESSAGE, CURSOR_REQUEST_MESSAGE, CURSOR_SHAPE_VERSION};
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
+use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
+use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
+use crate::session::stream::video::pipeline_rates::PIPELINE_RATES_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
 
 /// What a client asked for at launch, beyond the stock parameters.
@@ -28,6 +31,9 @@ pub struct LaunchExtensions {
 	pub rate_change: bool,
 	/// Clipboard sync (`rlClipboardSync=1`, control message 0x5508).
 	pub clipboard_sync: bool,
+	/// The state of the app's start, so the client can cover the stream until the app's window is
+	/// up (`rlLaunchCurtain=1`, control message 0x5548).
+	pub launch_curtain: bool,
 }
 
 impl LaunchExtensions {
@@ -36,6 +42,7 @@ impl LaunchExtensions {
 		Self {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
 			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
+			launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
 		}
 	}
 }
@@ -47,6 +54,8 @@ const CONTROL_IDS: &[u16] = &[
 	CURSOR_REQUEST_MESSAGE,
 	CURSOR_POSITION_MESSAGE,
 	PHASE_REPORT_MESSAGE,
+	KEYBOARD_LAYOUT_MESSAGE,
+	PIPELINE_RATES_MESSAGE,
 ];
 
 /// The control message types the host accepts for a session launched with `launch`.
@@ -58,6 +67,9 @@ pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
 	}
 	if launch.clipboard_sync {
 		ids.push(CLIPBOARD_MESSAGE);
+	}
+	if launch.launch_curtain {
+		ids.push(LAUNCH_CURTAIN_MESSAGE);
 	}
 	ids
 }
@@ -112,7 +124,10 @@ pub fn serverinfo_fields() -> String {
 		 <AudioLayouts>15</AudioLayouts>\
 		 <HdrFormats>{HDR_FORMATS}</HdrFormats>\
 		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>\
-		 <FecGf16Version>1</FecGf16Version>"
+		 <FecGf16Version>1</FecGf16Version>\
+		 <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
+		 <LaunchCurtainVersion>1</LaunchCurtainVersion>\
+		 <PipelineRatesVersion>1</PipelineRatesVersion>"
 	)
 }
 
@@ -124,7 +139,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D\n"
 		);
 	}
 
@@ -135,7 +150,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x553C\n"
 		);
 	}
 

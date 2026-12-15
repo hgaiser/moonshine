@@ -712,6 +712,7 @@ impl SessionManager {
 			encrypt_video: false,
 			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
 			audio_bitrate: None,
+			counters: Default::default(),
 		};
 		let audio = AudioStreamContext {
 			microphone_single_framing: false,

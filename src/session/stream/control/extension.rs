@@ -10,11 +10,13 @@ use tokio::sync::mpsc;
 use super::FeedbackCommand;
 use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
 use super::cursor::{CURSOR_REQUEST_MESSAGE, CursorShapes, Message};
+use super::keyboard_layout::{self, KEYBOARD_LAYOUT_MESSAGE};
 use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::congestion::{ArrivalReport, CongestionController, TRANSPORT_FEEDBACK_MESSAGE};
+use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
 
 /// Control message type of a change of the stream's size and frame rate.
@@ -67,6 +69,10 @@ pub(crate) struct Extensions {
 	cursor: CursorShapes,
 	/// The frame timing, while the client's reports allow it.
 	phase_lock: Option<PhaseLock>,
+	/// The keymap follows the client's keyboard layout.
+	keyboard_layout: bool,
+	/// Reports of the pipeline's frame rates, while the client asks for them.
+	rate_reports: Option<RateReports>,
 }
 
 impl Extensions {
@@ -85,6 +91,8 @@ impl Extensions {
 			clipboard: ClipboardSync::new(),
 			cursor: CursorShapes::new(),
 			phase_lock: None,
+			keyboard_layout: false,
+			rate_reports: None,
 		}
 	}
 
@@ -126,6 +134,59 @@ impl Extensions {
 		if self.phase_lock.take().is_some() {
 			self.compositor.set_pacing(ferriscope::FramePacing::default());
 		}
+		self.rate_reports = None;
+		if std::mem::take(&mut self.keyboard_layout) {
+			self.compositor.send(ferriscope::InputEvent::KeyboardLayout {
+				layout: String::new(),
+				variant: String::new(),
+			});
+		}
+	}
+
+	/// A request for the pipeline's frame rates.
+	fn pipeline_rates(&mut self, body: &[u8]) {
+		match pipeline_rates::parse_request(body) {
+			Ok(Some(interval)) => {
+				tracing::debug!("Client asks for the pipeline's frame rates every {interval:?}.");
+				let now = std::time::Instant::now();
+				self.rate_reports = Some(RateReports::new(interval, self.video.counters(), now));
+			},
+			Ok(None) => self.rate_reports = None,
+			Err(()) => tracing::debug!("Ignoring an invalid pipeline rates request of {} bytes.", body.len()),
+		}
+	}
+
+	/// The messages that are due now: the pipeline's frame rates.
+	pub fn due(&mut self, now: std::time::Instant) -> Option<FeedbackCommand> {
+		let report = self.rate_reports.as_mut()?.poll(self.video.counters(), now)?;
+		Some(FeedbackCommand::Extension {
+			kind: PIPELINE_RATES_MESSAGE,
+			body: report.to_vec(),
+		})
+	}
+
+	/// The client's keyboard layout: the keymap follows it.
+	fn keyboard_layout(&mut self, body: &[u8]) {
+		if !self.allows(Permissions::KEYBOARD) {
+			return;
+		}
+		let Some(layout) = keyboard_layout::parse(body) else {
+			tracing::debug!(
+				"Ignoring a keyboard layout this host does not know ({} bytes).",
+				body.len()
+			);
+			return;
+		};
+		tracing::info!(
+			"The client types with keyboard layout '{}' (variant '{}').",
+			layout.layout,
+			layout.variant
+		);
+		self.keyboard_layout = true;
+		self.compositor.send(ferriscope::InputEvent::KeyboardLayout {
+			layout: layout.layout,
+			variant: layout.variant,
+		});
 	}
 
 	/// A slack report: the apps' frames are timed to the client's display.
@@ -165,6 +226,8 @@ impl Extensions {
 				}
 			},
 			PHASE_REPORT_MESSAGE => self.phase(body),
+			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
+			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

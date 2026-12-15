@@ -554,6 +554,7 @@ impl RtspServer {
 			encrypt_video: self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0),
 			launch_bitrate_kbps: bitrate_kbps as u32,
 			audio_bitrate: None,
+			counters: Default::default(),
 		};
 
 		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {

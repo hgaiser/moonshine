@@ -11,9 +11,9 @@ use std::sync::{Arc, OnceLock};
 
 use ferriscope::{
 	ClipboardData, ClipboardReceiver, ClipboardSender, CursorControl, CursorReceiver, CursorUpdate, DisplayMode,
-	FramePacing, InputEvent, InputSender, ModeSender, PacingSender,
+	FocusReceiver, FramePacing, InputEvent, InputSender, ModeSender, PacingSender,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// The compositor's seat and output mode, connected once the compositor has launched.
 ///
@@ -31,6 +31,8 @@ pub(crate) struct CompositorInput {
 	rate_millihz: Arc<AtomicU32>,
 	/// The cursor's changes while it is apart from the frames.
 	cursor_updates: broadcast::Sender<CursorUpdate>,
+	/// Whether an app window has the focus.
+	app_focused: Arc<watch::Sender<bool>>,
 	/// The compositor output size, which absolute and touch input map onto: the width in the
 	/// high 32 bits, the height in the low.
 	size: Arc<AtomicU64>,
@@ -47,6 +49,7 @@ impl CompositorInput {
 			pacing: Arc::default(),
 			rate_millihz: Arc::new(AtomicU32::new(60_000)),
 			cursor_updates: broadcast::channel(256).0,
+			app_focused: Arc::new(watch::channel(false).0),
 			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
@@ -64,6 +67,7 @@ impl CompositorInput {
 		(mode, pacing): (ModeSender, PacingSender),
 		(clipboard, copies): (ClipboardSender, ClipboardReceiver),
 		(cursor, cursor_updates): (CursorControl, CursorReceiver),
+		focus: FocusReceiver,
 	) {
 		let _ = self.sender.set(sender);
 		let _ = self.mode.set(mode);
@@ -76,6 +80,14 @@ impl CompositorInput {
 				let _ = updates.send(update);
 			}
 		});
+		let app_focused = self.app_focused.clone();
+		let _ = std::thread::Builder::new()
+			.name("app focus".to_string())
+			.spawn(move || {
+				while let Some(focused) = focus.recv() {
+					app_focused.send_replace(focused);
+				}
+			});
 		// The apps' copies, for whoever listens; this ends with the compositor.
 		let broadcast = self.copies.clone();
 		let _ = std::thread::Builder::new()
@@ -105,6 +117,11 @@ impl CompositorInput {
 	/// The cursor's changes from now on, while it is apart from the frames.
 	pub(crate) fn cursor_updates(&self) -> broadcast::Receiver<CursorUpdate> {
 		self.cursor_updates.subscribe()
+	}
+
+	/// Whether an app window has the focus, and its changes.
+	pub(crate) fn app_focused(&self) -> watch::Receiver<bool> {
+		self.app_focused.subscribe()
 	}
 
 	/// What the session's apps copy from now on.
