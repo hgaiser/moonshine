@@ -6,12 +6,12 @@
 //! motion and touch (client screen or normalised coordinates to output
 //! coordinates) and scroll (Moonlight's 120 units per detent to wheel notches).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ferriscope::{
 	ClipboardData, ClipboardReceiver, ClipboardSender, CursorControl, CursorReceiver, CursorUpdate, DisplayMode,
-	InputEvent, InputSender, ModeSender,
+	FramePacing, InputEvent, InputSender, ModeSender, PacingSender,
 };
 use tokio::sync::broadcast;
 
@@ -26,6 +26,9 @@ pub(crate) struct CompositorInput {
 	/// What the session's apps copy.
 	copies: broadcast::Sender<ClipboardData>,
 	cursor: Arc<OnceLock<CursorControl>>,
+	pacing: Arc<OnceLock<PacingSender>>,
+	/// The output refresh rate in mHz.
+	rate_millihz: Arc<AtomicU32>,
 	/// The cursor's changes while it is apart from the frames.
 	cursor_updates: broadcast::Sender<CursorUpdate>,
 	/// The compositor output size, which absolute and touch input map onto: the width in the
@@ -41,21 +44,30 @@ impl CompositorInput {
 			clipboard: Arc::default(),
 			copies: broadcast::channel(4).0,
 			cursor: Arc::default(),
+			pacing: Arc::default(),
+			rate_millihz: Arc::new(AtomicU32::new(60_000)),
 			cursor_updates: broadcast::channel(256).0,
 			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
 
-	/// Connect the launched compositor's seat, output, clipboard and cursor.
+	/// The same, with an output refresh rate of `rate_millihz`.
+	pub(crate) fn with_rate(self, rate_millihz: u32) -> Self {
+		self.rate_millihz.store(rate_millihz, Ordering::Relaxed);
+		self
+	}
+
+	/// Connect the launched compositor's seat, output, clipboard, cursor and frame pacing.
 	pub(super) fn connect(
 		&self,
 		sender: InputSender,
-		mode: ModeSender,
+		(mode, pacing): (ModeSender, PacingSender),
 		(clipboard, copies): (ClipboardSender, ClipboardReceiver),
 		(cursor, cursor_updates): (CursorControl, CursorReceiver),
 	) {
 		let _ = self.sender.set(sender);
 		let _ = self.mode.set(mode);
+		let _ = self.pacing.set(pacing);
 		let _ = self.clipboard.set(clipboard);
 		let _ = self.cursor.set(cursor);
 		let updates = self.cursor_updates.clone();
@@ -114,6 +126,19 @@ impl CompositorInput {
 		let rate = f64::from(fps_millihz) / 1000.0;
 		if mode.set(DisplayMode { width, height, rate }).is_ok() {
 			self.size.store(pack(width, height), Ordering::Relaxed);
+			self.rate_millihz.store(fps_millihz, Ordering::Relaxed);
+		}
+	}
+
+	/// The output refresh rate in mHz.
+	pub(crate) fn rate_millihz(&self) -> u32 {
+		self.rate_millihz.load(Ordering::Relaxed)
+	}
+
+	/// Time the apps' frames: see [`FramePacing`].
+	pub(crate) fn set_pacing(&self, pacing: FramePacing) {
+		if let Some(sender) = self.pacing.get() {
+			let _ = sender.set(pacing);
 		}
 	}
 
