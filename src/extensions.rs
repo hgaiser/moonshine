@@ -75,9 +75,10 @@ pub fn describe_lines(launch: &LaunchExtensions) -> String {
 	lines
 }
 
-/// HDR formats, as bits of `HdrFormats` and `x-rl-video.hdrFormats`: PQ (HDR10) and HLG. Dolby
-/// Vision is not offered.
-const HDR_FORMATS: u8 = 1 | 2;
+/// HDR formats, as bits of `HdrFormats` and `x-rl-video.hdrFormats`: PQ (HDR10), HLG, and HLG also
+/// for PyroWave (0x80). Dolby Vision (8.1, 8.4, 10.1) needs RPU metadata for each frame, which
+/// nothing in Moonshine or pixelforge makes.
+const HDR_FORMATS: u8 = 1 | 2 | 0x80;
 
 /// The HDR format a client picked with `x-rl-video[0].hdrFormat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +121,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530\n"
 		);
 	}
 
@@ -131,7 +132,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553C\n"
 		);
 	}
 
@@ -144,6 +145,6 @@ mod tests {
 		for value in [4, 8, 16, 0x40, 0x80] {
 			assert_eq!(hdr_format(value), None);
 		}
-		assert!(serverinfo_fields().contains("<HdrFormats>3</HdrFormats>"));
+		assert!(serverinfo_fields().contains("<HdrFormats>131</HdrFormats>"));
 	}
 }

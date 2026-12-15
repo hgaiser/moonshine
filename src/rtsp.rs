@@ -457,13 +457,10 @@ impl RtspServer {
 			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].dynamicRangeMode").unwrap_or_default();
 		let dynamic_range = VideoDynamicRange::try_from(dynamic_range).unwrap_or_default();
 
-		// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`. PyroWave is not
-		// offered HLG, so it stays PQ there.
+		// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`.
 		let hdr_format: u8 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].hdrFormat").unwrap_or(0);
 		let hlg = match crate::extensions::hdr_format(hdr_format) {
-			Some(crate::extensions::HdrFormat::Hlg) if dynamic_range == VideoDynamicRange::Hdr => {
-				video_format != VideoFormat::PyroWave
-			},
+			Some(crate::extensions::HdrFormat::Hlg) => dynamic_range == VideoDynamicRange::Hdr,
 			Some(_) => false,
 			None => {
 				tracing::warn!("Client asked for HDR format {hdr_format}, which is not offered; using PQ.");

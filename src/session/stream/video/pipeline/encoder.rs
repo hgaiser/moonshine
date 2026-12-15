@@ -284,8 +284,8 @@ fn pyrowave_color(color: StreamColor) -> PyroWaveColor {
 	let (base, range) = match color {
 		StreamColor::Sdr { range } => (PyroWaveColor::SDR, range),
 		StreamColor::Hdr10 { range } => (PyroWaveColor::HDR10, range),
-		// HLG is not offered for PyroWave.
-		StreamColor::Hlg { range } => (PyroWaveColor::HDR10, range),
+		// The header has no HLG bit; the client knows it from the format it asked for.
+		StreamColor::Hlg { range } => (PyroWaveColor::HLG, range),
 		// Only YUV sources have other descriptions, and the compositor's frames are RGB.
 		StreamColor::Other(_) => (PyroWaveColor::SDR, ColorRange::Full),
 	};
@@ -309,5 +309,9 @@ mod tests {
 			range: ColorRange::Full,
 		});
 		assert!(!hdr.limited_range && hdr.pq_transfer && hdr.bt2020_matrix && hdr.bt2020_primaries);
+		let hlg = pyrowave_color(StreamColor::Hlg {
+			range: ColorRange::Limited,
+		});
+		assert!(hlg.limited_range && hlg.hlg_transfer && !hlg.pq_transfer && hlg.bt2020_matrix);
 	}
 }
