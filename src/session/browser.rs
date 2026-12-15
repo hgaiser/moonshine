@@ -279,7 +279,11 @@ async fn run_browser_client(
 			},
 			update = cursor_updates.recv() => match update {
 				Ok(update) => {
-					if let Some(message) = extensions.cursor(&update) {
+					// The control stream is reliable: a message sent twice (unreliable and
+					// reliable) needs to go once.
+					let mut messages = extensions.cursor(&update);
+					messages.dedup_by(|a, b| a.body == b.body);
+					for message in messages {
 						let packet = FeedbackCommand::Extension { kind: message.kind, body: message.body }.as_packet();
 						// The look is a state: wait for room rather than lose it.
 						let _ = events.send(BrowserEvent::Feedback(packet)).await;

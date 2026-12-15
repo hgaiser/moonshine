@@ -658,20 +658,23 @@ async fn run_control_loop(
 			}
 			// A position before a change of look goes first.
 			for update in position.take().into_iter().chain([update]) {
-				if let Some(peer_id) = connected_peer
-					&& let Some(message) = extensions.cursor(&update)
-				{
+				let messages = extensions.cursor(&update);
+				if let Some(peer_id) = connected_peer {
 					let key = context.keys_rx.borrow().remote_input_key.clone();
-					send_cursor(&mut host, peer_id, &key, &mut sequence_number, &message);
+					for message in &messages {
+						send_cursor(&mut host, peer_id, &key, &mut sequence_number, message);
+					}
 				}
 			}
 		}
-		if let Some(update) = position
-			&& let Some(peer_id) = connected_peer
-			&& let Some(message) = extensions.cursor(&update)
-		{
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_cursor(&mut host, peer_id, &key, &mut sequence_number, &message);
+		if let Some(update) = position {
+			let messages = extensions.cursor(&update);
+			if let Some(peer_id) = connected_peer {
+				let key = context.keys_rx.borrow().remote_input_key.clone();
+				for message in &messages {
+					send_cursor(&mut host, peer_id, &key, &mut sequence_number, message);
+				}
+			}
 		}
 
 		// Send the feedback messages that are waiting. Without a client they are dropped.

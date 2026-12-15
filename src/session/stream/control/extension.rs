@@ -112,8 +112,8 @@ impl Extensions {
 		self.cursor.active()
 	}
 
-	/// A change of the cursor: the message for the client, if it draws the cursor.
-	pub fn cursor(&mut self, update: &ferriscope::CursorUpdate) -> Option<Message> {
+	/// A change of the cursor: the messages for the client, if it draws the cursor.
+	pub fn cursor(&mut self, update: &ferriscope::CursorUpdate) -> Vec<Message> {
 		self.cursor.update(update, self.compositor.size())
 	}
 
