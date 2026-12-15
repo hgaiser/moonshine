@@ -26,6 +26,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
 use crate::session::stream::video::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::rate::{self, Outcome, PendingRateChange, RateRequest, RateResult, Reason, Status};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
 	EncodedFrame, FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange,
@@ -610,6 +611,7 @@ impl VideoPipeline {
 		start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
@@ -641,6 +643,7 @@ impl VideoPipeline {
 					start,
 					stats_tx,
 					sink,
+					rate_rx,
 				);
 			})
 			.map_err(|e| tracing::error!("Failed to start video pipeline thread: {e}"))?;
@@ -681,6 +684,7 @@ impl VideoPipelineInner {
 		mut start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
 	) {
 		tracing::debug!("Starting video pipeline.");
 
@@ -729,11 +733,58 @@ impl VideoPipelineInner {
 			hdr_metadata_tx,
 			stats_tx,
 			sink,
+			rate_rx,
 		) {
 			tracing::error!("Video encoding loop failed: {e}");
 		}
 
 		tracing::debug!("Video pipeline stopped.");
+	}
+
+	/// Apply a client's request to change the bitrate or frame rate. The bitrate goes to the
+	/// encoder on its next frame, without a key frame.
+	fn change_rate(
+		&self,
+		encoder: &mut StreamEncoder,
+		request: RateRequest,
+		bitrate_kbps: &mut u32,
+		fps_millihz: u32,
+	) -> RateResult {
+		let bitrate = if request.bitrate_kbps == 0 {
+			Outcome::UNCHANGED
+		} else {
+			let (kbps, outcome) = rate::plan_bitrate(request.bitrate_kbps, self.context.launch_bitrate_kbps);
+			let bitrate = self.context.encoder_bitrate(kbps, self.config.fec_percentage);
+			match encoder.set_bitrate(bitrate as u32) {
+				Ok(()) => {
+					*bitrate_kbps = kbps;
+					outcome
+				},
+				Err(e) => {
+					tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000);
+					Outcome::new(Status::Refused, Reason::EncoderFailed)
+				},
+			}
+		};
+		let rate = if request.fps_millihz == 0 {
+			// A query has nothing to change: its rate is invalid as a change.
+			if request.is_query() {
+				Outcome::new(Status::Refused, Reason::Invalid)
+			} else {
+				Outcome::UNCHANGED
+			}
+		} else if !rate::FRAME_RATES_MILLIHZ.contains(&request.fps_millihz) {
+			Outcome::new(Status::Refused, Reason::Invalid)
+		} else {
+			// The compositor runs at the rate of the launch.
+			Outcome::new(Status::Refused, Reason::Disabled)
+		};
+		RateResult {
+			bitrate_kbps: *bitrate_kbps,
+			fps_millihz,
+			bitrate,
+			rate,
+		}
 	}
 
 	fn create_encoder(&self) -> Result<(VideoContext, StreamEncoder), String> {
@@ -861,6 +912,7 @@ impl VideoPipelineInner {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		mut rate_rx: mpsc::UnboundedReceiver<PendingRateChange>,
 	) -> Result<(), String> {
 		let ctx = &self.context;
 
@@ -945,6 +997,11 @@ impl VideoPipelineInner {
 		// An invalidation recovered and its recovery frame isn't submitted yet: the client
 		// drops every frame until it arrives, so a static screen re-encodes the last frame.
 		let mut pending_recovery = false;
+
+		// The client's bitrate (in its unit) and the frame rate the stream runs at, which the
+		// client may change (see `rate`).
+		let mut bitrate_kbps = ctx.launch_bitrate_kbps;
+		let fps_millihz = ctx.fps_millihz;
 
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
@@ -1038,6 +1095,20 @@ impl VideoPipelineInner {
 					},
 					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
 				}
+			}
+
+			// Apply the client's bitrate and frame rate changes.
+			while let Ok(PendingRateChange { request, reply }) = rate_rx.try_recv() {
+				let result = self.change_rate(&mut encoder, request, &mut bitrate_kbps, fps_millihz);
+				tracing::info!(
+					"Rate change {}: {} kb/s ({:?}), {} mHz ({:?}).",
+					request.serial,
+					result.bitrate_kbps,
+					result.bitrate.status,
+					result.fps_millihz,
+					result.rate.status
+				);
+				let _ = reply.send(result);
 			}
 
 			// Try to receive a frame from compositor (with timeout).

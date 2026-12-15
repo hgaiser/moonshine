@@ -15,6 +15,7 @@ use crate::session::stream::{StartSignal, StartWaiter};
 mod gso_socket;
 mod packetizer;
 mod pipeline;
+pub(crate) mod rate;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
@@ -491,6 +492,24 @@ pub struct VideoStreamContext {
 
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
+
+	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
+	pub launch_bitrate_kbps: u32,
+
+	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
+	/// (a Moonlight launch). `None` when it is the encoder's own.
+	pub audio_bitrate: Option<usize>,
+}
+
+impl VideoStreamContext {
+	/// The encoder's bitrate, in bits per second, for a client bitrate of `kbps`.
+	pub fn encoder_bitrate(&self, kbps: u32, fec_percentage: u8) -> usize {
+		let bitrate = kbps as usize * 1000;
+		match self.audio_bitrate {
+			Some(audio_bitrate) => video_bitrate_within(bitrate, fec_percentage, audio_bitrate),
+			None => bitrate,
+		}
+	}
 }
 
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.
@@ -508,6 +527,8 @@ pub(crate) struct VideoStreamHandle {
 	resume_pending: Arc<AtomicBool>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
+	/// Bitrate and frame rate changes for the encode loop.
+	rate_tx: mpsc::UnboundedSender<rate::PendingRateChange>,
 }
 
 impl VideoStreamHandle {
@@ -543,6 +564,14 @@ impl VideoStreamHandle {
 	/// from a new UDP port, and firing immediately would send the IDR to the old address.
 	pub fn request_reset(&self) {
 		self.resume_pending.store(true, Ordering::Relaxed);
+	}
+
+	/// Ask the encode loop to change the bitrate or frame rate. The answer comes once the loop
+	/// has applied it, or never when the stream has stopped.
+	pub fn change_rate(&self, request: rate::RateRequest) -> tokio::sync::oneshot::Receiver<rate::RateResult> {
+		let (reply, answer) = tokio::sync::oneshot::channel();
+		let _ = self.rate_tx.send(rate::PendingRateChange { request, reply });
+		answer
 	}
 
 	/// The start signal, for external triggering (e.g. bench binary).
@@ -647,6 +676,8 @@ impl VideoStream {
 
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
 
+		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
+
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
@@ -675,6 +706,7 @@ impl VideoStream {
 			start.waiter(),
 			stats_tx,
 			sink_rx,
+			rate_rx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
@@ -684,6 +716,7 @@ impl VideoStream {
 			invalidate_tx,
 			resume_pending,
 			sink: Arc::new(sink_tx),
+			rate_tx,
 		})
 	}
 }

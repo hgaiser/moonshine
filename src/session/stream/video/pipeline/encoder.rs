@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use pixelforge::pyrowave::{PyroWaveChroma, PyroWaveColor, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat};
 use pixelforge::{
-	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, Source, StreamColor, VideoContext,
+	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, RateControl, Source, StreamColor,
+	VideoContext,
 };
 
 /// The encoder of a stream.
@@ -48,6 +49,31 @@ impl StreamEncoder {
 		match self {
 			Self::Video(encoder) => Some(encoder.conversion()),
 			Self::PyroWave(_) => None,
+		}
+	}
+
+	/// Set the bitrate, in bits per second, from the next frame on. A video encoder keeps its rate
+	/// control mode and goes on without a key frame; its peak cannot go over the one it was made
+	/// with. PyroWave's encoder is made again with the new frame budget.
+	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => {
+				let rate_control = match encoder.config().rate_control {
+					RateControl::Vbr { .. } => RateControl::Vbr {
+						target: bitrate,
+						max: bitrate,
+					},
+					_ => RateControl::Cbr { bitrate },
+				};
+				encoder.set_rate_control(rate_control)
+			},
+			Self::PyroWave(stream) => {
+				stream.max_frame_bytes = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
+					.with_bit_rate(u64::from(bitrate), stream.fps)
+					.max_frame_bytes;
+				stream.encoder = None;
+				Ok(())
+			},
 		}
 	}
 
@@ -153,6 +179,8 @@ pub(super) struct PyroWaveStream {
 	/// 16-bit planes, for an HDR session, whose HDR frames need them.
 	wide: bool,
 	max_frame_bytes: usize,
+	/// The frame rate the frame budget is for.
+	fps: f64,
 	/// What the next frames are, and the stream colour to encode them to.
 	source: Source,
 	color: StreamColor,
@@ -185,6 +213,7 @@ impl PyroWaveStream {
 			max_frame_bytes: PyroWaveConfig::new(width, height, chroma)
 				.with_bit_rate(bitrate, f64::from(fps))
 				.max_frame_bytes,
+			fps: f64::from(fps),
 			source,
 			color,
 			encoder: None,

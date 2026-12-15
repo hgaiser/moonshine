@@ -789,6 +789,8 @@ async fn run_benchmark(
 		max_reference_frames: 1,
 		full_range: false,
 		encrypt_video: false,
+		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
+		audio_bitrate: None,
 	};
 
 	let audio_ctx = AudioStreamContext {

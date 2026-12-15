@@ -733,6 +733,8 @@ impl SessionManager {
 			max_reference_frames: crate::rtsp::MAX_REFERENCES,
 			full_range: false,
 			encrypt_video: false,
+			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
+			audio_bitrate: None,
 		};
 		let audio = AudioStreamContext {
 			packet_duration_ms: 10,
