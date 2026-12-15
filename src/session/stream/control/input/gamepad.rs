@@ -121,6 +121,12 @@ enum GamepadCapability {
 
 	/// Has two touchpads (left and right, such as a Steam Deck); touch events name the touchpad.
 	DualTouchpad = 0x100,
+
+	/// A Steam Controller whose client plays the host's haptic reports on the real pad.
+	SteamHaptic = 0x800,
+
+	/// A Steam Controller whose client applies the host's settings writes to the real pad.
+	SteamSettings = 0x2000,
 }
 
 #[derive(Debug)]
@@ -129,6 +135,53 @@ pub(crate) struct GamepadInfo {
 	kind: GamepadKind,
 	capabilities: u16,
 	_supported_buttons: u32,
+	/// Which physical controller it is, when the client said so.
+	pub identity: Option<ControllerIdentity>,
+}
+
+/// Which physical controller a client's gamepad is (input packet 0x55000080): controller u8,
+/// reserved u8, then the USB vendor and product ID, little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerIdentity {
+	pub index: u8,
+	pub vendor: u16,
+	pub product: u16,
+}
+
+impl ControllerIdentity {
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
+		if buffer.len() < 6 {
+			tracing::warn!(
+				"Expected at least 6 bytes for a controller identity, got {}.",
+				buffer.len()
+			);
+			return Err(());
+		}
+		let index = buffer[0];
+		if index >= 16 {
+			tracing::warn!("Controller identity for controller {index}, but there are only 16.");
+			return Err(());
+		}
+		Ok(Self {
+			index,
+			vendor: u16::from_le_bytes([buffer[2], buffer[3]]),
+			product: u16::from_le_bytes([buffer[4], buffer[5]]),
+		})
+	}
+
+	/// The virtual pad closest to this controller, if Moonshine has one.
+	fn profile(&self) -> Option<ProfileKind> {
+		match (self.vendor, self.product) {
+			// DualShock 4 (both models) and its wireless adapter.
+			(0x054C, 0x05C4 | 0x09CC | 0x0BA0) => Some(ProfileKind::DualShock4),
+			// DualSense and DualSense Edge.
+			(0x054C, 0x0CE6 | 0x0DF2) => Some(ProfileKind::DualSense),
+			(0x057E, _) => Some(ProfileKind::SwitchPro),
+			(0x28DE, _) => Some(ProfileKind::SteamController),
+			(0x045E, _) => Some(ProfileKind::XboxOne),
+			_ => None,
+		}
+	}
 }
 
 impl GamepadInfo {
@@ -154,6 +207,7 @@ impl GamepadInfo {
 				.ok_or_else(|| tracing::warn!("Unknown gamepad kind: {}", buffer[1]))?,
 			capabilities: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
 			_supported_buttons: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
+			identity: None,
 		})
 	}
 
@@ -163,6 +217,7 @@ impl GamepadInfo {
 			kind: GamepadKind::Unknown,
 			capabilities: 0,
 			_supported_buttons: 0,
+			identity: None,
 		}
 	}
 
@@ -172,6 +227,9 @@ impl GamepadInfo {
 
 	/// The virtual pad for this pad.
 	fn profile(&self, motion_profile: MotionProfile) -> ProfileKind {
+		if let Some(profile) = self.identity.and_then(|identity| identity.profile()) {
+			return profile;
+		}
 		match self.kind {
 			GamepadKind::Xbox => return ProfileKind::XboxOne,
 			GamepadKind::PlayStation => return ProfileKind::DualSense,
@@ -473,11 +531,22 @@ impl Gamepad {
 
 		let id = u16::from(info.index);
 		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
+		let steam_haptic = info.has_capability(GamepadCapability::SteamHaptic);
+		let steam_settings = info.has_capability(GamepadCapability::SteamSettings);
 		let on_feedback = {
 			let feedback_tx = feedback_tx.clone();
 			move |feedback| {
-				// Only clients that say their pad has trigger motors expect trigger rumble.
-				if matches!(feedback, Feedback::TriggerRumble { .. }) && !trigger_rumble {
+				let wanted = match feedback {
+					// Only clients that say their pad has trigger motors expect trigger rumble.
+					Feedback::TriggerRumble { .. } => trigger_rumble,
+					// A client that plays the Steam Controller's haptic reports gets its rumble
+					// report as one of them, so not as rumble too.
+					Feedback::Rumble { .. } => !(steam_haptic && kind == ProfileKind::SteamController),
+					Feedback::SteamHaptic(_) => steam_haptic,
+					Feedback::SteamSettings { .. } => steam_settings,
+					_ => true,
+				};
+				if !wanted {
 					return;
 				}
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
@@ -645,12 +714,69 @@ fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
 			left,
 			right,
 		}),
+		// Controller u16, length u8, the report padded to 12 bytes.
+		Feedback::SteamHaptic(report) => {
+			let mut body = Vec::with_capacity(15);
+			body.extend(id.to_le_bytes());
+			body.push(report.len() as u8);
+			body.extend(&report);
+			body.resize(15, 0);
+			FeedbackCommand::Extension {
+				kind: STEAM_HAPTIC_MESSAGE,
+				body,
+			}
+		},
+		// Controller u16, command u8, count u8, the triples padded to 27 bytes.
+		Feedback::SteamSettings { command, triples } => {
+			let mut body = Vec::with_capacity(31);
+			body.extend(id.to_le_bytes());
+			body.push(command);
+			body.push(triples.len() as u8);
+			body.extend(triples.iter().flatten());
+			body.resize(31, 0);
+			FeedbackCommand::Extension {
+				kind: STEAM_SETTINGS_MESSAGE,
+				body,
+			}
+		},
 	}
 }
+
+/// Control message type of a Steam Controller haptic report for the client's pad.
+const STEAM_HAPTIC_MESSAGE: u16 = 0x5504;
+
+/// Control message type of a Steam Controller settings write for the client's pad.
+const STEAM_SETTINGS_MESSAGE: u16 = 0x5505;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_identity_picks_the_closest_pad() {
+		let identity = ControllerIdentity::from_bytes(&[2, 0, 0x4C, 0x05, 0xCC, 0x09, 0, 0]).unwrap();
+		assert_eq!(
+			identity,
+			ControllerIdentity {
+				index: 2,
+				vendor: 0x054C,
+				product: 0x09CC
+			}
+		);
+		// A PlayStation family pad that is a DualShock 4 gets a DualShock 4.
+		let mut pad = info(0x02, 0);
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualSense);
+		pad.identity = Some(identity);
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualShock4);
+		// An unknown controller keeps its family's pad.
+		pad.identity = Some(ControllerIdentity {
+			index: 2,
+			vendor: 0x1234,
+			product: 0x5678,
+		});
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualSense);
+		assert!(ControllerIdentity::from_bytes(&[16, 0, 0, 0, 0, 0]).is_err());
+	}
 
 	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
 		let mut bytes = vec![0, kind];

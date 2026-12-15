@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
+use self::gamepad::ControllerIdentity;
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
 use self::remap::{HoldToHome, HoldTransition};
@@ -52,6 +53,9 @@ enum InputEventType {
 	GamepadUpdate = 0x0000000C,
 	GamepadEnableHaptics = 0x0000000D,
 	Utf8Text = 0x00000017,
+	/// Which physical controller a gamepad is: its USB vendor and product ID, sent just before
+	/// its arrival.
+	ControllerIdentity = 0x55000080,
 }
 
 #[derive(Debug)]
@@ -74,6 +78,7 @@ enum InputEvent {
 	GamepadUpdate(GamepadUpdate),
 	GamepadEnableHaptics,
 	Utf8Text(String),
+	ControllerIdentity(ControllerIdentity),
 }
 
 impl InputEvent {
@@ -138,6 +143,9 @@ impl InputEvent {
 				Ok(InputEvent::GamepadUpdate(GamepadUpdate::from_bytes(&buffer[4..])?))
 			},
 			Some(InputEventType::GamepadEnableHaptics) => Ok(InputEvent::GamepadEnableHaptics),
+			Some(InputEventType::ControllerIdentity) => Ok(InputEvent::ControllerIdentity(
+				ControllerIdentity::from_bytes(&buffer[4..])?,
+			)),
 			Some(InputEventType::Utf8Text) => {
 				let text = String::from_utf8(buffer[4..].to_vec())
 					.map_err(|e| tracing::warn!("Invalid UTF-8 in text event: {e}"))?;
@@ -417,6 +425,8 @@ async fn run_gamepad_handler(
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
 
 	let gamepads = Arc::new(Mutex::new([const { None }; 16]));
+	// The identity a client sent for each controller, for its next arrival.
+	let mut identities: [Option<ControllerIdentity>; 16] = [None; 16];
 	let timer_wake = Arc::new(Notify::new());
 
 	// Spawn a timer task that advances gamepads with pending deadlines.
@@ -426,7 +436,14 @@ async fn run_gamepad_handler(
 
 	while let Ok(Some((command, feedback_tx))) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
 		match command {
-			InputEvent::GamepadInfo(gamepad) => {
+			InputEvent::ControllerIdentity(identity) => {
+				tracing::debug!("Controller identity: {identity:?}");
+				if let Some(slot) = identities.get_mut(usize::from(identity.index)) {
+					*slot = Some(identity);
+				}
+			},
+			InputEvent::GamepadInfo(mut gamepad) => {
+				gamepad.identity = identities.get(usize::from(gamepad.index)).copied().flatten();
 				tracing::debug!("Gamepad info: {gamepad:?}");
 				let idx = gamepad.index as usize;
 				if idx >= 16 {

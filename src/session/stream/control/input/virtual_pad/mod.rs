@@ -42,7 +42,18 @@ pub(crate) mod buttons {
 	pub const PADDLE4: u32 = 0x08_0000;
 	pub const TOUCHPAD: u32 = 0x10_0000;
 	pub const MISC: u32 = 0x20_0000;
+	/// A Steam Controller's right pad click and trigger clicks, apart from the touch and the
+	/// trigger's travel, from a client whose pad has them.
+	pub const RIGHT_PAD_CLICK: u32 = 0x0800_0000;
+	pub const LEFT_TRIGGER_CLICK: u32 = 0x1000_0000;
+	pub const RIGHT_TRIGGER_CLICK: u32 = 0x2000_0000;
 }
+
+/// The longest Steam Controller haptic report a client takes, report ID included.
+pub(crate) const STEAM_HAPTIC_REPORT_MAX: usize = 12;
+
+/// The most settings triples one Steam Controller settings write to a client carries.
+pub(crate) const STEAM_SETTINGS_TRIPLES_MAX: usize = 9;
 
 /// Standard gravity, in m/s².
 const GRAVITY: f32 = 9.80665;
@@ -208,6 +219,16 @@ pub(crate) enum Feedback {
 		red: u8,
 		green: u8,
 		blue: u8,
+	},
+	/// A Steam Controller haptic output report (0x80 to 0x85), report ID first, at most
+	/// [`STEAM_HAPTIC_REPORT_MAX`] bytes, for a client that plays it on its real pad.
+	SteamHaptic(Vec<u8>),
+	/// A Steam Controller settings write (0x87, with at most [`STEAM_SETTINGS_TRIPLES_MAX`]
+	/// register, low, high triples) or a reset to the defaults (0x8E, none), for a client that
+	/// applies it to its real pad.
+	SteamSettings {
+		command: u8,
+		triples: Vec<[u8; 3]>,
 	},
 	/// A DualSense adaptive trigger effect, as the DualSense report has it.
 	TriggerEffect {
