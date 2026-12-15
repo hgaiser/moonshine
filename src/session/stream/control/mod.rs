@@ -25,6 +25,7 @@ use crate::session::stream::video::VideoStreamHandle;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
+mod roaming;
 
 /// When a client was last heard from. The session stops after `stream_timeout` without a client:
 /// Moonlight's pings and an attached browser both keep it alive.
@@ -354,6 +355,8 @@ impl ControlStream {
 			address: Some(socket_address),
 			peer_count: 128,
 			channel_limit: 0x30,
+			// Roaming datagrams share the port with ENet.
+			intercept: Some(roaming::is_roaming),
 			..Default::default()
 		};
 
@@ -537,6 +540,9 @@ async fn run_control_loop(
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
+
+	// Moves the session when the client's address changes.
+	let mut roaming = roaming::Roaming::new();
 	let mut send_hdr_mode = false;
 	let mut audio_triggered = false;
 	// Track which peer slot the client is connected to.
@@ -589,6 +595,32 @@ async fn run_control_loop(
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				if connected_peer == Some(peer_id) {
 					connected_peer = None;
+				}
+			},
+			Ok(Some(Event::Intercepted { address, data })) => {
+				let current = connected_peer.and_then(|peer_id| Some((peer_id, host.peer(peer_id)?.address())));
+				let launch_key = context.keys_rx.borrow().remote_input_key.clone();
+				match roaming.handle(
+					&launch_key,
+					&data,
+					address,
+					current.map(|(_, address)| address),
+					std::time::Instant::now(),
+				) {
+					Some(roaming::Action::Reply(answer)) => {
+						let _ = host.send_to(&answer, address).await;
+					},
+					Some(roaming::Action::Move(answer)) => {
+						if let Some((peer_id, old)) = current {
+							host.set_peer_address(peer_id, address);
+							tracing::info!("client roamed {old} -> {address}");
+							let _ = host.send_to(&answer, address).await;
+							// Media follows the client's next pings; its first frame there is a
+							// key frame.
+							video_handle.request_idr_frame();
+						}
+					},
+					None => {},
 				}
 			},
 			Ok(Some(Event::Receive { ref packet, .. })) => {

@@ -112,7 +112,9 @@ tempfile = "3.27.0"
 [profile.dev.package.fec-rs]
 opt-level = 3
 
-# Nightjar support needs changes to ferriscope that are not released yet. The branch builds with
-# the sibling worktree `../ferriscope-nightjar` (branch `nightjar`).
+# Nightjar support needs changes to ferriscope and tokio-enet that are not released yet. The branch
+# builds with the sibling worktrees `../ferriscope-nightjar` and `../tokio-enet-nightjar` (branch
+# `nightjar` of each).
 [patch.crates-io]
 ferriscope = { path = "../ferriscope-nightjar" }
+tokio-enet = { path = "../tokio-enet-nightjar" }
