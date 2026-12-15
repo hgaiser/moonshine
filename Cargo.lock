@@ -2388,6 +2388,7 @@ dependencies = [
  "hyper",
  "hyper-tungstenite",
  "hyper-util",
+ "quinn-proto",
  "rustls",
  "serde",
  "serde_json",
