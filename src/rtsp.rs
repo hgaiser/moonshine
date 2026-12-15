@@ -19,6 +19,7 @@ use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::SurroundParams;
+use crate::session::stream::audio::microphone_stream;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoChromaSampling;
@@ -67,6 +68,7 @@ enum EncryptionFlags {
 	ControlV2 = 0x01,
 	Video = 0x02,
 	Audio = 0x04,
+	Microphone = 0x08,
 }
 
 fn video_bitrate_bps(kbps: usize) -> Option<usize> {
@@ -155,6 +157,10 @@ impl RtspServer {
 
 	fn encryption_flags_supported(&self) -> u8 {
 		let mut flags = EncryptionFlags::ControlV2 as u8 | EncryptionFlags::Audio as u8;
+		// Microphone packets are always encrypted.
+		if self.audio_config.microphone {
+			flags |= EncryptionFlags::Microphone as u8;
+		}
 		if self.video_config.encrypt {
 			flags |= EncryptionFlags::Video as u8;
 		}
@@ -194,6 +200,10 @@ impl RtspServer {
 		));
 		for config in [OPUS_SURROUND714, OPUS_HIGH_SURROUND714] {
 			result.push_str(&format!("a=fmtp:97 surround-params={}\n", config.comma_params()));
+		}
+
+		if self.audio_config.microphone {
+			result.push_str(&microphone_stream::describe_lines(self.audio_config.microphone_port));
 		}
 
 		result.push_str(&crate::extensions::describe_lines(extensions));
@@ -255,6 +265,25 @@ impl RtspServer {
 						Some("video") => ("video", self.video_config.port),
 						Some("audio") => ("audio", self.audio_config.port),
 						Some("control") => ("control", self.control_config.port),
+						Some("mic") if self.audio_config.microphone => {
+							tracing::debug!(
+								"Responding with server_port={} for stream 'mic'.",
+								self.audio_config.microphone_port
+							);
+							return rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
+								.header(headers::CSEQ, cseq.to_string())
+								.header(headers::SESSION, "MoonshineSession;timeout = 90".to_string())
+								.header(
+									headers::TRANSPORT,
+									format!("server_port={}", self.audio_config.microphone_port),
+								)
+								.header(
+									rtsp_types::HeaderName::from_static_str(microphone_stream::FRAMING_HEADER)
+										.expect("a valid header name"),
+									"1".to_string(),
+								)
+								.build(Vec::new());
+						},
 						Some(stream) => {
 							tracing::warn!("Unknown stream '{stream}'");
 							return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
@@ -546,6 +575,10 @@ impl RtspServer {
 			qos: audio_qos_type != "0",
 			audio_config,
 			encrypt_audio: client_encryption_flags & EncryptionFlags::Audio as u8 != 0,
+			microphone_single_framing: get_optional_sdp_attribute::<u8>(
+				&sdp_session,
+				microphone_stream::FRAMING_ATTRIBUTE,
+			) == Some(1),
 		};
 
 		if self
