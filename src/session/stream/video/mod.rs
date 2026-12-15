@@ -13,6 +13,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 pub(crate) mod congestion;
+mod gf16;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
@@ -493,6 +494,9 @@ pub struct VideoStreamContext {
 	/// Whether each frame carries its capture time after the frame header
 	/// (`x-ml-video.captureTiming:1`).
 	pub capture_timing: bool,
+
+	/// Whether the client asked for GF(2^16) video FEC (`x-rl-video[0].fecGf16:1`).
+	pub fec_gf16: bool,
 
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,

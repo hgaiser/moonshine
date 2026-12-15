@@ -67,6 +67,8 @@ pub fn describe_lines(launch: &LaunchExtensions) -> String {
 	// Client roaming, wire format version 1.
 	let mut lines = String::from("a=x-rl-roaming:1\n");
 	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
+	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
+	lines.push_str("a=x-rl-video.fecGf16:1\n");
 	let ids = control_ids(launch);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
@@ -109,7 +111,8 @@ pub fn serverinfo_fields() -> String {
 		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
 		 <AudioLayouts>15</AudioLayouts>\
 		 <HdrFormats>{HDR_FORMATS}</HdrFormats>\
-		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>"
+		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>\
+		 <FecGf16Version>1</FecGf16Version>"
 	)
 }
 
@@ -121,7 +124,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530\n"
 		);
 	}
 
@@ -132,7 +135,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553C\n"
 		);
 	}
 
