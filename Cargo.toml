@@ -89,6 +89,7 @@ smithay = { package = "ferriscope-smithay", version = "0.7.3", default-features 
 ] }
 quinn-udp = "0.6.1"
 socket2 = "0.6.4"
+spake2 = "0.4.0"
 steamlocate = "2.1.0"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
@@ -106,6 +107,7 @@ which = "8.0.3"
 x509-parser = "0.18.1"
 yaml_serde = "0.10"
 zbus = { version = "5.18.0", features = ["blocking"] }
+zeroize = "1.8"
 if-addrs = "0.15"
 
 [dev-dependencies]

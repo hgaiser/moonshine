@@ -154,10 +154,12 @@ pub fn serverinfo_fields() -> String {
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
 		 <LtrAckVersion>1</LtrAckVersion>\
-		 <SessionCiphers>{}</SessionCiphers>",
+		 <SessionCiphers>{}</SessionCiphers>\
+		 <PairingPakeVersion>{}</PairingPakeVersion>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
-		cipher::OFFERED
+		cipher::OFFERED,
+		crate::pake::PAKE_VERSION
 	)
 }
 
@@ -216,6 +218,11 @@ mod tests {
 			assert_eq!(hdr_format(value), None);
 		}
 		assert!(serverinfo_fields().contains("<HdrFormats>131</HdrFormats>"));
+	}
+
+	#[test]
+	fn pake_pairing_is_offered() {
+		assert!(serverinfo_fields().contains("<PairingPakeVersion>1</PairingPakeVersion>"));
 	}
 
 	#[test]

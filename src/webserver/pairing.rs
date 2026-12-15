@@ -156,6 +156,7 @@ async fn get_server_cert(
 			server_challenge: None,
 			client_hash: None,
 			since: std::time::SystemTime::now(),
+			kind: crate::clients::PairingKind::Legacy,
 		};
 		let notify = pending_client.pin_notify.clone();
 
@@ -171,7 +172,22 @@ async fn get_server_cert(
 		notify
 	};
 
-	// Emit a notification, allowing the user to automatically open the PIN page.
+	announce_pin_request(local_address, http_port, &unique_id);
+
+	tokio::select! {
+		_ = pin_notifier.notified() => {},
+		_ = shutdown.wait_shutdown_triggered() => {
+			tracing::info!("Shutdown triggered, aborting pairing.");
+			return bad_request("Server is shutting down.".to_string());
+		},
+	}
+
+	paired_xml_response(format!("<plaincert>{}</plaincert>", hex::encode(server_pem_str)))
+}
+
+/// Emit a notification for a pairing request, allowing the user to automatically open the PIN
+/// page.
+pub(super) fn announce_pin_request(local_address: Option<SocketAddr>, http_port: u16, unique_id: &str) {
 	if let Some(local_address) = local_address {
 		let pin_address = SocketAddr::new(local_address.ip(), http_port);
 		let pin_url = format!("http://{pin_address}/pin?uniqueid={unique_id}");
@@ -201,16 +217,6 @@ async fn get_server_cert(
 				Ok::<(), ()>(())
 			});
 	}
-
-	tokio::select! {
-		_ = pin_notifier.notified() => {},
-		_ = shutdown.wait_shutdown_triggered() => {
-			tracing::info!("Shutdown triggered, aborting pairing.");
-			return bad_request("Server is shutting down.".to_string());
-		},
-	}
-
-	paired_xml_response(format!("<plaincert>{}</plaincert>", hex::encode(server_pem_str)))
 }
 
 fn client_challenge(mut params: HashMap<String, String>, client_manager: &ClientManager) -> Response<Full<Bytes>> {
