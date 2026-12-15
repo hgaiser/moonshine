@@ -44,6 +44,9 @@ pub struct LaunchExtensions {
 	/// encoder keeps the newest one it acknowledged, to recover from a loss longer than its
 	/// reference window without a key frame.
 	pub ltr_ack: bool,
+	/// The luminance of the client's display, as the client measured it (`rlHdrPeakNits`,
+	/// `rlHdrMaxFallNits`, `rlHdrMinMillinits`). Apps are told to target it.
+	pub hdr_calibration: Option<HdrCalibration>,
 }
 
 impl LaunchExtensions {
@@ -58,8 +61,91 @@ impl LaunchExtensions {
 				.and_then(|value| FecChoice::parse(&value))
 				.unwrap_or_default(),
 			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
+			hdr_calibration: HdrCalibration::from_params(params),
 		}
 	}
+}
+
+/// The luminance range of the client's HDR display, which the client measured with its own test
+/// patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HdrCalibration {
+	/// The darkest level the display shows, in thousandths of a nit (0 to 500).
+	pub min_millinits: u16,
+	/// The brightest level in a small window, in nits (200 to 4000).
+	pub peak_nits: u16,
+	/// The brightest level over the whole frame (MaxFALL), in nits (100 to 2000, and not more
+	/// than the peak).
+	pub max_fall_nits: u16,
+}
+
+impl HdrCalibration {
+	/// Valid peaks are clamped into this range.
+	const PEAK_NITS: std::ops::RangeInclusive<u16> = 200..=4000;
+	/// The full-frame level is clamped into this range, and to the peak.
+	const MAX_FALL_NITS: std::ops::RangeInclusive<u16> = 100..=2000;
+	/// The black level is clamped to this.
+	const MAX_MIN_MILLINITS: u16 = 500;
+	/// The black level when the client sends none.
+	const DEFAULT_MIN_MILLINITS: u16 = 50;
+	/// The largest number the client may send for any of the three.
+	const MAX_SENT: u32 = 10_000;
+
+	/// Takes the three calibration parameters out of a `/launch` query.
+	///
+	/// The peak is required. A missing full-frame level is two fifths of the peak, a missing black
+	/// level 0.05 nits. A value that is not a decimal number, or is out of the range a client may
+	/// send (1 to 10000, 0 to 10000 for the black level), drops the whole set; the others are
+	/// clamped into the range of a display.
+	fn from_params(params: &mut HashMap<String, String>) -> Option<Self> {
+		// Each is taken out, also when the set is dropped.
+		let peak = params.remove("rlHdrPeakNits");
+		let max_fall = params.remove("rlHdrMaxFallNits");
+		let min = params.remove("rlHdrMinMillinits");
+
+		let peak = Self::number(&peak?).filter(|peak| (1..=Self::MAX_SENT).contains(peak))?;
+		let peak_nits = clamp(peak, Self::PEAK_NITS);
+		let max_fall = match max_fall {
+			Some(value) => Self::number(&value).filter(|fall| (1..=Self::MAX_SENT).contains(fall))?,
+			None => u32::from(peak_nits) * 2 / 5,
+		};
+		let fall_limit = *Self::MAX_FALL_NITS.end();
+		let max_fall_nits = clamp(max_fall, *Self::MAX_FALL_NITS.start()..=peak_nits.min(fall_limit));
+		let min = match min {
+			Some(value) => Self::number(&value).filter(|min| *min <= Self::MAX_SENT)?,
+			None => u32::from(Self::DEFAULT_MIN_MILLINITS),
+		};
+		let min_millinits = clamp(min, 0..=Self::MAX_MIN_MILLINITS);
+		Some(Self {
+			min_millinits,
+			peak_nits,
+			max_fall_nits,
+		})
+	}
+
+	/// A whole number of ASCII digits, spaces around it allowed.
+	fn number(value: &str) -> Option<u32> {
+		let value = value.trim();
+		if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+			return None;
+		}
+		value.parse().ok()
+	}
+
+	/// The display's luminance as ferriscope reports it to apps.
+	pub fn display_luminance(&self) -> ferriscope::DisplayLuminance {
+		ferriscope::DisplayLuminance {
+			// In 0.0001 nits.
+			min: u32::from(self.min_millinits) * 10,
+			max: u32::from(self.peak_nits),
+			max_frame_average: u32::from(self.max_fall_nits),
+		}
+	}
+}
+
+/// `value` clamped into `range`.
+fn clamp(value: u32, range: std::ops::RangeInclusive<u16>) -> u16 {
+	value.clamp(u32::from(*range.start()), u32::from(*range.end())) as u16
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -154,6 +240,7 @@ pub fn serverinfo_fields() -> String {
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
 		 <LtrAckVersion>1</LtrAckVersion>\
+		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <PairingPakeVersion>{}</PairingPakeVersion>",
 		pcm::OFFERED_CODECS,
@@ -229,5 +316,130 @@ mod tests {
 	fn all_session_ciphers_are_offered() {
 		assert!(serverinfo_fields().contains("<SessionCiphers>7</SessionCiphers>"));
 		assert!(describe_lines(&LaunchExtensions::default()).contains("a=x-rl-cipher:7\n"));
+	}
+
+	/// The calibration of a launch with these parameters, checking they are all taken out.
+	fn calibration(pairs: &[(&str, &str)]) -> Option<HdrCalibration> {
+		let mut params: HashMap<String, String> = pairs
+			.iter()
+			.map(|(key, value)| (key.to_string(), value.to_string()))
+			.collect();
+		let launch = LaunchExtensions::from_params(&mut params);
+		assert!(params.is_empty(), "{params:?}");
+		launch.hdr_calibration
+	}
+
+	fn volume(min_millinits: u16, peak_nits: u16, max_fall_nits: u16) -> Option<HdrCalibration> {
+		Some(HdrCalibration {
+			min_millinits,
+			peak_nits,
+			max_fall_nits,
+		})
+	}
+
+	#[test]
+	fn hdr_calibration_is_offered() {
+		assert!(serverinfo_fields().contains("<HdrCalibrationVersion>1</HdrCalibrationVersion>"));
+	}
+
+	#[test]
+	fn a_full_calibration_is_taken_as_sent() {
+		assert_eq!(
+			calibration(&[
+				("rlHdrPeakNits", "600"),
+				("rlHdrMaxFallNits", "240"),
+				("rlHdrMinMillinits", "50")
+			]),
+			volume(50, 600, 240)
+		);
+		assert_eq!(
+			calibration(&[
+				("rlHdrPeakNits", " 1450 "),
+				("rlHdrMaxFallNits", "620"),
+				("rlHdrMinMillinits", "0")
+			]),
+			volume(0, 1450, 620)
+		);
+	}
+
+	#[test]
+	fn without_a_peak_there_is_no_calibration() {
+		assert_eq!(calibration(&[]), None);
+		assert_eq!(
+			calibration(&[("rlHdrMaxFallNits", "240"), ("rlHdrMinMillinits", "50")]),
+			None
+		);
+	}
+
+	#[test]
+	fn missing_levels_follow_the_peak() {
+		// Two fifths of the peak, and 0.05 nits.
+		assert_eq!(calibration(&[("rlHdrPeakNits", "1500")]), volume(50, 1500, 600));
+		// Two fifths of a 200 nit peak is under the lowest full-frame level.
+		assert_eq!(calibration(&[("rlHdrPeakNits", "200")]), volume(50, 200, 100));
+		// From the clamped peak.
+		assert_eq!(calibration(&[("rlHdrPeakNits", "9000")]), volume(50, 4000, 1600));
+	}
+
+	#[test]
+	fn levels_are_clamped_to_a_display() {
+		assert_eq!(calibration(&[("rlHdrPeakNits", "150")]), volume(50, 200, 100));
+		assert_eq!(calibration(&[("rlHdrPeakNits", "1")]), volume(50, 200, 100));
+		assert_eq!(calibration(&[("rlHdrPeakNits", "10000")]), volume(50, 4000, 1600));
+		// The full-frame level is never more than the peak, nor 2000.
+		assert_eq!(
+			calibration(&[("rlHdrPeakNits", "300"), ("rlHdrMaxFallNits", "350")]),
+			volume(50, 300, 300)
+		);
+		assert_eq!(
+			calibration(&[("rlHdrPeakNits", "4000"), ("rlHdrMaxFallNits", "3000")]),
+			volume(50, 4000, 2000)
+		);
+		assert_eq!(
+			calibration(&[("rlHdrPeakNits", "600"), ("rlHdrMaxFallNits", "1")]),
+			volume(50, 600, 100)
+		);
+		assert_eq!(
+			calibration(&[("rlHdrPeakNits", "600"), ("rlHdrMinMillinits", "501")]),
+			volume(500, 600, 240)
+		);
+		assert_eq!(
+			calibration(&[("rlHdrPeakNits", "600"), ("rlHdrMinMillinits", "10000")]),
+			volume(500, 600, 240)
+		);
+	}
+
+	#[test]
+	fn a_bad_value_drops_the_whole_calibration() {
+		for peak in ["0", "10001", "+600", "-600", "6e2", "600.0", "", "abc", "99999999999"] {
+			assert_eq!(calibration(&[("rlHdrPeakNits", peak)]), None, "{peak:?}");
+		}
+		for fall in ["0", "10001", "abc", ""] {
+			assert_eq!(
+				calibration(&[("rlHdrPeakNits", "600"), ("rlHdrMaxFallNits", fall)]),
+				None,
+				"{fall:?}"
+			);
+		}
+		for min in ["10001", "-1", "0.05", ""] {
+			assert_eq!(
+				calibration(&[("rlHdrPeakNits", "600"), ("rlHdrMinMillinits", min)]),
+				None,
+				"{min:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn apps_get_the_calibration_in_protocol_units() {
+		let display = volume(50, 600, 240).unwrap().display_luminance();
+		assert_eq!(
+			display,
+			ferriscope::DisplayLuminance {
+				min: 500,
+				max: 600,
+				max_frame_average: 240,
+			}
+		);
 	}
 }

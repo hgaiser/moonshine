@@ -345,6 +345,8 @@ pub(crate) struct ControlStreamContext {
 	pub capture_timing: bool,
 	/// The client asked for the state of the app's start.
 	pub launch_curtain: bool,
+	/// The HDR metadata to send while the content declares none.
+	pub hdr_fallback: HdrMetadata,
 }
 
 impl ControlStreamContext {
@@ -360,6 +362,11 @@ impl ControlStreamContext {
 			hdr: hdr_effective,
 			capture_timing,
 			launch_curtain: ctx.extensions.launch_curtain,
+			hdr_fallback: HdrMetadata::fallback_for(
+				ctx.extensions
+					.hdr_calibration
+					.map(|calibration| calibration.display_luminance()),
+			),
 		}
 	}
 }
@@ -581,12 +588,13 @@ fn send_hdr_state(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
 	state: &HdrModeState,
+	fallback: HdrMetadata,
 	key: &SessionKeyData,
 	sequence_number: &mut u32,
 	label: &str,
 ) {
 	let metadata = if state.enabled {
-		Some(state.metadata.unwrap_or_else(HdrMetadata::fallback))
+		Some(state.metadata.unwrap_or(fallback))
 	} else {
 		None
 	};
@@ -902,7 +910,15 @@ async fn run_control_loop(
 				let state = hdr_metadata_rx.borrow_and_update().clone();
 				let key = context.keys_rx.borrow().clone();
 				tracing::info!("Informing client: HDR session");
-				send_hdr_state(&mut host, peer_id, &state, &key, &mut sequence_number, "initial");
+				send_hdr_state(
+					&mut host,
+					peer_id,
+					&state,
+					context.hdr_fallback,
+					&key,
+					&mut sequence_number,
+					"initial",
+				);
 			}
 		}
 
@@ -917,6 +933,7 @@ async fn run_control_loop(
 				&mut host,
 				peer_id,
 				&state,
+				context.hdr_fallback,
 				&key,
 				&mut sequence_number,
 				"metadata update",

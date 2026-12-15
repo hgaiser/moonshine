@@ -196,6 +196,9 @@ pub(crate) struct CompositorContext {
 	/// The refresh rate in thousandths of a hertz.
 	pub refresh_rate_millihz: u32,
 	pub hdr: bool,
+	/// The luminance of the client's display, when the client measured it: HDR apps are told to
+	/// target it.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
 	/// The application's Steam integration (gamescope's `-e`).
 	pub steam_integration: bool,
 	/// The session's folder in the runtime directory, which the application's sandbox shares with the host.
@@ -254,6 +257,10 @@ impl From<&SessionContext> for CompositorContext {
 			height: ctx.resolution.1,
 			refresh_rate_millihz: ctx.refresh_rate_millihz,
 			hdr: ctx.hdr,
+			display_luminance: ctx
+				.extensions
+				.hdr_calibration
+				.map(|calibration| calibration.display_luminance()),
 			steam_integration: ctx.application.steam_integration,
 			shared_dir: None,
 		}
@@ -292,6 +299,8 @@ fn build_ferriscope_config(
 		// HDR output needs both the host configuration and a client that can
 		// display it.
 		hdr: config.hdr && context.hdr,
+		// Without it apps are told of a generic 1000 nit display.
+		display_luminance: context.display_luminance.filter(|_| config.hdr && context.hdr),
 		seat: ferriscope::SeatConfig {
 			keyboard: (&config.keyboard).into(),
 			..ferriscope::SeatConfig::default()
@@ -453,6 +462,7 @@ mod tests {
 			height: 1080,
 			refresh_rate_millihz: 60_000,
 			hdr: false,
+			display_luminance: None,
 			steam_integration: false,
 			shared_dir: None,
 		}
@@ -560,6 +570,34 @@ mod tests {
 			ferriscope::FrameOutput::Channel(c) if c.pool_size == 3
 		));
 		assert!(forwarded.command.is_none(), "Moonshine spawns the app, not ferriscope");
+	}
+
+	#[test]
+	fn hdr_apps_target_the_client_display_when_it_was_measured() {
+		let display = ferriscope::DisplayLuminance {
+			min: 500,
+			max: 600,
+			max_frame_average: 240,
+		};
+		let forward = |config: &CompositorConfig, hdr: bool, display_luminance| {
+			let context = CompositorContext {
+				hdr,
+				display_luminance,
+				..context()
+			};
+			build_ferriscope_config(config, &context, "/dev/dri/renderD128".into(), None).display_luminance
+		};
+		let config = CompositorConfig::default();
+		assert_eq!(forward(&config, true, Some(display)), Some(display));
+		// Not measured: ferriscope's generic display.
+		assert_eq!(forward(&config, true, None), None);
+		// Only for an HDR session.
+		assert_eq!(forward(&config, false, Some(display)), None);
+		let sdr_host = CompositorConfig {
+			hdr: false,
+			..CompositorConfig::default()
+		};
+		assert_eq!(forward(&sdr_host, true, Some(display)), None);
 	}
 
 	/// Regression: the adapter must not leave ferriscope at a one-frame pool,
