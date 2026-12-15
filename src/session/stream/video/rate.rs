@@ -158,6 +158,8 @@ pub(crate) enum StreamChange {
 	Reshape(Shape),
 	/// The most the path takes now, in kb/s of the client's unit (see `congestion`).
 	Congestion(u32),
+	/// The share of video FEC changed: the encoder's bitrate follows.
+	Fec,
 }
 
 /// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate

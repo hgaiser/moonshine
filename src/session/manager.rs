@@ -742,6 +742,8 @@ impl SessionManager {
 			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
 			audio_bitrate: None,
 			counters: Default::default(),
+			fec_choice: Default::default(),
+			fec_percent: Default::default(),
 		};
 		let audio = AudioStreamContext {
 			microphone_single_framing: false,
