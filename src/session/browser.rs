@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::{AudioSink, MicrophonePacket, OpusStreamConfig};
+use crate::session::stream::control::FeedbackCommand;
+use crate::session::stream::control::extension::Extensions;
 use crate::session::stream::video::{EncodedFrame, VideoFormat, VideoSink};
 use crate::session::{ActiveSession, SessionControls};
 
@@ -35,6 +37,8 @@ pub enum BrowserCommand {
 	Microphone { sequence: u32, data: Vec<u8> },
 	/// The user stopped the session.
 	Stop,
+	/// An extension control message, as a Nightjar client sends it on the control stream.
+	Control { kind: u16, body: Vec<u8> },
 }
 
 /// What the session sends to the browser, besides video and audio.
@@ -203,6 +207,17 @@ async fn run_browser_client(
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	let (feedback_tx, mut feedback_rx) = mpsc::channel(16);
+	// The extension messages, as on a Moonlight client's control stream; their answers go out as
+	// feedback.
+	let compositor = controls.input.compositor().clone();
+	let mut extensions = Extensions::new(
+		feedback_tx.clone(),
+		controls.video.clone(),
+		compositor.clone(),
+		controls.input.permissions(),
+	);
+	let mut copies = compositor.copies();
+	let mut cursor_updates = compositor.cursor_updates();
 	let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
 	let microphone = controls.audio.microphone().cloned();
 	let mut microphone_wanted = microphone.as_ref().map(|microphone| {
@@ -216,10 +231,12 @@ async fn run_browser_client(
 		tokio::select! {
 			_ = stop.wait_shutdown_triggered() => {
 				let _ = events.try_send(BrowserEvent::Ended("The session ended.".to_string()));
+				extensions.client_left();
 				return;
 			},
 			_ = link.detach.notified() => {
 				let _ = events.try_send(BrowserEvent::Ended("Another client took over the session.".to_string()));
+				extensions.client_left();
 				return;
 			},
 			_ = keepalive.tick() => controls.keepalive.touch(),
@@ -242,13 +259,40 @@ async fn run_browser_client(
 				},
 				Some(BrowserCommand::Stop) => {
 					tracing::info!("The browser stopped the session.");
+					extensions.client_left();
 					let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 					return;
 				},
+				Some(BrowserCommand::Control { kind, body }) => extensions.handle(kind, &body),
 				None => break,
 			},
 			Some(feedback) = feedback_rx.recv() => {
 				let _ = events.try_send(BrowserEvent::Feedback(feedback.as_packet()));
+			},
+			copy = copies.recv() => match copy {
+				Ok(copy) => {
+					if let Some(message) = extensions.copied(&copy) {
+						let _ = events.try_send(BrowserEvent::Feedback(message.as_packet()));
+					}
+				},
+				Err(broadcast::error::RecvError::Lagged(_)) => {},
+				Err(broadcast::error::RecvError::Closed) => copies = compositor.copies(),
+			},
+			update = cursor_updates.recv() => match update {
+				Ok(update) => {
+					if let Some(message) = extensions.cursor(&update) {
+						let packet = FeedbackCommand::Extension { kind: message.kind, body: message.body }.as_packet();
+						// The look is a state: wait for room rather than lose it.
+						let _ = events.send(BrowserEvent::Feedback(packet)).await;
+					}
+				},
+				// Changes were lost: report the whole state again.
+				Err(broadcast::error::RecvError::Lagged(_)) => {
+					if extensions.cursor_active() {
+						compositor.set_cursor_separate(true);
+					}
+				},
+				Err(broadcast::error::RecvError::Closed) => cursor_updates = compositor.cursor_updates(),
 			},
 			Some(wanted) = microphone_changed(&mut microphone_wanted) => {
 				// A state, not a notice: wait for room rather than lose it.
@@ -256,6 +300,8 @@ async fn run_browser_client(
 			},
 		}
 	}
+
+	extensions.client_left();
 
 	// The browser went away. Unless another client took over meanwhile, the frames go back to
 	// GameStream, where they wait for a Moonlight client, and the session stops after

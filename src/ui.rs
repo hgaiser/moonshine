@@ -2076,6 +2076,7 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 				},
 				ClientEvent::Microphone { sequence, data } => BrowserCommand::Microphone { sequence, data },
 				ClientEvent::Stop => BrowserCommand::Stop,
+				ClientEvent::Control { kind, body } => BrowserCommand::Control { kind, body },
 			};
 			if commands.send(command).await.is_err() {
 				break;

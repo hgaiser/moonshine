@@ -38,8 +38,9 @@
 //! | browser | 4 stop | none: stop the session |
 //! | browser | 5 ping | browser time f64 (ms) |
 //! | browser | 6 invalidate | first frame u32, last frame u32: frames from `first` were lost, and `last` is the newest frame seen; the server sends a recovery frame that does not refer to them, or a key frame |
+//! | browser | 7 control | an extension control message: its type u16, then its payload: the stream's size and frame rate (0x5532), its bitrate (0x553C), clipboard sync (0x5508), cursor shapes (0x5540) |
 //! | server | 1 ready | JSON [`StreamParams`] |
-//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on) |
+//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on): its type u16, its length u16, its payload. Extension messages come this way too: rate change answers (0x553C), clipboard sync (0x5508), cursor shapes (0x5541) and positions (0x5542) |
 //! | server | 3 ended | the reason, UTF-8 |
 //! | server | 4 pong | the browser time f64 from the ping, server time u64 (µs) |
 //! | server | 5 error | what went wrong, UTF-8 |
@@ -153,6 +154,8 @@ pub enum ClientEvent {
 	Microphone { sequence: u32, data: Vec<u8> },
 	/// Stop the session.
 	Stop,
+	/// An extension control message: its type and payload.
+	Control { kind: u16, body: Vec<u8> },
 }
 
 /// What the backend tells the browser, besides video and audio.
@@ -223,6 +226,7 @@ const CLIENT_KEY_FRAME: u8 = 3;
 const CLIENT_STOP: u8 = 4;
 const CLIENT_PING: u8 = 5;
 const CLIENT_INVALIDATE: u8 = 6;
+const CLIENT_CONTROL: u8 = 7;
 
 const SERVER_READY: u8 = 1;
 const SERVER_FEEDBACK: u8 = 2;
@@ -860,6 +864,15 @@ async fn read_commands(mut recv: RecvStream, commands: mpsc::Sender<ClientEvent>
 				ClientEvent::InvalidateReferenceFrames { first, last }
 			},
 			CLIENT_STOP => ClientEvent::Stop,
+			CLIENT_CONTROL => {
+				let Some((kind, body)) = payload.split_first_chunk::<2>() else {
+					continue;
+				};
+				ClientEvent::Control {
+					kind: u16::from_le_bytes(*kind),
+					body: body.to_vec(),
+				}
+			},
 			CLIENT_PING => {
 				if let Ok(bytes) = <[u8; 8]>::try_from(payload.as_slice()) {
 					let _ = pongs.try_send(f64::from_le_bytes(bytes));

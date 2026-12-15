@@ -611,6 +611,8 @@ async fn run_control_loop(
 			&& let Some(peer_id) = connected_peer.take()
 		{
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
+			// The cursor and the frame timing go back to the session, for the browser.
+			extensions.client_left();
 			let key = context.keys_rx.borrow().remote_input_key.clone();
 			send_to_peer(
 				&mut host,
