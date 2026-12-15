@@ -34,8 +34,8 @@ use crate::session::stream::video::rate::{
 };
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
-	EncodedFrame, FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange,
-	VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
+	EncodedFrame, FrameStats, RateControlMode, ReferenceRequest, StatsSender, StreamInfo, VideoChromaSampling,
+	VideoDynamicRange, VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
 };
 
 pub(crate) use dmabuf::KcmpProbe;
@@ -146,6 +146,12 @@ fn injects_hdr(encoder: &StreamEncoder) -> bool {
 /// the display order of the frame answering it)`. The client reports every frame
 /// it drops until that answer reaches it; a request that reaches the answering
 /// frame means the answer was lost too.
+/// The encoder's display order of the client's frame index `frame`, for a stream whose frame
+/// index 1 has display order `base`.
+fn display_order(base: u64, frame: u32) -> u64 {
+	base.wrapping_add(u64::from(frame.max(1)) - 1)
+}
+
 fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
 	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
 }
@@ -487,6 +493,11 @@ async fn run_packet_consumer(
 		} else {
 			FrameType::Predicted
 		};
+		let extra_flags = if packet.long_term {
+			packetizer::EXTRA_FLAG_LTR_FRAME
+		} else {
+			0
+		};
 		// A browser frames the stream itself, so it gets the encoded frame as it is.
 		let to_browser = matches!(*sink.borrow(), VideoSink::Browser(_));
 		let payload = if to_browser {
@@ -518,6 +529,7 @@ async fn run_packet_consumer(
 				packetizer.packetize_gf16(
 					&packet.data,
 					frame_type,
+					extra_flags,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
 					ctx.fec_percentage(),
@@ -530,6 +542,7 @@ async fn run_packet_consumer(
 				packetizer.packetize(
 					&packet.data,
 					frame_type,
+					extra_flags,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
 					ctx.fec_percentage(),
@@ -650,7 +663,7 @@ impl VideoPipeline {
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
-		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
+		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
 		reset_request_rx: broadcast::Receiver<u32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -723,7 +736,7 @@ impl VideoPipelineInner {
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
-		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
+		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
 		reset_request_rx: broadcast::Receiver<u32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -963,12 +976,24 @@ impl VideoPipelineInner {
 		// longer with two than with one); invalidation recovers from the whole
 		// window either way.
 		.with_active_reference_frames(1)
+		// The newest LTR frame the client acknowledged stays outside the window, to recover
+		// from a loss that covers all of it.
+		.with_acknowledged_references(ctx.acknowledged_references)
 		.with_virtual_buffer_size_ms(1_000_000 / shape.fps_millihz.max(1))
 		.with_initial_virtual_buffer_size_ms(0);
 
+		// Acknowledged references take two more DPB slots, which a large frame at a low level
+		// may not have. The stream goes on without them then.
+		let encoder = match Encoder::new(context.clone(), config.clone()) {
+			Err(e) if config.acknowledged_references => {
+				tracing::warn!("Cannot keep acknowledged LTR frames ({e}), recovering from the reference window only.");
+				Encoder::new(context.clone(), config.with_acknowledged_references(false))
+			},
+			result => result,
+		};
 		// The healthcheck doesn't advertise formats the GPU can't encode, so only a client
 		// that requested one anyway should get the "unsupported" hint.
-		let encoder = Encoder::new(context.clone(), config).map_err(|e| {
+		let encoder = encoder.map_err(|e| {
 			let hint = if context.supports_encode_format(codec, pixel_format, bit_depth) {
 				""
 			} else {
@@ -1029,7 +1054,7 @@ impl VideoPipelineInner {
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		mut idr_frame_request_rx: broadcast::Receiver<()>,
-		mut invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
+		mut invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
 		mut reset_request_rx: broadcast::Receiver<u32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -1193,12 +1218,18 @@ impl VideoPipelineInner {
 			// Drain any pending reference-frame-invalidation requests. Each takes
 			// effect on the next submitted frame, which then predicts from a
 			// surviving reference instead of forcing an IDR (the encoder still
-			// falls back to an IDR when no reference survives).
+			// falls back to an IDR when no reference survives). Acknowledged LTR
+			// frames are what it can recover from when the loss covers its window.
 			loop {
 				match invalidate_request_rx.try_recv() {
-					Ok((first, last)) => {
-						let first_display_order = frame_number_base.wrapping_add(first.max(1) as u64 - 1);
-						let last_display_order = frame_number_base.wrapping_add(last.max(1) as u64 - 1);
+					Ok(ReferenceRequest::Acknowledge(frame)) => {
+						let display_order = display_order(frame_number_base, frame);
+						tracing::trace!("Client acknowledged LTR frame {frame} (display order {display_order})");
+						encoder.acknowledge_reference(display_order);
+					},
+					Ok(ReferenceRequest::Invalidate { first, last }) => {
+						let first_display_order = display_order(frame_number_base, first);
+						let last_display_order = display_order(frame_number_base, last);
 						if covered_by(last_invalidation, first_display_order, last_display_order) {
 							tracing::trace!(
 								"Skipping reference frame invalidation from client frame {first}, already answered"
@@ -1217,7 +1248,8 @@ impl VideoPipelineInner {
 						last_invalidation = Some((first_display_order, submitted_count));
 					},
 					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						// Missed some loss reports; force an IDR to be safe.
+						// Missed some loss reports; force an IDR to be safe. A missed
+						// acknowledgement alone costs nothing, but they are not told apart.
 						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
 						encoder.request_idr();
 						pending_idr = true;
@@ -1591,6 +1623,7 @@ impl VideoPipelineInner {
 #[cfg(test)]
 mod tests {
 	use super::covered_by;
+	use super::display_order;
 	use super::drm_fourcc_to_input;
 	use ash::vk;
 	use pixelforge::RgbFormat;
@@ -1604,6 +1637,15 @@ mod tests {
 	const XBGR2101010: u32 = 0x30334258; // "XB30"
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
+
+	#[test]
+	fn client_frame_indices_map_to_display_order() {
+		// Client frame index 1 is the first frame after the base.
+		assert_eq!(display_order(100, 1), 100);
+		assert_eq!(display_order(100, 25), 124);
+		// Frame 0 (a client that reports from the start) maps like frame 1.
+		assert_eq!(display_order(100, 0), 100);
+	}
 
 	#[test]
 	fn covered_by_skips_only_repeats_of_the_answered_loss() {

@@ -506,9 +506,14 @@ impl RtspServer {
 			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
 
 		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
-		let (launch_rate, fec_choice) = match self.session_manager.get_session_context().await {
-			Ok(Some(context)) => (Some(context.refresh_rate_millihz), context.extensions.fec),
-			_ => (None, Default::default()),
+		let (launch_rate, fec_choice, acknowledged_references) = match self.session_manager.get_session_context().await
+		{
+			Ok(Some(context)) => (
+				Some(context.refresh_rate_millihz),
+				context.extensions.fec,
+				context.extensions.ltr_ack,
+			),
+			_ => (None, Default::default(), false),
 		};
 
 		let mut video_stream_context = VideoStreamContext {
@@ -534,6 +539,7 @@ impl RtspServer {
 			audio_bitrate: None,
 			counters: Default::default(),
 			fec_choice,
+			acknowledged_references,
 			fec_percent: Default::default(),
 		};
 

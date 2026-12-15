@@ -94,6 +94,7 @@ enum ControlMessageType {
 	RequestIdrFrame = 0x0302,
 	InvalidateReferenceFrames = 0x0301,
 	StartB = 0x0307,
+	LtrFrameAck = 0x0350,
 	RumbleTriggers = 0x5500,
 	SetMotionEvent = 0x5501,
 	SetRgbLed = 0x5502,
@@ -116,6 +117,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::RequestIdrFrame as u16 => Ok(Self::RequestIdrFrame),
 			x if x == Self::InvalidateReferenceFrames as u16 => Ok(Self::InvalidateReferenceFrames),
 			x if x == Self::StartB as u16 => Ok(Self::StartB),
+			x if x == Self::LtrFrameAck as u16 => Ok(Self::LtrFrameAck),
 			x if x == Self::RumbleTriggers as u16 => Ok(Self::RumbleTriggers),
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
 			x if x == Self::SetRgbLed as u16 => Ok(Self::SetRgbLed),
@@ -141,6 +143,10 @@ enum ControlMessage<'a> {
 		last: u32,
 	},
 	StartB,
+	/// The client decoded the LTR frame with this frame index.
+	LtrFrameAck {
+		frame: u32,
+	},
 	RumbleTriggers,
 	SetMotionEvent,
 	SetRgbLed,
@@ -242,6 +248,18 @@ impl<'a> ControlMessage<'a> {
 			},
 			ControlMessageType::RequestIdrFrame => Ok(Self::RequestIdrFrame),
 			ControlMessageType::StartB => Ok(Self::StartB),
+			ControlMessageType::LtrFrameAck => {
+				// Body (after the 4-byte type/length header), little-endian: frameIndex(4) and
+				// 4 reserved bytes. A short one is dropped: acknowledging the wrong frame would
+				// make it the frame to recover from.
+				let Some(frame) = buffer.get(4..8) else {
+					tracing::debug!("LTR frame acknowledgement of {} bytes, dropped", buffer.len());
+					return Err(());
+				};
+				Ok(Self::LtrFrameAck {
+					frame: u32::from_le_bytes(frame.try_into().unwrap()),
+				})
+			},
 			ControlMessageType::HdrMode => Ok(Self::HdrMode),
 			ControlMessageType::RumbleTriggers => Ok(Self::RumbleTriggers),
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),
@@ -809,6 +827,9 @@ async fn run_control_loop(
 					},
 					ControlMessage::InvalidateReferenceFrames { first, last } => {
 						video_handle.invalidate_reference_frames(first, last);
+					},
+					ControlMessage::LtrFrameAck { frame } => {
+						video_handle.acknowledge_reference_frame(frame);
 					},
 					ControlMessage::StartB => {
 						video_handle.trigger();

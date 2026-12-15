@@ -526,6 +526,10 @@ pub struct VideoStreamContext {
 	/// The share of video FEC the client asked for at launch.
 	pub fec_choice: client_fec::FecChoice,
 
+	/// Whether the client acknowledges LTR frames (`rlLtrAck=1`), so the encoder keeps the newest
+	/// one it acknowledged to recover from.
+	pub acknowledged_references: bool,
+
 	/// The stream's share of video FEC in percent, set when the stream starts.
 	pub fec_percent: Arc<AtomicU8>,
 }
@@ -547,6 +551,15 @@ impl VideoStreamContext {
 	}
 }
 
+/// What a client says about the reference frames, for the encode loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceRequest {
+	/// It could not decode the frames `[first, last]`, client frame indices.
+	Invalidate { first: u32, last: u32 },
+	/// It decoded the LTR frame with this client frame index (control message 0x0350).
+	Acknowledge(u32),
+}
+
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.
 ///
 /// The pipeline and packet handler are spawned immediately but wait for the start flag
@@ -555,9 +568,8 @@ impl VideoStreamContext {
 pub(crate) struct VideoStreamHandle {
 	start: StartSignal,
 	idr_tx: broadcast::Sender<()>,
-	/// Reference frame invalidation requests, carrying the inclusive
-	/// `[first, last]` client frame-index range the client could not decode.
-	invalidate_tx: broadcast::Sender<(u32, u32)>,
+	/// Reference frame invalidations and acknowledgements.
+	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
 	/// Where the frames go.
@@ -594,7 +606,13 @@ impl VideoStreamHandle {
 	/// a surviving reference where possible, falling back to an IDR only when no
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
-		let _ = self.invalidate_tx.send((first, last));
+		let _ = self.reference_tx.send(ReferenceRequest::Invalidate { first, last });
+	}
+
+	/// The client decoded the LTR frame `frame`, a client frame index. The encoder keeps it to
+	/// recover from when a loss covers its whole reference window.
+	pub fn acknowledge_reference_frame(&self, frame: u32) {
+		let _ = self.reference_tx.send(ReferenceRequest::Acknowledge(frame));
 	}
 
 	/// Reset the stream's frame/sequence counters for a resuming client.
@@ -754,9 +772,10 @@ impl VideoStream {
 		// IDR broadcast channel.
 		let (idr_tx, _idr_rx) = broadcast::channel(1);
 
-		// Reference frame invalidation broadcast channel. Sized for a small burst
-		// of loss reports; the encode loop drains all pending each iteration.
-		let (invalidate_tx, _invalidate_rx) = broadcast::channel(16);
+		// Reference frame invalidations and acknowledgements. Sized for a burst of loss reports
+		// and the acknowledgements between two frames; the encode loop drains all pending each
+		// iteration.
+		let (reference_tx, _reference_rx) = broadcast::channel(64);
 
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
@@ -805,7 +824,7 @@ impl VideoStream {
 			packet_tx,
 			idr_tx.clone(),
 			idr_tx.subscribe(),
-			invalidate_tx.subscribe(),
+			reference_tx.subscribe(),
 			reset_tx.subscribe(),
 			stop.clone(),
 			hdr_metadata_tx,
@@ -819,7 +838,7 @@ impl VideoStream {
 		Ok(VideoStreamHandle {
 			start,
 			idr_tx,
-			invalidate_tx,
+			reference_tx,
 			resume_pending,
 			sink: Arc::new(sink_tx),
 			rate_tx,

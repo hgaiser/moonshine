@@ -94,6 +94,14 @@ impl StreamEncoder {
 		}
 	}
 
+	/// The client decoded the frame shown at `display_order`, whose packet asked for an
+	/// acknowledgement. PyroWave keeps no references.
+	pub fn acknowledge_reference(&mut self, display_order: u64) {
+		if let Self::Video(encoder) = self {
+			encoder.acknowledge_reference(display_order);
+		}
+	}
+
 	/// Encode a frame.
 	pub fn submit(&mut self, frame: Frame) -> Result<PendingPacket, PixelForgeError> {
 		match self {
@@ -116,6 +124,7 @@ impl StreamEncoder {
 					data,
 					key_frame: true,
 					recovery_frame: false,
+					long_term: false,
 					gpu_time: None,
 					wall_latency: Duration::ZERO,
 				})))
@@ -150,6 +159,7 @@ impl PendingPacket {
 				Ok(EncodedPacket {
 					key_frame: packet.is_key_frame(),
 					recovery_frame: packet.is_recovery_frame,
+					long_term: packet.asks_acknowledgement,
 					gpu_time: packet.stats.gpu_time_ns.map(Duration::from_nanos),
 					wall_latency: Duration::from_nanos(packet.stats.wall_latency_ns),
 					data: packet.data,
@@ -165,6 +175,8 @@ pub(super) struct EncodedPacket {
 	pub data: Vec<u8>,
 	pub key_frame: bool,
 	pub recovery_frame: bool,
+	/// A long-term reference: the client acknowledges it once it decoded it.
+	pub long_term: bool,
 	/// The encode's time on the GPU, where the encoder measures it.
 	pub gpu_time: Option<Duration>,
 	/// From the submit to the encoded frame.
@@ -272,6 +284,7 @@ impl PyroWaveStream {
 			data,
 			key_frame: true,
 			recovery_frame: false,
+			long_term: false,
 			gpu_time: None,
 			wall_latency,
 		})))
