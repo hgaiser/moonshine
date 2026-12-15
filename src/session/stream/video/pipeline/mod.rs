@@ -749,12 +749,22 @@ impl VideoPipelineInner {
 		changes: &mut mpsc::UnboundedReceiver<StreamChange>,
 		encoder: &mut StreamEncoder,
 		bitrate_kbps: &mut u32,
+		congestion_kbps: &mut Option<u32>,
 		wanted: &mut Shape,
 	) {
 		while let Ok(change) = changes.try_recv() {
 			match change {
+				StreamChange::Congestion(kbps) => {
+					*congestion_kbps = Some(kbps);
+					let effective = kbps.min(*bitrate_kbps);
+					let bitrate = self.context.encoder_bitrate(effective, self.config.fec_percentage);
+					match encoder.set_bitrate(bitrate as u32) {
+						Ok(()) => tracing::debug!("The path takes {kbps} kb/s; encoding for {effective} kb/s."),
+						Err(e) => tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000),
+					}
+				},
 				StreamChange::Rate { request, reply } => {
-					let result = self.change_rate(encoder, request, bitrate_kbps, wanted);
+					let result = self.change_rate(encoder, request, bitrate_kbps, *congestion_kbps, wanted);
 					tracing::info!(
 						"Rate change {}: {} kb/s ({:?}), {} mHz ({:?}).",
 						request.serial,
@@ -785,13 +795,19 @@ impl VideoPipelineInner {
 		encoder: &mut StreamEncoder,
 		request: RateRequest,
 		bitrate_kbps: &mut u32,
+		congestion_kbps: Option<u32>,
 		wanted: &mut Shape,
 	) -> RateResult {
 		let bitrate = if request.bitrate_kbps == 0 {
 			Outcome::UNCHANGED
 		} else {
 			let (kbps, outcome) = rate::plan_bitrate(request.bitrate_kbps, self.context.launch_bitrate_kbps);
-			let bitrate = self.context.encoder_bitrate(kbps, self.config.fec_percentage);
+			// The path may take less than the client asks for.
+			let (effective, outcome) = match congestion_kbps {
+				Some(limit) if limit < kbps => (limit, Outcome::new(Status::Clamped, Reason::HostLimit)),
+				_ => (kbps, outcome),
+			};
+			let bitrate = self.context.encoder_bitrate(effective, self.config.fec_percentage);
 			match encoder.set_bitrate(bitrate as u32) {
 				Ok(()) => {
 					*bitrate_kbps = kbps;
@@ -818,7 +834,8 @@ impl VideoPipelineInner {
 			Outcome::APPLIED
 		};
 		RateResult {
-			bitrate_kbps: *bitrate_kbps,
+			// The bitrate the stream runs at.
+			bitrate_kbps: congestion_kbps.map_or(*bitrate_kbps, |limit| limit.min(*bitrate_kbps)),
 			fps_millihz: wanted.fps_millihz,
 			bitrate,
 			rate,
@@ -1044,6 +1061,9 @@ impl VideoPipelineInner {
 		// The client's bitrate (in its unit) and the frame rate the stream runs at, which the
 		// client may change (see `rate`).
 		let mut bitrate_kbps = ctx.launch_bitrate_kbps;
+		// The most the path takes, from the client's arrival reports; the encoder runs at the
+		// lower of the two.
+		let mut congestion_kbps: Option<u32> = None;
 		// The shape the encoder was made for, and the one the client asked for. The encoder is
 		// made again with the first frame of the size asked for.
 		let mut shape = Shape::of(ctx);
@@ -1144,7 +1164,13 @@ impl VideoPipelineInner {
 			}
 
 			// Apply the client's bitrate and frame rate changes.
-			self.apply_changes(&mut rate_rx, &mut encoder, &mut bitrate_kbps, &mut wanted);
+			self.apply_changes(
+				&mut rate_rx,
+				&mut encoder,
+				&mut bitrate_kbps,
+				&mut congestion_kbps,
+				&mut wanted,
+			);
 
 			// Try to receive a frame from compositor (with timeout).
 			let received_frame = match frames.recv_timeout(frame_interval) {
@@ -1313,7 +1339,13 @@ impl VideoPipelineInner {
 				// encoder is made again for it, and its first frame is a key frame. A change that
 				// came while waiting for the frame applies first, so a new size and rate make one
 				// encoder.
-				self.apply_changes(&mut rate_rx, &mut encoder, &mut bitrate_kbps, &mut wanted);
+				self.apply_changes(
+					&mut rate_rx,
+					&mut encoder,
+					&mut bitrate_kbps,
+					&mut congestion_kbps,
+					&mut wanted,
+				);
 				let resized = (width, height) != (shape.width, shape.height);
 				let reshaped =
 					(width, height) == (wanted.width, wanted.height) && wanted.fps_millihz != shape.fps_millihz;
@@ -1324,9 +1356,10 @@ impl VideoPipelineInner {
 						fps_millihz: wanted.fps_millihz,
 					};
 					let mut next_encoder = self.new_encoder(context.clone(), next)?;
-					// Made at the launch's bitrate, the peak; then at the client's.
-					if bitrate_kbps != ctx.launch_bitrate_kbps {
-						let bitrate = ctx.encoder_bitrate(bitrate_kbps, self.config.fec_percentage);
+					// Made at the launch's bitrate, the peak; then at the one the stream runs at.
+					let effective = congestion_kbps.map_or(bitrate_kbps, |limit| limit.min(bitrate_kbps));
+					if effective != ctx.launch_bitrate_kbps {
+						let bitrate = ctx.encoder_bitrate(effective, self.config.fec_percentage);
 						if let Err(e) = next_encoder.set_bitrate(bitrate as u32) {
 							tracing::warn!("The new encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000);
 						}
