@@ -6,33 +6,53 @@
 //! motion and touch (client screen or normalised coordinates to output
 //! coordinates) and scroll (Moonlight's 120 units per detent to wheel notches).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ferriscope::{InputEvent, InputSender};
+use ferriscope::{DisplayMode, InputEvent, InputSender, ModeSender};
 
-/// The compositor's seat, connected once the compositor has launched.
+/// The compositor's seat and output mode, connected once the compositor has launched.
 ///
 /// Events sent before then, or after the compositor stopped, are dropped.
 #[derive(Clone)]
 pub(crate) struct CompositorInput {
 	sender: Arc<OnceLock<InputSender>>,
-	/// The compositor output size, which absolute and touch input map onto.
-	width: u32,
-	height: u32,
+	mode: Arc<OnceLock<ModeSender>>,
+	/// The compositor output size, which absolute and touch input map onto: the width in the
+	/// high 32 bits, the height in the low.
+	size: Arc<AtomicU64>,
 }
 
 impl CompositorInput {
 	pub(crate) fn new(width: u32, height: u32) -> Self {
 		Self {
 			sender: Arc::default(),
-			width,
-			height,
+			mode: Arc::default(),
+			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
 
-	/// Connect the launched compositor's seat.
-	pub(super) fn connect(&self, sender: InputSender) {
+	/// Connect the launched compositor's seat and output.
+	pub(super) fn connect(&self, sender: InputSender, mode: ModeSender) {
 		let _ = self.sender.set(sender);
+		let _ = self.mode.set(mode);
+	}
+
+	/// The output size.
+	pub(crate) fn size(&self) -> (u32, u32) {
+		let size = self.size.load(Ordering::Relaxed);
+		((size >> 32) as u32, size as u32)
+	}
+
+	/// Change the output's size and refresh rate. Input maps onto the new size at once.
+	pub(crate) fn set_mode(&self, width: u32, height: u32, fps_millihz: u32) {
+		let Some(mode) = self.mode.get() else {
+			return;
+		};
+		let rate = f64::from(fps_millihz) / 1000.0;
+		if mode.set(DisplayMode { width, height, rate }).is_ok() {
+			self.size.store(pack(width, height), Ordering::Relaxed);
+		}
 	}
 
 	/// Send one event to the seat.
@@ -59,20 +79,23 @@ impl CompositorInput {
 				f64::from(value)
 			}
 		};
+		let (width, height) = self.size();
 		InputEvent::PointerMotion {
-			x: scale(x, screen_width, self.width),
-			y: scale(y, screen_height, self.height),
+			x: scale(x, screen_width, width),
+			y: scale(y, screen_height, height),
 		}
 	}
 
 	/// A touch or pen position in normalised video coordinates, in output
 	/// coordinates. ferriscope applies the same output fill as for the pointer.
 	pub(crate) fn touch_point(&self, x: f32, y: f32) -> (f64, f64) {
-		(
-			f64::from(x) * f64::from(self.width),
-			f64::from(y) * f64::from(self.height),
-		)
+		let (width, height) = self.size();
+		(f64::from(x) * f64::from(width), f64::from(y) * f64::from(height))
 	}
+}
+
+fn pack(width: u32, height: u32) -> u64 {
+	(u64::from(width) << 32) | u64::from(height)
 }
 
 /// A scroll of `amount` in Moonlight's high-resolution units (120 per detent,
