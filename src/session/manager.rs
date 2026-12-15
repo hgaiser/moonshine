@@ -723,6 +723,8 @@ impl SessionManager {
 			} else {
 				VideoDynamicRange::Sdr
 			},
+			// A browser plays HDR as PQ.
+			hlg: false,
 			chroma_sampling_type: if request.yuv444 && video_format == VideoFormat::PyroWave {
 				VideoChromaSampling::Yuv444
 			} else {

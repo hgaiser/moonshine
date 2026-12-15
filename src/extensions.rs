@@ -51,12 +51,34 @@ pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
 pub fn describe_lines(launch: &LaunchExtensions) -> String {
 	// Client roaming, wire format version 1.
 	let mut lines = String::from("a=x-rl-roaming:1\n");
+	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
 	let ids = control_ids(launch);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
 		lines.push_str(&format!("a=x-rl-control:{}\n", ids.join(",")));
 	}
 	lines
+}
+
+/// HDR formats, as bits of `HdrFormats` and `x-rl-video.hdrFormats`: PQ (HDR10) and HLG. Dolby
+/// Vision is not offered.
+const HDR_FORMATS: u8 = 1 | 2;
+
+/// The HDR format a client picked with `x-rl-video[0].hdrFormat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdrFormat {
+	Pq,
+	Hlg,
+}
+
+/// The format of an `x-rl-video[0].hdrFormat` value: 0 (absent) and 1 are PQ, 2 HLG. `None` for
+/// anything not offered.
+pub fn hdr_format(value: u8) -> Option<HdrFormat> {
+	match value {
+		0 | 1 => Some(HdrFormat::Pq),
+		2 => Some(HdrFormat::Hlg),
+		_ => None,
+	}
 }
 
 /// The protocol level Moonshine reports as `RustHostVersion`. Nightjar takes a host that sends
@@ -69,7 +91,8 @@ pub fn serverinfo_fields() -> String {
 	format!(
 		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
 		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
-		 <AudioLayouts>15</AudioLayouts>"
+		 <AudioLayouts>15</AudioLayouts>\
+		 <HdrFormats>{HDR_FORMATS}</HdrFormats>"
 	)
 }
 
@@ -81,7 +104,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-control:0x5532,0x5547\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547\n"
 		);
 	}
 
@@ -92,7 +115,19 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-control:0x5532,0x5547,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:3\na=x-rl-control:0x5532,0x5547,0x553C\n"
 		);
+	}
+
+	#[test]
+	fn only_offered_hdr_formats_are_taken() {
+		assert_eq!(hdr_format(0), Some(HdrFormat::Pq));
+		assert_eq!(hdr_format(1), Some(HdrFormat::Pq));
+		assert_eq!(hdr_format(2), Some(HdrFormat::Hlg));
+		// Dolby Vision, and the offer flags, are not offered.
+		for value in [4, 8, 16, 0x40, 0x80] {
+			assert_eq!(hdr_format(value), None);
+		}
+		assert!(serverinfo_fields().contains("<HdrFormats>3</HdrFormats>"));
 	}
 }

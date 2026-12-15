@@ -118,3 +118,4 @@ opt-level = 3
 [patch.crates-io]
 ferriscope = { path = "../ferriscope-nightjar" }
 tokio-enet = { path = "../tokio-enet-nightjar" }
+pixelforge = { path = "../pixelforge-nightjar" }
