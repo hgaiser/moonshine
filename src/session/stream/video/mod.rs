@@ -10,6 +10,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::audio::PathLoss;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 pub(crate) mod client_fec;
@@ -586,6 +587,8 @@ pub(crate) struct VideoStreamHandle {
 	fec_percent: Arc<AtomicU8>,
 	/// The client's reports set the share of video FEC.
 	fec_auto: bool,
+	/// The loss the client's reports show, which the audio follows.
+	path_loss: Arc<PathLoss>,
 }
 
 impl VideoStreamHandle {
@@ -640,6 +643,11 @@ impl VideoStreamHandle {
 	/// When each video datagram was sent.
 	pub fn send_log(&self) -> &congestion::SendLog {
 		&self.send_log
+	}
+
+	/// The loss the client's reports show.
+	pub fn path_loss(&self) -> Arc<PathLoss> {
+		self.path_loss.clone()
 	}
 
 	/// Whether the client's reports set the share of video FEC.
@@ -847,6 +855,7 @@ impl VideoStream {
 			counters,
 			fec_percent: fec_percent_shared,
 			fec_auto,
+			path_loss: Default::default(),
 		})
 	}
 }

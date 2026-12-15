@@ -742,6 +742,8 @@ impl SessionManager {
 			// A browser gets plain Opus either way; a Moonlight client that takes over asks for
 			// encrypted audio (Moonlight does on a LAN), and the running encoder must match.
 			encrypt_audio: true,
+			codec: Default::default(),
+			redundancy: false,
 		};
 		// A browser gets plain media; a Moonlight client that takes over sends its own ciphers.
 		if self

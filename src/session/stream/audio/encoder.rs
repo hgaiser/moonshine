@@ -13,6 +13,7 @@ use crate::session::stream::StartWaiter;
 use crate::session::stream::cipher::{Aead, AeadCache, TAG_SIZE, stream_nonce};
 
 use crate::session::stream::audio::OpusStreamConfig;
+use crate::session::stream::audio::pcm::{AudioCodec, PcmPacketizer};
 use crate::session::stream::audio::pulse_server::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
 
 const NR_DATA_SHARDS: usize = 4;
@@ -40,6 +41,7 @@ pub(super) const MAX_AEAD_OPUS_PACKET_SIZE: usize =
 #[derive(Debug)]
 struct AudioRtpClock {
 	next_timestamp_ms: u32,
+	/// The step per packet: milliseconds, or sample frames for PCM with `pcmFormat` framing.
 	packet_duration_ms: u32,
 }
 
@@ -61,6 +63,21 @@ impl AudioRtpClock {
 		self.next_timestamp_ms
 	}
 
+	/// The clock of a stream in `codec`, whose Opus packets last `packet_duration_ms`.
+	fn for_codec(
+		codec: AudioCodec,
+		packet_duration_ms: u32,
+		channels: crate::session::stream::audio::AudioChannels,
+	) -> Self {
+		match codec {
+			AudioCodec::Opus => Self::new(packet_duration_ms),
+			AudioCodec::Pcm(framing) => Self {
+				next_timestamp_ms: 0,
+				packet_duration_ms: framing.timestamp_step(channels),
+			},
+		}
+	}
+
 	fn next_timestamp(&mut self) -> u32 {
 		let timestamp = self.next_timestamp_ms;
 		self.next_timestamp_ms = timestamp.wrapping_add(self.packet_duration_ms);
@@ -78,6 +95,62 @@ struct AudioFecHeader {
 	pub ssrc: u32,
 }
 
+/// Where the packet payloads come from: an Opus encoder, one packet per sink frame, or PCM cut
+/// into packets of a fixed size.
+enum PayloadSource {
+	Opus(opus::MSEncoder),
+	Pcm(PcmPacketizer),
+}
+
+impl PayloadSource {
+	/// Writes the next payload into `out` and returns its size. `None` when the sink stopped.
+	fn next(
+		&mut self,
+		frame_rx: &crossbeam_channel::Receiver<AudioFrame>,
+		frame_recycle_tx: &crossbeam_channel::Sender<AudioFrame>,
+		out: &mut [u8],
+	) -> Option<usize> {
+		loop {
+			if let Self::Pcm(packetizer) = self
+				&& let Some(size) = packetizer.next_packet(out)
+			{
+				return Some(size);
+			}
+			let frame = match frame_rx.recv() {
+				Ok(frame) => frame,
+				Err(_) => {
+					tracing::debug!("PulseServer channel closed.");
+					return None;
+				},
+			};
+			let encoded = match self {
+				Self::Opus(encoder) => match encoder.encode_float(&frame.buf, out) {
+					Ok(encoded_size) => Some(encoded_size),
+					Err(e) => {
+						tracing::warn!("Failed to encode audio: {e}");
+						let _ = encoder
+							.reset_state()
+							.map_err(|e| tracing::warn!("Failed to reset Opus encoder state: {e}"));
+						None
+					},
+				},
+				Self::Pcm(packetizer) => {
+					packetizer.push(&frame.buf);
+					None
+				},
+			};
+			// Return the frame for recycling.
+			let _ = frame_recycle_tx.try_send(AudioFrame {
+				buf: frame.buf,
+				capture_ts_ms: 0,
+			});
+			if encoded.is_some() {
+				return encoded;
+			}
+		}
+	}
+}
+
 pub(crate) struct AudioEncoder {}
 
 impl AudioEncoder {
@@ -85,6 +158,7 @@ impl AudioEncoder {
 	pub fn spawn(
 		sample_rate: u32,
 		packet_duration_ms: u32,
+		codec: AudioCodec,
 		stream_config: &OpusStreamConfig,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
@@ -96,6 +170,30 @@ impl AudioEncoder {
 		start: StartWaiter,
 	) -> Result<(), ()> {
 		tracing::debug!("Starting audio encoder.");
+		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
+			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
+		let rtp_clock = AudioRtpClock::for_codec(codec, packet_duration_ms, stream_config.channels);
+		if let AudioCodec::Pcm(framing) = codec {
+			tracing::debug!(
+				"Sending {codec} audio, {} channels, {} sample frames a packet.",
+				stream_config.channels,
+				framing.frames_per_packet(stream_config.channels)
+			);
+			let source = PayloadSource::Pcm(PcmPacketizer::new(framing, stream_config.channels));
+			return Self::spawn_thread(
+				frame_rx,
+				frame_recycle_tx,
+				rtp_clock,
+				fec_encoder,
+				source,
+				keys_rx,
+				encrypt,
+				plain,
+				packet_tx,
+				stop,
+				start,
+			);
+		}
 		tracing::debug!(
 			"Creating audio encoder with sample rate {}, {} channels ({} streams, {} coupled).",
 			sample_rate,
@@ -121,9 +219,35 @@ impl AudioEncoder {
 			.set_bitrate(opus::Bitrate::Bits(stream_config.bitrate as i32))
 			.map_err(|e| tracing::warn!("Failed to set audio bitrate: {e}"))?;
 
-		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
-			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
+		Self::spawn_thread(
+			frame_rx,
+			frame_recycle_tx,
+			rtp_clock,
+			fec_encoder,
+			PayloadSource::Opus(encoder),
+			keys_rx,
+			encrypt,
+			plain,
+			packet_tx,
+			stop,
+			start,
+		)
+	}
 
+	#[allow(clippy::too_many_arguments)]
+	fn spawn_thread(
+		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
+		rtp_clock: AudioRtpClock,
+		fec_encoder: ReedSolomon,
+		source: PayloadSource,
+		keys_rx: SessionKeysReceiver,
+		encrypt: bool,
+		plain: Arc<AtomicBool>,
+		packet_tx: mpsc::Sender<Vec<u8>>,
+		stop: ShutdownManager<SessionShutdownReason>,
+		start: StartWaiter,
+	) -> Result<(), ()> {
 		let inner = AudioEncoderInner {};
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
@@ -131,9 +255,9 @@ impl AudioEncoder {
 				inner.run(
 					frame_rx,
 					frame_recycle_tx,
-					packet_duration_ms,
+					rtp_clock,
 					fec_encoder,
-					encoder,
+					source,
 					keys_rx,
 					encrypt,
 					plain,
@@ -179,9 +303,9 @@ impl AudioEncoderInner {
 		self,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		packet_duration_ms: u32,
+		mut rtp_clock: AudioRtpClock,
 		mut fec_encoder: ReedSolomon,
-		mut encoder: opus::MSEncoder,
+		mut source: PayloadSource,
 		keys_rx: SessionKeysReceiver,
 		encrypt: bool,
 		plain: Arc<AtomicBool>,
@@ -204,7 +328,6 @@ impl AudioEncoderInner {
 		}
 
 		let mut sequence_number = 0u16;
-		let mut rtp_clock = AudioRtpClock::new(packet_duration_ms);
 
 		// For unknown reasons, the RS parity matrix computed by our RS implementation.
 		// doesn't match the one Nvidia uses for audio data. I'm not exactly sure why,
@@ -229,7 +352,9 @@ impl AudioEncoderInner {
 		let mut rollover = 0u32;
 		let mut aead = AeadCache::new(Aead::audio);
 
-		// A buffer for an audio sample after it has been encoded; its size caps the packet.
+		// A buffer for an audio sample after it has been encoded; its size caps the packet. It also
+		// holds the largest PCM packet (1200 bytes).
+		const { assert!(MAX_OPUS_PACKET_SIZE >= 1200) };
 		let mut encoded_audio = vec![0u8; MAX_OPUS_PACKET_SIZE];
 
 		// Pre-seed the recycling pipeline with empty frames.
@@ -241,14 +366,6 @@ impl AudioEncoderInner {
 		}
 
 		while !stop.is_shutdown_triggered() {
-			let frame = match frame_rx.recv() {
-				Ok(frame) => frame,
-				Err(_) => {
-					tracing::debug!("PulseServer channel closed.");
-					break;
-				},
-			};
-
 			// Read current keys from watch channel.
 			let keys = keys_rx.borrow().clone();
 			// A browser gets plain Opus, over a connection that is encrypted already.
@@ -262,20 +379,8 @@ impl AudioEncoderInner {
 			};
 
 			// Timestamp advances only after a packet has been successfully encoded.
-			let encoded_size = match encoder.encode_float(&frame.buf, &mut encoded_audio[..limit]) {
-				Ok(encoded_size) => encoded_size,
-				Err(e) => {
-					tracing::warn!("Failed to encode audio: {e}");
-					let _ = encoder
-						.reset_state()
-						.map_err(|e| tracing::warn!("Failed to reset Opus encoder state: {e}"));
-					// Return the frame for recycling even on error.
-					let _ = frame_recycle_tx.try_send(AudioFrame {
-						buf: frame.buf,
-						capture_ts_ms: 0,
-					});
-					continue;
-				},
+			let Some(encoded_size) = source.next(&frame_rx, &frame_recycle_tx, &mut encoded_audio[..limit]) else {
+				break;
 			};
 
 			// The header the packet will have. An AEAD packet carries the rollover count in the
@@ -299,10 +404,6 @@ impl AudioEncoderInner {
 						Some(payload) => payload,
 						None => {
 							tracing::warn!("Failed to seal audio.");
-							let _ = frame_recycle_tx.try_send(AudioFrame {
-								buf: frame.buf,
-								capture_ts_ms: 0,
-							});
 							continue;
 						},
 					}
@@ -315,10 +416,6 @@ impl AudioEncoderInner {
 						Ok(payload) => payload,
 						Err(e) => {
 							tracing::warn!("Failed to encrypt audio: {e}");
-							let _ = frame_recycle_tx.try_send(AudioFrame {
-								buf: frame.buf,
-								capture_ts_ms: 0,
-							});
 							continue;
 						},
 					}
@@ -388,10 +485,6 @@ impl AudioEncoderInner {
 				if fec_encoder.reset().is_err() {
 					tracing::warn!("Parity is not ready, but we were expecting it to be ready.");
 					fec_encoder.reset_force();
-					let _ = frame_recycle_tx.try_send(AudioFrame {
-						buf: frame.buf,
-						capture_ts_ms: 0,
-					});
 					continue;
 				}
 
@@ -436,12 +529,6 @@ impl AudioEncoderInner {
 					}
 				}
 			}
-
-			// Return the empty frame for recycling.
-			let _ = frame_recycle_tx.try_send(AudioFrame {
-				buf: frame.buf,
-				capture_ts_ms: 0,
-			});
 		}
 
 		tracing::debug!("Audio encoder stopped.");
@@ -452,6 +539,8 @@ impl AudioEncoderInner {
 mod tests {
 	use super::*;
 	use crate::session::SessionKeyData;
+	use crate::session::stream::audio::AudioChannels;
+	use crate::session::stream::audio::pcm::{AudioCodec, PcmFraming, PcmPacketizer};
 	use crate::session::stream::cipher::{Cipher, SessionCiphers};
 
 	#[test]
@@ -486,6 +575,61 @@ mod tests {
 				assert!(!aead.open(&nonce, &other, &mut body.to_vec(), tag.try_into().unwrap()));
 			}
 		}
+	}
+
+	#[test]
+	fn pcm_timestamps_step_by_the_framing() {
+		let cases = [
+			(PcmFraming::Milliseconds, AudioChannels::Stereo, 5),
+			(PcmFraming::Milliseconds, AudioChannels::Surround51, 2),
+			(PcmFraming::Milliseconds, AudioChannels::Surround71, 1),
+			(PcmFraming::Milliseconds, AudioChannels::Surround714, 1),
+			(PcmFraming::Frames, AudioChannels::Stereo, 300),
+			(PcmFraming::Frames, AudioChannels::Surround51, 100),
+			(PcmFraming::Frames, AudioChannels::Surround71, 75),
+			(PcmFraming::Frames, AudioChannels::Surround714, 50),
+		];
+		for (framing, channels, step) in cases {
+			// The Opus packet duration does not matter for PCM.
+			let mut clock = AudioRtpClock::for_codec(AudioCodec::Pcm(framing), 10, channels);
+			let timestamps: Vec<u32> = (0..4).map(|_| clock.next_timestamp()).collect();
+			assert_eq!(timestamps, [0, step, 2 * step, 3 * step], "{framing:?} {channels}");
+		}
+		let mut opus = AudioRtpClock::for_codec(AudioCodec::Opus, 10, AudioChannels::Stereo);
+		assert_eq!([opus.next_timestamp(), opus.next_timestamp()], [0, 10]);
+	}
+
+	#[test]
+	fn pcm_payloads_come_from_several_sink_frames() {
+		// 5.1 in 2 ms packets (96 sample frames) from 5 ms sink frames (240 sample frames).
+		let channels = AudioChannels::Surround51;
+		let mut source = PayloadSource::Pcm(PcmPacketizer::new(PcmFraming::Milliseconds, channels));
+		let (frame_tx, frame_rx) = crossbeam_channel::bounded(8);
+		let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(8);
+		for _ in 0..4 {
+			frame_tx
+				.send(AudioFrame {
+					buf: vec![0.25; 240 * 6],
+					capture_ts_ms: 0,
+				})
+				.unwrap();
+		}
+		drop(frame_tx);
+		let mut out = [0u8; 1400];
+		let mut sizes = Vec::new();
+		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out) {
+			assert!(
+				out[..size]
+					.as_chunks::<2>()
+					.0
+					.iter()
+					.all(|b| i16::from_le_bytes(*b) == 8192)
+			);
+			sizes.push(size);
+		}
+		// 960 sample frames make ten whole packets of 1152 bytes; the rest waits.
+		assert_eq!(sizes, vec![1152; 10]);
+		assert_eq!(recycle_rx.len(), 4);
 	}
 
 	#[test]

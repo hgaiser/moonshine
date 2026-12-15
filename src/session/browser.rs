@@ -125,6 +125,13 @@ impl ActiveSession {
 			));
 		}
 
+		let audio_codec = self.started_with.1.codec;
+		if audio_codec != crate::session::stream::audio::AudioCodec::Opus {
+			return Err(format!(
+				"The session streams {audio_codec} audio, which a browser cannot play. Stop the session and start it from the browser."
+			));
+		}
+
 		if let Some(previous) = self.browser.take() {
 			previous.detach.notify_one();
 		}
