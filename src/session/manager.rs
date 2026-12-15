@@ -872,6 +872,7 @@ fn channel_mask(channels: AudioChannels) -> u32 {
 		AudioChannels::Stereo => 0x3,
 		AudioChannels::Surround51 => 0x3f,
 		AudioChannels::Surround71 => 0x63f,
+		AudioChannels::Surround714 => 0x2d63f,
 	}
 }
 

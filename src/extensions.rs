@@ -68,7 +68,8 @@ const RUST_HOST_VERSION: &str = "3.0.0";
 pub fn serverinfo_fields() -> String {
 	format!(
 		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
-		 <ControllerIdentityVersion>1</ControllerIdentityVersion>"
+		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
+		 <AudioLayouts>15</AudioLayouts>"
 	)
 }
 
