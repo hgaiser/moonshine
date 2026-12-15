@@ -28,6 +28,8 @@ pub(crate) mod cursor;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
+pub(crate) mod keyboard_layout;
+pub(crate) mod launch_curtain;
 pub(crate) mod phase_lock;
 mod roaming;
 
@@ -310,6 +312,8 @@ pub(crate) struct ControlStreamContext {
 	pub hdr: bool,
 	/// The client asked for capture times, so it sends capture clock probes.
 	pub capture_timing: bool,
+	/// The client asked for the state of the app's start.
+	pub launch_curtain: bool,
 }
 
 impl ControlStreamContext {
@@ -324,6 +328,7 @@ impl ControlStreamContext {
 			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
 			hdr: hdr_effective,
 			capture_timing,
+			launch_curtain: ctx.extensions.launch_curtain,
 		}
 	}
 }
@@ -602,6 +607,11 @@ async fn run_control_loop(
 	// The answer to a capture clock probe, sent after the event is handled.
 	let mut clock_reply = None;
 	let mut audio_triggered = false;
+	// The state of the app's start, for a client that covers the stream until the window is up.
+	let mut curtain = context
+		.launch_curtain
+		.then(|| launch_curtain::LaunchCurtain::new(std::time::Instant::now()));
+	let app_focused = input_handler.compositor().app_focused();
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
 
@@ -681,6 +691,22 @@ async fn run_control_loop(
 					send_cursor(&mut host, peer_id, &key, &mut sequence_number, message);
 				}
 			}
+		}
+
+		if connected_peer.is_some()
+			&& let Some(command) = extensions.due(std::time::Instant::now())
+		{
+			let _ = feedback_tx.try_send(command);
+		}
+		if let Some(curtain) = curtain.as_mut()
+			&& connected_peer.is_some()
+			&& let Some(body) = curtain.poll(*app_focused.borrow(), std::time::Instant::now())
+		{
+			tracing::debug!("Sending the launch curtain's state, phase {}.", body[1]);
+			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+				kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
+				body,
+			});
 		}
 
 		// Send the feedback messages that are waiting. Without a client they are dropped.

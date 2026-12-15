@@ -17,6 +17,7 @@ mod gf16;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
+pub(crate) mod pipeline_rates;
 mod pyrowave_records;
 pub(crate) mod rate;
 mod shard_batch;
@@ -517,6 +518,9 @@ pub struct VideoStreamContext {
 	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
 	/// (a Moonlight launch). `None` when it is the encoder's own.
 	pub audio_bitrate: Option<usize>,
+
+	/// Frame counts of the pipeline's stages, for the client's statistics.
+	pub counters: Arc<pipeline_rates::PipelineCounters>,
 }
 
 impl VideoStreamContext {
@@ -551,6 +555,8 @@ pub(crate) struct VideoStreamHandle {
 	send_log: Arc<congestion::SendLog>,
 	/// The bitrate the client launched with, in kb/s.
 	launch_bitrate_kbps: u32,
+	/// Frame counts of the pipeline's stages.
+	counters: Arc<pipeline_rates::PipelineCounters>,
 }
 
 impl VideoStreamHandle {
@@ -599,6 +605,11 @@ impl VideoStreamHandle {
 	/// When each video datagram was sent.
 	pub fn send_log(&self) -> &congestion::SendLog {
 		&self.send_log
+	}
+
+	/// Frame counts of the pipeline's stages.
+	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
+		&self.counters
 	}
 
 	/// The bitrate the client launched with, in kb/s: the most a bitrate change may set.
@@ -726,6 +737,7 @@ impl VideoStream {
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
 		let launch_bitrate_kbps = context.launch_bitrate_kbps;
+		let counters = context.counters.clone();
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -770,6 +782,7 @@ impl VideoStream {
 			rate_tx,
 			send_log,
 			launch_bitrate_kbps,
+			counters,
 		})
 	}
 }

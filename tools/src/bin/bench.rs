@@ -796,6 +796,7 @@ async fn run_benchmark(
 		encrypt_video: false,
 		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
 		audio_bitrate: None,
+		counters: Default::default(),
 	};
 
 	let audio_ctx = AudioStreamContext {

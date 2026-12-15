@@ -567,6 +567,7 @@ async fn run_packet_consumer(
 			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
 			break;
 		}
+		ctx.counters.sent();
 
 		let t_sent = std::time::Instant::now();
 
@@ -1256,6 +1257,7 @@ impl VideoPipelineInner {
 								// it or the consumer drops it.
 								in_flight.fetch_add(1, Ordering::Relaxed);
 								submitted_count += 1;
+								ctx.counters.repeated();
 								pending_recovery = false;
 								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
 							},
@@ -1286,6 +1288,7 @@ impl VideoPipelineInner {
 			};
 
 			if let Some(frame) = received_frame {
+				ctx.counters.captured(frame.info.sequence);
 				// Drop-to-catch-up: if the consumer (packetize/network-send) is too
 				// far behind, skip this capture *before* encoding it so the stream
 				// stays realtime instead of accumulating latency. Dropping pre-encode
@@ -1525,6 +1528,7 @@ impl VideoPipelineInner {
 						// it or the consumer drops it.
 						in_flight.fetch_add(1, Ordering::Relaxed);
 						submitted_count += 1;
+						ctx.counters.submitted();
 						pending_recovery = false;
 						let consumer_gone = frame_ctx_tx
 							.blocking_send(ConsumerMessage::Frame(frame_context, future))
