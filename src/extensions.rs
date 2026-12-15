@@ -49,7 +49,8 @@ pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
 
 /// The extension lines of the DESCRIBE answer, each ending in a newline.
 pub fn describe_lines(launch: &LaunchExtensions) -> String {
-	let mut lines = String::new();
+	// Client roaming, wire format version 1.
+	let mut lines = String::from("a=x-rl-roaming:1\n");
 	let ids = control_ids(launch);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
@@ -76,10 +77,10 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn every_launch_lists_reconfigure() {
+	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-control:0x5532,0x5547\n"
+			"a=x-rl-roaming:1\na=x-rl-control:0x5532,0x5547\n"
 		);
 	}
 
@@ -88,6 +89,9 @@ mod tests {
 		let mut params = HashMap::from([("rlRateChange".to_string(), "1".to_string())]);
 		let launch = LaunchExtensions::from_params(&mut params);
 		assert!(params.is_empty());
-		assert_eq!(describe_lines(&launch), "a=x-rl-control:0x5532,0x5547,0x553C\n");
+		assert_eq!(
+			describe_lines(&launch),
+			"a=x-rl-roaming:1\na=x-rl-control:0x5532,0x5547,0x553C\n"
+		);
 	}
 }
