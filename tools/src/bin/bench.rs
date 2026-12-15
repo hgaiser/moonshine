@@ -787,6 +787,7 @@ async fn run_benchmark(
 			VideoDynamicRange::Sdr
 		},
 		hlg: false,
+		pyrowave_records: false,
 		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
 		full_range: false,

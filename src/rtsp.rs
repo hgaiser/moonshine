@@ -34,6 +34,10 @@ const MAX_RTSP_REQUEST_BYTES: usize = 64 * 1024;
 /// Absolute deadline for receiving one RTSP request, including all partial reads.
 const RTSP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The PyroWave bitstream revision both sides use (`a=x-ss-pyrowave.bitstream`): the upstream
+/// bitstream v1 that pixelforge writes.
+const PYROWAVE_BITSTREAM: &str = "186f0393";
+
 /// Replace every occurrence of `from` in `haystack` with `to`.
 fn replace_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 	let mut result = Vec::with_capacity(haystack.len());
@@ -187,6 +191,10 @@ impl RtspServer {
 		result.push_str("sprop-parameter-sets=AAAAAU\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
 		result.push_str("a=rtpmap:98 AV1/90000\n");
+		// PyroWave for native clients that decode it; the serverinfo codecs say whether this GPU
+		// runs it.
+		result.push_str("a=rtpmap:99 PYROWAVE/90000\n");
+		result.push_str(&format!("a=x-ss-pyrowave.bitstream:{PYROWAVE_BITSTREAM}\n"));
 		result.push_str("a=fmtp:96 packetization-mode=1\n");
 
 		result.push_str(&surround_param_lines(surround_params));
@@ -441,6 +449,14 @@ impl RtspServer {
 			},
 		};
 
+		// Record framing lets a PyroWave frame with lost packets still be shown.
+		let pyrowave_features: u32 =
+			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].pyrowaveFeatures").unwrap_or_default();
+		let pyrowave_records = video_format == VideoFormat::PyroWave && pyrowave_features & 1 != 0;
+		if video_format == VideoFormat::PyroWave {
+			tracing::info!("Client asks for PyroWave (record framing: {pyrowave_records}).");
+		}
+
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
 		let chroma_sampling_type = VideoChromaSampling::try_from(chroma_sampling_type).unwrap_or_default();
@@ -499,6 +515,7 @@ impl RtspServer {
 			video_format,
 			dynamic_range,
 			hlg,
+			pyrowave_records,
 			chroma_sampling_type,
 			max_reference_frames,
 			full_range,

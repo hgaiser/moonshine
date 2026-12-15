@@ -25,7 +25,8 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
-use crate::session::stream::video::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
+use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{
 	self, Outcome, RateRequest, RateResult, Reason, Shape, Status, StreamChange,
 };
@@ -495,6 +496,13 @@ async fn run_packet_consumer(
 				captured_at: frame_context.created_at,
 			})
 		} else {
+			// Record framing lets a native client show a PyroWave frame that lost packets.
+			let records = (ctx.pyrowave_records && ctx.video_format == VideoFormat::PyroWave)
+				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE))
+				.flatten();
+			if let Some(records) = &records {
+				packet.data.clone_from(&records.data);
+			}
 			match packetizer.packetize(
 				&packet.data,
 				frame_type,
@@ -505,6 +513,7 @@ async fn run_packet_consumer(
 				&mut sequence_number,
 				rtp_timestamp,
 				latency_100us,
+				records.as_ref().map(|records| records.record_starts.as_slice()),
 			) {
 				Ok(shards) => BatchPayload::Shards(shards),
 				// Drop just this frame rather than tearing down the session: the
@@ -950,7 +959,7 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
 		};
 		let (source, color) = session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range);
-		let stream = PyroWaveStream::new(
+		let mut stream = PyroWaveStream::new(
 			context.clone(),
 			shape.width,
 			shape.height,
@@ -961,6 +970,10 @@ impl VideoPipelineInner {
 			Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)),
 			color,
 		);
+		// A native client takes at most as many packets per frame as its FEC blocks hold.
+		if ctx.pyrowave_records {
+			stream.limit_frame_bytes(packetizer::frame_capacity(ctx.packet_size, self.config.fec_percentage));
+		}
 		Ok(StreamEncoder::PyroWave(stream))
 	}
 
