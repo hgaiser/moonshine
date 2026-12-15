@@ -380,8 +380,8 @@ impl Compositor {
 		handles.input.connect(
 			ferriscope_handles.input,
 			ferriscope_handles.mode,
-			ferriscope_handles.clipboard,
-			ferriscope_handles.copies,
+			(ferriscope_handles.clipboard, ferriscope_handles.copies),
+			(ferriscope_handles.cursor, ferriscope_handles.cursor_updates),
 		);
 
 		// `LaunchedCompositor` is a short-lived "ready" handle in Moonshine: it

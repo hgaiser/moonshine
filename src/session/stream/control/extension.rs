@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::FeedbackCommand;
 use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
+use super::cursor::{CURSOR_REQUEST_MESSAGE, CursorShapes, Message};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
@@ -62,6 +63,7 @@ pub(crate) struct Extensions {
 	/// What the session's device may do ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	clipboard: ClipboardSync,
+	cursor: CursorShapes,
 }
 
 impl Extensions {
@@ -78,6 +80,7 @@ impl Extensions {
 			congestion: None,
 			permissions,
 			clipboard: ClipboardSync::new(),
+			cursor: CursorShapes::new(),
 		}
 	}
 
@@ -100,6 +103,24 @@ impl Extensions {
 		})
 	}
 
+	/// Whether the client draws the cursor.
+	pub fn cursor_active(&self) -> bool {
+		self.cursor.active()
+	}
+
+	/// A change of the cursor: the message for the client, if it draws the cursor.
+	pub fn cursor(&mut self, update: &ferriscope::CursorUpdate) -> Option<Message> {
+		self.cursor.update(update, self.compositor.size())
+	}
+
+	/// The client is gone: the cursor goes back into the video.
+	pub fn client_left(&mut self) {
+		if self.cursor.active() {
+			self.cursor = CursorShapes::new();
+			self.compositor.set_cursor_separate(false);
+		}
+	}
+
 	/// Handles a message of type `kind` with the bytes after its type and length.
 	pub fn handle(&mut self, kind: u16, body: &[u8]) {
 		match kind {
@@ -111,6 +132,13 @@ impl Extensions {
 				if let Some(data) = self.clipboard.received(body, may_set) {
 					self.compositor.set_clipboard(data);
 				}
+			},
+			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
+				Some(separate) => {
+					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");
+					self.compositor.set_cursor_separate(separate);
+				},
+				None => tracing::debug!("Ignoring an invalid cursor request of {} bytes.", body.len()),
 			},
 			_ => tracing::trace!("Ignoring control message 0x{kind:04x} of {} bytes.", body.len()),
 		}
