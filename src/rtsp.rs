@@ -469,6 +469,8 @@ impl RtspServer {
 			max_reference_frames,
 			full_range,
 			encrypt_video: self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0),
+			launch_bitrate_kbps: bitrate_kbps as u32,
+			audio_bitrate: None,
 		};
 
 		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {
@@ -530,6 +532,7 @@ impl RtspServer {
 			video_bitrate / 1_000
 		);
 		video_stream_context.bitrate = video_bitrate;
+		video_stream_context.audio_bitrate = Some(audio_config.stream_config.bitrate as usize);
 
 		let audio_stream_context = AudioStreamContext {
 			packet_duration_ms: packet_duration,

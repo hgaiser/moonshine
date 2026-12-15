@@ -13,14 +13,22 @@
 
 use std::collections::HashMap;
 
+use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
+
 /// What a client asked for at launch, beyond the stock parameters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LaunchExtensions {}
+pub struct LaunchExtensions {
+	/// Changes to the bitrate and frame rate during the stream (`rlRateChange=1`, control
+	/// message 0x553C).
+	pub rate_change: bool,
+}
 
 impl LaunchExtensions {
 	/// Takes the extension parameters out of a `/launch` or `/resume` query.
-	pub fn from_params(_params: &mut HashMap<String, String>) -> Self {
-		Self {}
+	pub fn from_params(params: &mut HashMap<String, String>) -> Self {
+		Self {
+			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
+		}
 	}
 }
 
@@ -28,8 +36,13 @@ impl LaunchExtensions {
 const CONTROL_IDS: &[u16] = &[];
 
 /// The control message types the host accepts for a session launched with `launch`.
-pub fn control_ids(_launch: &LaunchExtensions) -> Vec<u16> {
-	CONTROL_IDS.to_vec()
+pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
+	let mut ids = CONTROL_IDS.to_vec();
+	// Listed only for a launch that asked: the client then knows the host answers each request.
+	if launch.rate_change {
+		ids.push(RATE_CHANGE_MESSAGE);
+	}
+	ids
 }
 
 /// The extension lines of the DESCRIBE answer, each ending in a newline.
@@ -60,5 +73,13 @@ mod tests {
 	#[test]
 	fn no_control_line_without_ids() {
 		assert_eq!(describe_lines(&LaunchExtensions::default()), "");
+	}
+
+	#[test]
+	fn a_rate_change_launch_lists_its_message() {
+		let mut params = HashMap::from([("rlRateChange".to_string(), "1".to_string())]);
+		let launch = LaunchExtensions::from_params(&mut params);
+		assert!(params.is_empty());
+		assert_eq!(describe_lines(&launch), "a=x-rl-control:0x553C\n");
 	}
 }

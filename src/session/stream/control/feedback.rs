@@ -8,7 +8,6 @@ pub(crate) enum FeedbackCommand {
 	EnableMotionEvent(EnableMotionEventCommand),
 	TriggerEffect(TriggerEffectCommand),
 	/// An extension message ([`crate::extensions`]): its type and the bytes after the length.
-	#[allow(dead_code)] // The first extension the host sends uses it.
 	Extension {
 		kind: u16,
 		body: Vec<u8>,

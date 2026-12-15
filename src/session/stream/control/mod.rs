@@ -529,7 +529,7 @@ async fn run_control_loop(
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
 	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
-	let mut extensions = extension::Extensions::new(feedback_tx.clone());
+	let mut extensions = extension::Extensions::new(feedback_tx.clone(), video_handle.clone());
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
