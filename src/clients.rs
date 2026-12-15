@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,23 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::Notify;
 use x509_parser::prelude::*;
+use zeroize::Zeroizing;
 
+use crate::pake::{self, PakeHost};
 use crate::state::PersistentState;
+
+/// How a pending client pairs.
+pub(crate) enum PairingKind {
+	/// Moonlight's pairing: the PIN becomes an AES key with the client's salt.
+	Legacy,
+	/// Nightjar's PAKE pairing: the PIN goes into a SPAKE2 exchange.
+	Pake {
+		/// The PIN, once the user typed it.
+		pin: Option<Zeroizing<String>>,
+		/// The fingerprint of the client certificate of the request.
+		client: pake::Fingerprint,
+	},
+}
 
 /// A client that is not yet paired, but in the pairing process.
 pub(crate) struct PendingClient {
@@ -49,13 +65,20 @@ pub(crate) struct PendingClient {
 
 	/// When the client asked to pair.
 	pub(crate) since: SystemTime,
+
+	/// How the client pairs.
+	pub(crate) kind: PairingKind,
 }
 
 impl PendingClient {
 	/// Whether the client still waits for its PIN: it has none yet, and asked recently enough
 	/// that it hasn't given up.
 	fn waits_for_pin(&self) -> bool {
-		self.key.is_none() && self.since.elapsed().is_ok_and(|age| age < PAIRING_REQUEST_TIMEOUT)
+		let has_pin = match &self.kind {
+			PairingKind::Legacy => self.key.is_some(),
+			PairingKind::Pake { pin, .. } => pin.is_some(),
+		};
+		!has_pin && self.since.elapsed().is_ok_and(|age| age < PAIRING_REQUEST_TIMEOUT)
 	}
 
 	/// Store the key made from the PIN, and wake the pairing request that waits for it.
@@ -156,7 +179,7 @@ pub struct PairedDevice {
 }
 
 /// How long a pairing request waits for its PIN before it is no longer listed.
-const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How often a device's last-seen time is saved to disk while it makes requests.
 const LAST_SEEN_SAVE_INTERVAL_SECS: u64 = 10 * 60;
@@ -176,16 +199,33 @@ fn from_unix_secs(secs: u64) -> Option<SystemTime> {
 #[derive(Clone)]
 pub struct ClientManager {
 	pending_clients: Arc<RwLock<BTreeMap<String, PendingClient>>>,
+	pake: Arc<Mutex<PakeHost>>,
 	state: PersistentState,
 	server_cert_pem: String,
 	server_private_key_pem: String,
 }
 
+/// Why a PAKE pairing request is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PakeRequestError {
+	/// A request with the same unique id waits for its PIN.
+	InProgress,
+	/// The lock of the pending requests is poisoned.
+	Internal,
+}
+
 impl ClientManager {
 	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
+		Self::with_state(server_cert_pem, server_private_key_pem, PersistentState::new()?)
+	}
+
+	fn with_state(server_cert_pem: String, server_private_key_pem: String, state: PersistentState) -> Result<Self, ()> {
+		let host_fingerprint = pake::leaf_fingerprint(&server_cert_pem)
+			.ok_or_else(|| tracing::error!("The server certificate has no certificate to pair with."))?;
 		Ok(Self {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
-			state: PersistentState::new()?,
+			pake: Arc::new(Mutex::new(PakeHost::new(host_fingerprint))),
+			state,
 			server_cert_pem,
 			server_private_key_pem,
 		})
@@ -297,6 +337,11 @@ impl ClientManager {
 			tracing::warn!("The pairing request from {id} no longer waits for a PIN.");
 			return Err(());
 		}
+		if let PairingKind::Pake { pin: slot, .. } = &mut client.kind {
+			*slot = Some(Zeroizing::new(pin.to_string()));
+			client.pin_notify.notify_one();
+			return Ok(());
+		}
 		let key = create_key(&client.salt, pin).map_err(|e| tracing::warn!("Failed to create client key: {e}"))?;
 		client.accept_key(key);
 		Ok(())
@@ -393,21 +438,31 @@ impl ClientManager {
 
 		let fingerprint = cert_pem_fingerprint(&client.pem);
 		if let Some(fp) = &fingerprint {
-			self.state
-				.add_paired_cert(fp.clone())
-				.map_err(|_| tracing::warn!("Failed to persist paired certificate: {fp}"))?;
-			let now = unix_secs(SystemTime::now());
-			let _ = self.state.update_device(
-				fp,
-				|record| {
-					record.paired_at = now;
-					record.last_seen = now;
-				},
-				|_, _| true,
-			);
-			tracing::info!("Paired a new device ({}).", &fp[..fp.len().min(8)]);
+			self.persist_paired_cert(fp)?;
 		}
 
+		self.persist_client_id(id)
+	}
+
+	/// Store a paired certificate, so its device is recognized as any paired device is.
+	fn persist_paired_cert(&self, fp: &str) -> Result<(), ()> {
+		self.state
+			.add_paired_cert(fp.to_string())
+			.map_err(|_| tracing::warn!("Failed to persist paired certificate: {fp}"))?;
+		let now = unix_secs(SystemTime::now());
+		let _ = self.state.update_device(
+			fp,
+			|record| {
+				record.paired_at = now;
+				record.last_seen = now;
+			},
+			|_, _| true,
+		);
+		tracing::info!("Paired a new device ({}).", &fp[..fp.len().min(8)]);
+		Ok(())
+	}
+
+	fn persist_client_id(&self, id: &str) -> Result<(), ()> {
 		let has_client = self
 			.state
 			.has_client(id.to_string())
@@ -419,6 +474,114 @@ impl ClientManager {
 		}
 
 		Ok(())
+	}
+
+	/// Whether PAKE pairing is locked after too many attempts.
+	pub(crate) fn pake_locked(&self) -> bool {
+		self.pake.lock().map(|pake| pake.locked()).unwrap_or(true)
+	}
+
+	/// Forget the PAKE attempts and the open PAKE exchanges.
+	pub(crate) fn reset_pake(&self) {
+		if let Ok(mut pake) = self.pake.lock() {
+			pake.reset();
+		}
+	}
+
+	/// List a PAKE pairing request from the client with certificate `client`, so the user can
+	/// send its PIN as for a legacy one. Returns the notification that the PIN has come.
+	pub(crate) fn start_pake_request(
+		&self,
+		id: &str,
+		client: &pake::Fingerprint,
+	) -> Result<Arc<Notify>, PakeRequestError> {
+		let mut inner = self.pending_clients.write().map_err(|poison| {
+			tracing::error!("RwLock poisoned: {poison}");
+			PakeRequestError::Internal
+		})?;
+		if let Some(waiting) = inner.get(id).filter(|pending| pending.waits_for_pin()) {
+			match &waiting.kind {
+				// The same client asks again, for example after it gave up: the new request
+				// replaces the old one, which wakes up and ends.
+				PairingKind::Pake { client: other, .. } if other == client => waiting.pin_notify.notify_one(),
+				// Moonlight clients share one unique id, so another client's request keeps its place.
+				_ => return Err(PakeRequestError::InProgress),
+			}
+		}
+		let notify = Arc::new(Notify::new());
+		inner.insert(
+			id.to_string(),
+			PendingClient {
+				id: id.to_string(),
+				pem: String::new(),
+				salt: [0; 16],
+				pin_notify: notify.clone(),
+				key: None,
+				server_secret: None,
+				server_challenge: None,
+				client_hash: None,
+				since: SystemTime::now(),
+				kind: PairingKind::Pake {
+					pin: None,
+					client: *client,
+				},
+			},
+		);
+		Ok(notify)
+	}
+
+	/// Take the PIN of the PAKE request that `notify` belongs to, and end that request. `None`
+	/// when the request has no PIN, or another request has replaced it. With `None` the request
+	/// ends too.
+	pub(crate) fn take_pake_pin(&self, id: &str, notify: &Arc<Notify>) -> Option<Zeroizing<String>> {
+		let mut inner = self.pending_clients.write().ok()?;
+		let client = inner.get_mut(id)?;
+		if !Arc::ptr_eq(&client.pin_notify, notify) {
+			return None;
+		}
+		let pin = match &mut client.kind {
+			PairingKind::Pake { pin, .. } => pin.take(),
+			PairingKind::Legacy => None,
+		};
+		inner.remove(id);
+		pin
+	}
+
+	/// Answer a PAKE start with the PIN the user typed. This uses an attempt.
+	pub(crate) fn pake_answer(
+		&self,
+		pin: &str,
+		client: &pake::Fingerprint,
+		unique_id: &str,
+		client_message: &[u8],
+	) -> Result<(pake::Answer, u32), pake::StartError> {
+		let mut pake = self.pake.lock().map_err(|_| pake::StartError::Locked)?;
+		let answer = pake.answer(pin, client, unique_id, client_message, std::time::Instant::now())?;
+		Ok((answer, pake.attempts_left()))
+	}
+
+	/// Check a PAKE finish, and pair the client certificate when its tag is right.
+	pub(crate) fn pake_finish(
+		&self,
+		session_id: &str,
+		client: &pake::Fingerprint,
+		client_confirm: &[u8],
+	) -> Result<Result<(), pake::FinishError>, ()> {
+		let result = {
+			let mut pake = self
+				.pake
+				.lock()
+				.map_err(|_| tracing::error!("The PAKE lock is poisoned."))?;
+			pake.finish(session_id, client, client_confirm, std::time::Instant::now())
+		};
+		match result {
+			Ok(unique_id) => {
+				self.persist_paired_cert(&hex::encode(client))?;
+				self.persist_client_id(&unique_id)?;
+				Ok(Ok(()))
+			},
+			Err(e) => Ok(Err(e)),
+		}
 	}
 }
 
@@ -557,6 +720,8 @@ fn cert_pem_fingerprint(pem: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	use aws_lc_rs::hmac;
+
 	use super::*;
 
 	fn pending(since: SystemTime) -> PendingClient {
@@ -570,6 +735,7 @@ mod tests {
 			server_challenge: None,
 			client_hash: None,
 			since,
+			kind: PairingKind::Legacy,
 		}
 	}
 
@@ -608,6 +774,98 @@ mod tests {
 	fn an_abandoned_request_no_longer_waits() {
 		let client = pending(SystemTime::now() - PAIRING_REQUEST_TIMEOUT - Duration::from_secs(1));
 		assert!(!client.waits_for_pin());
+	}
+
+	/// A client manager with its state in `dir`, and a new host certificate.
+	fn manager(dir: &tempfile::TempDir) -> (ClientManager, pake::Fingerprint) {
+		let host = rcgen::generate_simple_self_signed(vec!["host".to_string()]).unwrap();
+		let state = PersistentState::load(dir.path().join("state.toml")).unwrap();
+		let manager = ClientManager::with_state(host.cert.pem(), host.signing_key.serialize_pem(), state).unwrap();
+		(manager, pake::fingerprint(host.cert.der()))
+	}
+
+	#[test]
+	fn a_pake_request_waits_for_its_pin_as_a_legacy_one() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let notify = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		// Another client with the same unique id must wait.
+		assert_eq!(
+			manager.start_pake_request("ABC", &[2; 32]).err(),
+			Some(PakeRequestError::InProgress)
+		);
+		let requests = manager.pairing_requests();
+		assert_eq!(requests.len(), 1);
+		assert_eq!(requests[0].id, "ABC");
+		// The legacy steps cannot use a PAKE request.
+		assert!(manager.client_challenge("ABC", vec![0; 32]).is_err());
+
+		manager.submit_pin("ABC", "1234").unwrap();
+		assert!(manager.pairing_requests().is_empty());
+		assert!(manager.submit_pin("ABC", "5678").is_err());
+		assert_eq!(
+			manager.take_pake_pin("ABC", &notify).as_deref().map(String::as_str),
+			Some("1234")
+		);
+		// The request has ended.
+		assert!(manager.take_pake_pin("ABC", &notify).is_none());
+		assert!(manager.start_pake_request("ABC", &[2; 32]).is_ok());
+	}
+
+	#[tokio::test]
+	async fn a_replaced_pake_request_gets_no_pin() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let old = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		// The same client asks again: the old request wakes up, and gets no PIN.
+		let notify = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		tokio::time::timeout(Duration::from_secs(1), old.notified())
+			.await
+			.expect("the replaced request was not woken");
+		manager.submit_pin("ABC", "1234").unwrap();
+		assert!(manager.take_pake_pin("ABC", &old).is_none());
+		assert!(manager.take_pake_pin("ABC", &notify).is_some());
+	}
+
+	#[test]
+	fn a_pake_pairing_is_recognized_as_a_legacy_one() {
+		use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, host) = manager(&dir);
+		let client = [0x42; 32];
+		let client_hex = hex::encode(client);
+		assert!(!manager.is_cert_paired(&client_hex).unwrap());
+
+		let (state, message) =
+			Spake2::<Ed25519Group>::start_a(&Password::new(b"1234"), &Identity::new(&client), &Identity::new(&host));
+		let (answer, left) = manager.pake_answer("1234", &client, "ABC", &message).unwrap();
+		assert_eq!(left, pake::MAX_ATTEMPTS - 1);
+		let key = state.finish(&answer.host_message).unwrap();
+		let tag = hmac::sign(
+			&hmac::Key::new(hmac::HMAC_SHA256, &key),
+			&[&b"rubylight-pair-client-v1"[..], &client, &host].concat(),
+		);
+		// A wrong tag does not pair.
+		let (_, message) =
+			Spake2::<Ed25519Group>::start_a(&Password::new(b"0000"), &Identity::new(&client), &Identity::new(&host));
+		let (other, _) = manager.pake_answer("1234", &client, "ABC", &message).unwrap();
+		assert_eq!(
+			manager.pake_finish(&other.session_id, &client, tag.as_ref()),
+			Ok(Err(pake::FinishError::WrongConfirmation))
+		);
+		assert!(!manager.is_cert_paired(&client_hex).unwrap());
+
+		assert_eq!(
+			manager.pake_finish(&answer.session_id, &client, tag.as_ref()),
+			Ok(Ok(()))
+		);
+		assert!(manager.is_cert_paired(&client_hex).unwrap());
+		assert!(manager.state.has_client("ABC".to_string()).unwrap());
+		assert_eq!(manager.permissions(&client_hex), Some(Permissions::ALL));
+		// It is saved: a new manager on the same file knows it.
+		let state = PersistentState::load(dir.path().join("state.toml")).unwrap();
+		assert!(state.has_paired_cert(client_hex).unwrap());
 	}
 
 	#[test]

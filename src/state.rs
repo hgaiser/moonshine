@@ -64,7 +64,11 @@ impl PersistentState {
 			.ok_or_else(|| tracing::error!("Failed to get data directory."))?
 			.join("moonshine")
 			.join("state.toml");
+		Self::load(path)
+	}
 
+	/// The state in the file at `path`, or a new state when it does not exist.
+	pub(crate) fn load(path: PathBuf) -> Result<Self, ()> {
 		let data = if path.exists() {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|e| tracing::error!("Failed to read state file: {e}"))?;

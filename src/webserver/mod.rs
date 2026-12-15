@@ -41,6 +41,7 @@ use self::pairing::handle_pair_request;
 use super::session::stream::audio::AudioChannels;
 
 mod pairing;
+mod pake;
 
 /// Configuration for the embedded webserver.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -336,7 +337,10 @@ impl Webserver {
 
 	/// Allow or refuse new clients to pair. Paired clients are not affected.
 	pub fn set_pairing_enabled(&self, enabled: bool) {
-		self.pairing_enabled.store(enabled, Ordering::Relaxed);
+		// Turning pairing off or on also unlocks PAKE pairing after too many attempts.
+		if self.pairing_enabled.swap(enabled, Ordering::Relaxed) != enabled {
+			self.client_manager.reset_pake();
+		}
 	}
 
 	async fn serve(
@@ -394,6 +398,28 @@ impl Webserver {
 						&self.shutdown,
 					)
 					.await
+				},
+				(&Method::POST, crate::pake::START_PATH) => {
+					if !self.pairing_enabled() {
+						tracing::warn!("Pairing is disabled in configuration.");
+						return Ok(text_response(StatusCode::FORBIDDEN, "Pairing is disabled."));
+					}
+					pake::start(
+						request,
+						&peer_cert_fingerprint,
+						local_address,
+						self.webserver_config.port,
+						&self.client_manager,
+						&self.shutdown,
+					)
+					.await
+				},
+				(&Method::POST, crate::pake::FINISH_PATH) => {
+					if !self.pairing_enabled() {
+						tracing::warn!("Pairing is disabled in configuration.");
+						return Ok(text_response(StatusCode::FORBIDDEN, "Pairing is disabled."));
+					}
+					pake::finish(request, &peer_cert_fingerprint, &self.client_manager).await
 				},
 				(&Method::GET, "/unpair") => self.unpair(params).await,
 				(&Method::GET, "/launch") => {
