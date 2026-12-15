@@ -171,7 +171,8 @@ async fn run() -> Result<(), ()> {
 	#[cfg_attr(not(feature = "ui"), allow(unused_mut))]
 	let mut moonshine = Moonshine::new(
 		config.clone(),
-		supported_codecs,
+		// Nightjar clients find PyroWave in the serverinfo codecs.
+		supported_codecs | moonshine::healthcheck::pyrowave_codecs(pyrowave_supported, hdr_supported),
 		hdr_supported,
 		gpu.clone(),
 		shutdown.clone(),

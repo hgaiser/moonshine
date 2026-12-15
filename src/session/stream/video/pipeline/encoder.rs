@@ -70,7 +70,8 @@ impl StreamEncoder {
 			Self::PyroWave(stream) => {
 				stream.max_frame_bytes = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
 					.with_bit_rate(u64::from(bitrate), stream.fps)
-					.max_frame_bytes;
+					.max_frame_bytes
+					.min(stream.frame_limit);
 				stream.encoder = None;
 				Ok(())
 			},
@@ -179,6 +180,8 @@ pub(super) struct PyroWaveStream {
 	/// 16-bit planes, for an HDR session, whose HDR frames need them.
 	wide: bool,
 	max_frame_bytes: usize,
+	/// The most bytes a frame may have, whatever the bitrate.
+	frame_limit: usize,
 	/// The frame rate the frame budget is for.
 	fps: f64,
 	/// What the next frames are, and the stream colour to encode them to.
@@ -213,12 +216,20 @@ impl PyroWaveStream {
 			max_frame_bytes: PyroWaveConfig::new(width, height, chroma)
 				.with_bit_rate(bitrate, f64::from(fps))
 				.max_frame_bytes,
+			frame_limit: usize::MAX,
 			fps: f64::from(fps),
 			source,
 			color,
 			encoder: None,
 			last: None,
 		}
+	}
+
+	/// Keep every frame within `bytes`, such as what a client's packets can carry.
+	pub fn limit_frame_bytes(&mut self, bytes: usize) {
+		self.frame_limit = bytes;
+		self.max_frame_bytes = self.max_frame_bytes.min(bytes);
+		self.encoder = None;
 	}
 
 	/// The encoder for the current source and colour, made again when they changed.

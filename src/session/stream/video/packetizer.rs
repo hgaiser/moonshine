@@ -13,7 +13,11 @@ use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
 
-const NV_VIDEO_PACKET_SIZE: usize = 16;
+pub(crate) const NV_VIDEO_PACKET_SIZE: usize = 16;
+/// The multiFecFlags of every packet.
+const MULTI_FEC_FLAGS: u8 = 0x10;
+/// In multiFecFlags: a PyroWave packet starts with a block (record framing).
+const RECORD_START: u8 = 0x80;
 const RTP_HEADER_SIZE: usize = 12;
 const PADDING_SIZE: usize = 4;
 /// Byte offset where the NvVideoPacket starts within a shard.
@@ -98,6 +102,7 @@ fn write_nv_video_packet(
 	stream_packet_index: u32,
 	frame_index: u32,
 	flags: u8,
+	multi_fec_flags: u8,
 	multi_fec_blocks: u8,
 	fec_info: u32,
 ) {
@@ -105,7 +110,7 @@ fn write_nv_video_packet(
 	buf[4..8].copy_from_slice(&frame_index.to_le_bytes());
 	buf[8] = flags;
 	buf[9] = 0; // reserved
-	buf[10] = 0x10; // multi_fec_flags
+	buf[10] = multi_fec_flags;
 	buf[11] = multi_fec_blocks;
 	buf[12..16].copy_from_slice(&fec_info.to_le_bytes());
 }
@@ -138,6 +143,14 @@ fn copy_header_and_data(
 		let n = data_end - data_start;
 		dst[written..written + n].copy_from_slice(&encoded_data[data_start..data_end]);
 	}
+}
+
+/// The most bytes of a frame that still get their FEC share with `packet_size` packets: four
+/// blocks of data and parity. An eighth is kept free for PyroWave's padding records.
+pub(crate) fn frame_capacity(packet_size: usize, fec_percentage: u8) -> usize {
+	let data_shards_per_block = MAX_SHARDS * 100 / (100 + fec_percentage as usize);
+	let bytes = MAX_FEC_BLOCKS * data_shards_per_block * packet_size.saturating_sub(NV_VIDEO_PACKET_SIZE);
+	(bytes - bytes / 8).saturating_sub(VIDEO_FRAME_HEADER_SIZE)
 }
 
 pub(crate) struct Packetizer {
@@ -222,6 +235,7 @@ impl Packetizer {
 		sequence_number: &mut u32,
 		rtp_timestamp: u32,
 		frame_processing_latency: u16,
+		record_starts: Option<&[bool]>,
 	) -> Result<ShardBatch, ()> {
 		// Eagerly read current encryption key and update cipher if rotated.
 		self.maybe_update_cipher();
@@ -342,6 +356,12 @@ impl Packetizer {
 					*sequence_number << 8,
 					frame_number,
 					flags,
+					// A PyroWave packet that starts with a block is marked for record framing.
+					if record_starts.is_some_and(|starts| starts.get(data_shard_index) == Some(&true)) {
+						MULTI_FEC_FLAGS | RECORD_START
+					} else {
+						MULTI_FEC_FLAGS
+					},
 					((block_index as u8) << 4) | last_block_index,
 					(block_shard_index << 12 | nr_data_shards << 22 | fec_percentage << 4) as u32,
 				);
@@ -508,7 +528,7 @@ mod tests {
 		] {
 			let data = frame(shards);
 			let batch = packetizer()
-				.packetize(&data, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0)
+				.packetize(&data, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0, None)
 				.unwrap();
 			let blocks = blocks(&batch);
 			let wire: Vec<_> = blocks.iter().map(|block| counts(block[0])).collect();
@@ -526,7 +546,7 @@ mod tests {
 	#[test]
 	fn oversized_frame_does_not_consume_sequence_numbers() {
 		let mut sequence = 77;
-		let result = packetizer().packetize(&frame(4093), FrameType::Key, 80, 2, 20, 1, &mut sequence, 0, 0);
+		let result = packetizer().packetize(&frame(4093), FrameType::Key, 80, 2, 20, 1, &mut sequence, 0, 0, None);
 		assert!(result.is_err());
 		assert_eq!(sequence, 77);
 	}
@@ -547,6 +567,7 @@ mod tests {
 					&mut 0,
 					0,
 					0,
+					None,
 				)
 				.unwrap();
 			for block in blocks(&batch) {

@@ -16,6 +16,7 @@ pub(crate) mod congestion;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
+mod pyrowave_records;
 pub(crate) mod rate;
 mod shard_batch;
 
@@ -390,8 +391,8 @@ pub enum VideoFormat {
 	H264,
 	Hevc,
 	Av1,
-	/// PyroWave, an intra-only wavelet codec on compute shaders (pixelforge's `pyrowave`). Only the
-	/// browser stream offers it: Moonlight has no decoder for it, so no SDP maps to it.
+	/// PyroWave, an intra-only wavelet codec on compute shaders (pixelforge's `pyrowave`), for the
+	/// browser and for native clients that decode it (Nightjar: `bitStreamFormat` 3).
 	PyroWave,
 }
 
@@ -403,6 +404,7 @@ impl TryFrom<u32> for VideoFormat {
 			0 => Ok(Self::H264),
 			1 => Ok(Self::Hevc),
 			2 => Ok(Self::Av1),
+			3 => Ok(Self::PyroWave),
 			_ => Err(()),
 		}
 	}
@@ -483,6 +485,10 @@ pub struct VideoStreamContext {
 
 	/// Whether HDR is HLG rather than PQ (Nightjar's `x-rl-video[0].hdrFormat`).
 	pub hlg: bool,
+
+	/// Whether a native client takes PyroWave frames with record framing
+	/// (`x-ss-video[0].pyrowaveFeatures:1`).
+	pub pyrowave_records: bool,
 
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,
