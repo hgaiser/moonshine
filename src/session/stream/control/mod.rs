@@ -27,6 +27,7 @@ pub(crate) mod cursor;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
+pub(crate) mod phase_lock;
 mod roaming;
 
 /// When a client was last heard from. The session stops after `stream_timeout` without a client:

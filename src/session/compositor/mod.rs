@@ -312,7 +312,7 @@ impl Compositor {
 	) -> (Self, CompositorHandles) {
 		let handles = CompositorHandles {
 			frames: CompositorFrames::default(),
-			input: CompositorInput::new(context.width, context.height),
+			input: CompositorInput::new(context.width, context.height).with_rate(context.refresh_rate_millihz),
 		};
 		let ours = CompositorHandles {
 			frames: Arc::clone(&handles.frames),
@@ -379,7 +379,7 @@ impl Compositor {
 		}
 		handles.input.connect(
 			ferriscope_handles.input,
-			ferriscope_handles.mode,
+			(ferriscope_handles.mode, ferriscope_handles.pacing),
 			(ferriscope_handles.clipboard, ferriscope_handles.copies),
 			(ferriscope_handles.cursor, ferriscope_handles.cursor_updates),
 		);

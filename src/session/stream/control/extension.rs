@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::FeedbackCommand;
 use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
 use super::cursor::{CURSOR_REQUEST_MESSAGE, CursorShapes, Message};
+use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
@@ -64,6 +65,8 @@ pub(crate) struct Extensions {
 	permissions: Arc<AtomicU32>,
 	clipboard: ClipboardSync,
 	cursor: CursorShapes,
+	/// The frame timing, while the client's reports allow it.
+	phase_lock: Option<PhaseLock>,
 }
 
 impl Extensions {
@@ -81,6 +84,7 @@ impl Extensions {
 			permissions,
 			clipboard: ClipboardSync::new(),
 			cursor: CursorShapes::new(),
+			phase_lock: None,
 		}
 	}
 
@@ -119,6 +123,33 @@ impl Extensions {
 			self.cursor = CursorShapes::new();
 			self.compositor.set_cursor_separate(false);
 		}
+		if self.phase_lock.take().is_some() {
+			self.compositor.set_pacing(ferriscope::FramePacing::default());
+		}
+	}
+
+	/// A slack report: the apps' frames are timed to the client's display.
+	fn phase(&mut self, body: &[u8]) {
+		let Some(report) = Report::parse(body) else {
+			tracing::debug!("Ignoring an invalid phase report of {} bytes.", body.len());
+			return;
+		};
+		let rate_millihz = self.compositor.rate_millihz();
+		let lock = self.phase_lock.get_or_insert_with(PhaseLock::new);
+		match lock.update(&report, rate_millihz) {
+			Some(pacing) => {
+				tracing::trace!("Phase report {report:?} gives {pacing:?}.");
+				self.compositor.set_pacing(pacing);
+			},
+			None => {
+				tracing::debug!(
+					"The client's refresh period of {} ns does not fit {rate_millihz} mHz; frames are not phase locked.",
+					report.period_ns
+				);
+				self.phase_lock = None;
+				self.compositor.set_pacing(ferriscope::FramePacing::default());
+			},
+		}
 	}
 
 	/// Handles a message of type `kind` with the bytes after its type and length.
@@ -133,6 +164,7 @@ impl Extensions {
 					self.compositor.set_clipboard(data);
 				}
 			},
+			PHASE_REPORT_MESSAGE => self.phase(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");
