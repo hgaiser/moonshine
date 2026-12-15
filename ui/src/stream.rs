@@ -58,11 +58,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wtransport::endpoint::IncomingSession;
 use wtransport::error::SendDatagramError;
-use wtransport::quinn::congestion;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
 
 use crate::Backend;
 use crate::access::{self, Network};
+use crate::congestion::{self, StreamControllerFactory};
 
 /// A video codec, as the browser and the backend name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +194,9 @@ const DATAGRAM_SEND_BUFFER: usize = 8 * 1024 * 1024;
 /// The sender waits while more than this many average frames are queued. Then the backend's
 /// pipeline drops captures before it encodes them, which keeps the stream decodable.
 const MAX_QUEUED_FRAMES: usize = 2;
+
+/// How often the sender sets the stream's rate on the connection's congestion controller again.
+const RATE_REFRESH: Duration = Duration::from_secs(1);
 
 /// The longest the sender waits for room for one frame before it drops it.
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(500);
@@ -438,8 +441,9 @@ fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
 	// BBR, not Cubic. With a 50 ms round trip, Cubic could not keep 50 Mbit/s (a delay of up to 2 s
 	// without loss, and lost frames with 0.1% loss), and it failed at 20 Mbit/s when packets
 	// arrived out of order. BBR kept the delay of the link in every case, and was faster on a LAN.
-	// Quinn marks its BBR as experimental.
-	transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+	// Quinn marks its BBR as experimental. The stream's rate is a floor under its window (see
+	// `congestion`): its ProbeRTT phase stalled high bitrates every 10 seconds.
+	transport.congestion_controller_factory(Arc::new(StreamControllerFactory::default()));
 	// An unspecified IPv4 address binds both IPv4 and IPv6: browsers often reach `localhost` over
 	// IPv6, and QUIC does not fall back to IPv4 as TCP does.
 	let builder = ServerConfig::builder();
@@ -578,6 +582,15 @@ async fn run(
 	let average_frame = (link.params.bitrate_kbps as usize * 1000 / 8) / link.params.fps.max(1) as usize
 		* (100 + usize::from(link.params.fec_percent))
 		/ 100;
+	// The video with its parity shards; audio is small next to it.
+	let rate = u64::from(link.params.bitrate_kbps) * 1000 / 8 * (100 + u64::from(link.params.fec_percent)) / 100;
+	if !congestion::set_stream_rate(connection.quic_connection(), rate) {
+		tracing::warn!("The browser stream's connection has no stream congestion controller; high bitrates can stall.");
+	}
+	// A new peer address (a NAT rebinding) can give the connection a new controller, without the
+	// rate: quinn keeps the old one only for an IPv4 peer, and ours are IPv4-mapped IPv6. So set
+	// the rate again from time to time.
+	let mut rate_set_at = Instant::now();
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
 	let mut skip_until_key_frame = false;
@@ -587,6 +600,10 @@ async fn run(
 		tokio::select! {
 			frame = link.video.next() => {
 				let Some(frame) = frame else { break };
+				if rate_set_at.elapsed() >= RATE_REFRESH {
+					congestion::set_stream_rate(connection.quic_connection(), rate);
+					rate_set_at = Instant::now();
+				}
 				tracing::trace!(
 					number = frame.number,
 					bytes = frame.data.len(),

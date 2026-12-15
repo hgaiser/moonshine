@@ -25,6 +25,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
 mod access;
+mod congestion;
 mod logs;
 pub mod protocol;
 mod stats;
