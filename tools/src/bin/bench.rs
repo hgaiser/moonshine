@@ -697,6 +697,7 @@ async fn run_benchmark(
 		AudioStreamConfig {
 			port: 0,
 			microphone: false,
+			microphone_port: 0,
 		},
 		ControlStreamConfig {
 			port: 0,
@@ -798,6 +799,7 @@ async fn run_benchmark(
 		qos: false,
 		audio_config: AudioConfig::default(),
 		encrypt_audio: false,
+		microphone_single_framing: false,
 	};
 
 	tracing::info!("Setting stream contexts...");

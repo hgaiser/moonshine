@@ -64,6 +64,7 @@ mod buffer;
 mod encoder;
 mod log;
 mod microphone;
+pub(crate) mod microphone_stream;
 mod pulse_server;
 mod record;
 
@@ -77,6 +78,9 @@ pub struct AudioStreamConfig {
 	/// Give the applications a microphone source. A browser stream sends the browser's microphone
 	/// to it while an application records; the browser asks for permission first.
 	pub microphone: bool,
+
+	/// Port on which a Moonlight-protocol client (such as Nightjar) sends its microphone.
+	pub microphone_port: u16,
 }
 
 impl Default for AudioStreamConfig {
@@ -84,6 +88,7 @@ impl Default for AudioStreamConfig {
 		Self {
 			port: 48000,
 			microphone: true,
+			microphone_port: 48001,
 		}
 	}
 }
@@ -388,6 +393,8 @@ pub struct AudioStreamContext {
 	pub audio_config: AudioConfig,
 	/// Whether the client has enabled audio encryption.
 	pub encrypt_audio: bool,
+	/// Whether the client's microphone packets use single PKCS#7 framing (`x-rl-mic.framing:1`).
+	pub microphone_single_framing: bool,
 }
 
 pub(crate) struct AudioStream {
@@ -395,6 +402,8 @@ pub(crate) struct AudioStream {
 	pub pulse_socket_path: PathBuf,
 	udp_socket: tokio::net::UdpSocket,
 	microphone: bool,
+	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
+	microphone_socket: Option<UdpSocket>,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -410,9 +419,17 @@ impl AudioStream {
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
 
-		let udp_socket = UdpSocket::bind((address, config.port))
+		let udp_socket = UdpSocket::bind((address.as_str(), config.port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
+
+		let microphone_socket = match config.microphone {
+			true => UdpSocket::bind((address.as_str(), config.microphone_port))
+				.await
+				.map_err(|e| tracing::warn!("Failed to bind the microphone port {}: {e}", config.microphone_port))
+				.ok(),
+			false => None,
+		};
 
 		// Create the socket directory for the PulseAudio server.
 		let pulse_socket_dir = dirs::runtime_dir()
@@ -438,6 +455,7 @@ impl AudioStream {
 			pulse_socket_path,
 			udp_socket,
 			microphone: config.microphone,
+			microphone_socket,
 			stop,
 		})
 	}
@@ -472,6 +490,15 @@ impl AudioStream {
 			microphone: microphone_handle,
 		};
 		spawn_handle_audio_packets(packet_rx, self.udp_socket, start.waiter(), self.stop.clone(), sink_rx);
+		if let (Some(socket), Some(microphone)) = (self.microphone_socket, handle.microphone.clone()) {
+			microphone_stream::spawn(
+				socket,
+				microphone,
+				keys_rx.clone(),
+				context.microphone_single_framing,
+				self.stop.clone(),
+			);
+		}
 
 		// Create frame channels for PulseServer and encoder communication.
 		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);

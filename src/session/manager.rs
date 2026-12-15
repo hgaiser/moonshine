@@ -710,6 +710,7 @@ impl SessionManager {
 			audio_bitrate: None,
 		};
 		let audio = AudioStreamContext {
+			microphone_single_framing: false,
 			packet_duration_ms: 10,
 			qos: false,
 			// High-quality surround packets do not fit in one datagram on every path (Tailscale's
