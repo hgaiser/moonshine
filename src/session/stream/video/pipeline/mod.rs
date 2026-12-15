@@ -520,7 +520,7 @@ async fn run_packet_consumer(
 					frame_type,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
-					config.fec_percentage,
+					ctx.fec_percentage(),
 					frame_number,
 					&mut sequence_number,
 					rtp_timestamp,
@@ -532,7 +532,7 @@ async fn run_packet_consumer(
 					frame_type,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
-					config.fec_percentage,
+					ctx.fec_percentage(),
 					frame_number,
 					&mut sequence_number,
 					rtp_timestamp,
@@ -801,7 +801,7 @@ impl VideoPipelineInner {
 				StreamChange::Congestion(kbps) => {
 					*congestion_kbps = Some(kbps);
 					let effective = kbps.min(*bitrate_kbps);
-					let bitrate = self.context.encoder_bitrate(effective, self.config.fec_percentage);
+					let bitrate = self.context.encoder_bitrate(effective, self.context.fec_percentage());
 					match encoder.set_bitrate(bitrate as u32) {
 						Ok(()) => tracing::debug!("The path takes {kbps} kb/s; encoding for {effective} kb/s."),
 						Err(e) => tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000),
@@ -818,6 +818,15 @@ impl VideoPipelineInner {
 						result.rate.status
 					);
 					let _ = reply.send(result);
+				},
+				StreamChange::Fec => {
+					let effective = congestion_kbps.map_or(*bitrate_kbps, |limit| limit.min(*bitrate_kbps));
+					let percent = self.context.fec_percentage();
+					let bitrate = self.context.encoder_bitrate(effective, percent);
+					match encoder.set_bitrate(bitrate as u32) {
+						Ok(()) => tracing::info!("Video FEC is {percent}% now; encoding at {} kb/s.", bitrate / 1000),
+						Err(e) => tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000),
+					}
 				},
 				StreamChange::Reshape(next) => {
 					tracing::info!(
@@ -851,7 +860,7 @@ impl VideoPipelineInner {
 				Some(limit) if limit < kbps => (limit, Outcome::new(Status::Clamped, Reason::HostLimit)),
 				_ => (kbps, outcome),
 			};
-			let bitrate = self.context.encoder_bitrate(effective, self.config.fec_percentage);
+			let bitrate = self.context.encoder_bitrate(effective, self.context.fec_percentage());
 			match encoder.set_bitrate(bitrate as u32) {
 				Ok(()) => {
 					*bitrate_kbps = kbps;
@@ -1004,7 +1013,7 @@ impl VideoPipelineInner {
 			stream.limit_frame_bytes(capacity.saturating_sub(8 + capture_time));
 		} else if ctx.pyrowave_records {
 			stream.limit_frame_bytes(
-				packetizer::frame_capacity(ctx.packet_size, self.config.fec_percentage).saturating_sub(capture_time),
+				packetizer::frame_capacity(ctx.packet_size, ctx.fec_percentage()).saturating_sub(capture_time),
 			);
 		}
 		Ok(StreamEncoder::PyroWave(stream))
@@ -1036,7 +1045,7 @@ impl VideoPipelineInner {
 		};
 
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
+		packetizer.warm_up(ctx.fec_percentage(), ctx.minimum_fec_packets);
 
 		// The encoder is asynchronous: each `submit()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each
@@ -1415,7 +1424,7 @@ impl VideoPipelineInner {
 					// Made at the launch's bitrate, the peak; then at the one the stream runs at.
 					let effective = congestion_kbps.map_or(bitrate_kbps, |limit| limit.min(bitrate_kbps));
 					if effective != ctx.launch_bitrate_kbps {
-						let bitrate = ctx.encoder_bitrate(effective, self.config.fec_percentage);
+						let bitrate = ctx.encoder_bitrate(effective, ctx.fec_percentage());
 						if let Err(e) = next_encoder.set_bitrate(bitrate as u32) {
 							tracing::warn!("The new encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000);
 						}

@@ -15,6 +15,7 @@ use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
+use crate::session::stream::video::client_fec::{AutoFec, FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, CongestionController, TRANSPORT_FEEDBACK_MESSAGE};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
@@ -73,6 +74,8 @@ pub(crate) struct Extensions {
 	keyboard_layout: bool,
 	/// Reports of the pipeline's frame rates, while the client asks for them.
 	rate_reports: Option<RateReports>,
+	/// The share of video FEC under `auto`, from the first FEC report on.
+	auto_fec: Option<AutoFec>,
 }
 
 impl Extensions {
@@ -93,6 +96,7 @@ impl Extensions {
 			phase_lock: None,
 			keyboard_layout: false,
 			rate_reports: None,
+			auto_fec: None,
 		}
 	}
 
@@ -153,6 +157,30 @@ impl Extensions {
 			},
 			Ok(None) => self.rate_reports = None,
 			Err(()) => tracing::debug!("Ignoring an invalid pipeline rates request of {} bytes.", body.len()),
+		}
+	}
+
+	/// A report of the client's FEC results: under `auto`, the share of video FEC follows.
+	fn fec_report(&mut self, body: &[u8]) {
+		let Some(report) = FecReport::parse(body) else {
+			tracing::debug!("Ignoring an invalid FEC report of {} bytes.", body.len());
+			return;
+		};
+		tracing::trace!("FEC report: {report:?}");
+		if !self.video.fec_auto() {
+			return;
+		}
+		let now = std::time::Instant::now();
+		let percent = self.video.fec_percentage();
+		let fec = self.auto_fec.get_or_insert_with(|| AutoFec::new(percent, now));
+		if let Some(percent) = fec.update(&report, now) {
+			tracing::info!(
+				"The client's FEC reports set video FEC to {percent}% ({} of {} shards missing, {} blocks lost).",
+				report.missing_shards,
+				report.data_shards + report.parity_shards,
+				report.unrecovered_blocks
+			);
+			self.video.set_fec_percentage(percent);
 		}
 	}
 
@@ -228,6 +256,7 @@ impl Extensions {
 			PHASE_REPORT_MESSAGE => self.phase(body),
 			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
 			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
+			FEC_REPORT_MESSAGE => self.fec_report(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

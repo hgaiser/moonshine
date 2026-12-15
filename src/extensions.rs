@@ -19,6 +19,7 @@ use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
+use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::pipeline_rates::PIPELINE_RATES_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
@@ -34,6 +35,9 @@ pub struct LaunchExtensions {
 	/// The state of the app's start, so the client can cover the stream until the app's window is
 	/// up (`rlLaunchCurtain=1`, control message 0x5548).
 	pub launch_curtain: bool,
+	/// The share of video FEC (`rlFecPercentage`: `host`, `auto` or a percentage), with the
+	/// client's loss reports for `auto` (control message 0x5539).
+	pub fec: FecChoice,
 }
 
 impl LaunchExtensions {
@@ -43,6 +47,10 @@ impl LaunchExtensions {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
 			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
 			launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
+			fec: params
+				.remove("rlFecPercentage")
+				.and_then(|value| FecChoice::parse(&value))
+				.unwrap_or_default(),
 		}
 	}
 }
@@ -56,6 +64,7 @@ const CONTROL_IDS: &[u16] = &[
 	PHASE_REPORT_MESSAGE,
 	KEYBOARD_LAYOUT_MESSAGE,
 	PIPELINE_RATES_MESSAGE,
+	FEC_REPORT_MESSAGE,
 ];
 
 /// The control message types the host accepts for a session launched with `launch`.
@@ -127,7 +136,8 @@ pub fn serverinfo_fields() -> String {
 		 <FecGf16Version>1</FecGf16Version>\
 		 <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
 		 <LaunchCurtainVersion>1</LaunchCurtainVersion>\
-		 <PipelineRatesVersion>1</PipelineRatesVersion>"
+		 <PipelineRatesVersion>1</PipelineRatesVersion>\
+		 <FecControlVersion>1</FecControlVersion>"
 	)
 }
 
@@ -139,7 +149,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default()),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539\n"
 		);
 	}
 
@@ -150,7 +160,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x553C\n"
 		);
 	}
 

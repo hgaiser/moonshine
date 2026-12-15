@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
+pub(crate) mod client_fec;
 pub(crate) mod congestion;
 mod gf16;
 mod gso_socket;
@@ -521,14 +522,26 @@ pub struct VideoStreamContext {
 
 	/// Frame counts of the pipeline's stages, for the client's statistics.
 	pub counters: Arc<pipeline_rates::PipelineCounters>,
+
+	/// The share of video FEC the client asked for at launch.
+	pub fec_choice: client_fec::FecChoice,
+
+	/// The stream's share of video FEC in percent, set when the stream starts.
+	pub fec_percent: Arc<AtomicU8>,
 }
 
 impl VideoStreamContext {
-	/// The encoder's bitrate, in bits per second, for a client bitrate of `kbps`.
+	/// The stream's share of video FEC, in percent of the data.
+	pub fn fec_percentage(&self) -> u8 {
+		self.fec_percent.load(Ordering::Relaxed)
+	}
+
+	/// The encoder's bitrate, in bits per second, for a client bitrate of `kbps`. Less FEC than
+	/// at the start leaves room, but the encoder stays at most at the bitrate it was made with.
 	pub fn encoder_bitrate(&self, kbps: u32, fec_percentage: u8) -> usize {
 		let bitrate = kbps as usize * 1000;
 		match self.audio_bitrate {
-			Some(audio_bitrate) => video_bitrate_within(bitrate, fec_percentage, audio_bitrate),
+			Some(audio_bitrate) => video_bitrate_within(bitrate, fec_percentage, audio_bitrate).min(self.bitrate),
 			None => bitrate,
 		}
 	}
@@ -557,6 +570,10 @@ pub(crate) struct VideoStreamHandle {
 	launch_bitrate_kbps: u32,
 	/// Frame counts of the pipeline's stages.
 	counters: Arc<pipeline_rates::PipelineCounters>,
+	/// The stream's share of video FEC in percent.
+	fec_percent: Arc<AtomicU8>,
+	/// The client's reports set the share of video FEC.
+	fec_auto: bool,
 }
 
 impl VideoStreamHandle {
@@ -605,6 +622,23 @@ impl VideoStreamHandle {
 	/// When each video datagram was sent.
 	pub fn send_log(&self) -> &congestion::SendLog {
 		&self.send_log
+	}
+
+	/// Whether the client's reports set the share of video FEC.
+	pub fn fec_auto(&self) -> bool {
+		self.fec_auto
+	}
+
+	/// The stream's share of video FEC, in percent of the data.
+	pub fn fec_percentage(&self) -> u8 {
+		self.fec_percent.load(Ordering::Relaxed)
+	}
+
+	/// Use a share of `percent` video FEC from the next frame on. The encoder's bitrate follows,
+	/// so the stream stays within the client's bitrate.
+	pub fn set_fec_percentage(&self, percent: u8) {
+		self.fec_percent.store(percent, Ordering::Relaxed);
+		let _ = self.rate_tx.send(rate::StreamChange::Fec);
 	}
 
 	/// Frame counts of the pipeline's stages.
@@ -738,6 +772,15 @@ impl VideoStream {
 		let send_log = Arc::new(congestion::SendLog::new());
 		let launch_bitrate_kbps = context.launch_bitrate_kbps;
 		let counters = context.counters.clone();
+		let fec_percent = match context.fec_choice {
+			client_fec::FecChoice::Fixed(percent) => percent,
+			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
+		};
+		context.fec_percent.store(fec_percent, Ordering::Relaxed);
+		let fec_percent_shared = context.fec_percent.clone();
+		// PyroWave keeps its own share.
+		let fec_auto =
+			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -783,6 +826,8 @@ impl VideoStream {
 			send_log,
 			launch_bitrate_kbps,
 			counters,
+			fec_percent: fec_percent_shared,
+			fec_auto,
 		})
 	}
 }
