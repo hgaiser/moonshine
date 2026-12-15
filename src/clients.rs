@@ -113,6 +113,8 @@ impl Permissions {
 
 	/// Every input.
 	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
+	/// The bits a running session checks: input and the clipboard.
+	pub const SESSION: u32 = Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ;
 	/// Every permission Moonshine knows.
 	pub const ALL: Permissions =
 		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);

@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
@@ -23,6 +24,8 @@ pub struct LaunchExtensions {
 	/// Changes to the bitrate and frame rate during the stream (`rlRateChange=1`, control
 	/// message 0x553C).
 	pub rate_change: bool,
+	/// Clipboard sync (`rlClipboardSync=1`, control message 0x5508).
+	pub clipboard_sync: bool,
 }
 
 impl LaunchExtensions {
@@ -30,6 +33,7 @@ impl LaunchExtensions {
 	pub fn from_params(params: &mut HashMap<String, String>) -> Self {
 		Self {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
+			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
 		}
 	}
 }
@@ -43,6 +47,9 @@ pub fn control_ids(launch: &LaunchExtensions) -> Vec<u16> {
 	// Listed only for a launch that asked: the client then knows the host answers each request.
 	if launch.rate_change {
 		ids.push(RATE_CHANGE_MESSAGE);
+	}
+	if launch.clipboard_sync {
+		ids.push(CLIPBOARD_MESSAGE);
 	}
 	ids
 }

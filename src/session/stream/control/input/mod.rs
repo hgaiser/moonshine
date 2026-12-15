@@ -290,6 +290,11 @@ impl InputHandler {
 		Ok(())
 	}
 
+	/// What the session's device may do ([`Permissions`] bits).
+	pub fn permissions(&self) -> Arc<AtomicU32> {
+		self.permissions.clone()
+	}
+
 	/// The compositor that input goes to.
 	pub fn compositor(&self) -> &CompositorInput {
 		&self.compositor

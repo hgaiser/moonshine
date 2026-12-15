@@ -9,7 +9,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ferriscope::{DisplayMode, InputEvent, InputSender, ModeSender};
+use ferriscope::{ClipboardData, ClipboardReceiver, ClipboardSender, DisplayMode, InputEvent, InputSender, ModeSender};
+use tokio::sync::broadcast;
 
 /// The compositor's seat and output mode, connected once the compositor has launched.
 ///
@@ -18,6 +19,9 @@ use ferriscope::{DisplayMode, InputEvent, InputSender, ModeSender};
 pub(crate) struct CompositorInput {
 	sender: Arc<OnceLock<InputSender>>,
 	mode: Arc<OnceLock<ModeSender>>,
+	clipboard: Arc<OnceLock<ClipboardSender>>,
+	/// What the session's apps copy.
+	copies: broadcast::Sender<ClipboardData>,
 	/// The compositor output size, which absolute and touch input map onto: the width in the
 	/// high 32 bits, the height in the low.
 	size: Arc<AtomicU64>,
@@ -28,14 +32,44 @@ impl CompositorInput {
 		Self {
 			sender: Arc::default(),
 			mode: Arc::default(),
+			clipboard: Arc::default(),
+			copies: broadcast::channel(4).0,
 			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
 
-	/// Connect the launched compositor's seat and output.
-	pub(super) fn connect(&self, sender: InputSender, mode: ModeSender) {
+	/// Connect the launched compositor's seat, output and clipboard.
+	pub(super) fn connect(
+		&self,
+		sender: InputSender,
+		mode: ModeSender,
+		clipboard: ClipboardSender,
+		copies: ClipboardReceiver,
+	) {
 		let _ = self.sender.set(sender);
 		let _ = self.mode.set(mode);
+		let _ = self.clipboard.set(clipboard);
+		// The apps' copies, for whoever listens; this ends with the compositor.
+		let broadcast = self.copies.clone();
+		let _ = std::thread::Builder::new()
+			.name("clipboard".to_string())
+			.spawn(move || {
+				while let Some(copy) = copies.recv() {
+					let _ = broadcast.send(copy);
+				}
+			});
+	}
+
+	/// Put data on the session's clipboard.
+	pub(crate) fn set_clipboard(&self, data: ClipboardData) {
+		if let Some(clipboard) = self.clipboard.get() {
+			let _ = clipboard.set(data);
+		}
+	}
+
+	/// What the session's apps copy from now on.
+	pub(crate) fn copies(&self) -> broadcast::Receiver<ClipboardData> {
+		self.copies.subscribe()
 	}
 
 	/// The output size.
