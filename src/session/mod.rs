@@ -333,6 +333,7 @@ impl LaunchedSession {
 		})?;
 
 		let video_format = video_ctx.video_format;
+		let capture_timing = video_ctx.capture_timing;
 		let audio_layout = audio_ctx.audio_config.stream_config.clone();
 		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
 		let resume = ResumeState::new(video_ctx.clone(), audio_ctx.clone());
@@ -365,7 +366,7 @@ impl LaunchedSession {
 		};
 
 		// Start control stream — receives both handles.
-		let control_ctx = ControlStreamContext::new(&context, hdr_effective);
+		let control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		control_stream.start(
 			stream_timeout,
 			control_ctx,

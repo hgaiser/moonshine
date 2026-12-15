@@ -490,6 +490,10 @@ pub struct VideoStreamContext {
 	/// (`x-ss-video[0].pyrowaveFeatures:1`).
 	pub pyrowave_records: bool,
 
+	/// Whether each frame carries its capture time after the frame header
+	/// (`x-ml-video.captureTiming:1`).
+	pub capture_timing: bool,
+
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,
 

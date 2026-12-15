@@ -196,6 +196,8 @@ impl RtspServer {
 		result.push_str("a=rtpmap:99 PYROWAVE/90000\n");
 		result.push_str(&format!("a=x-ss-pyrowave.bitstream:{PYROWAVE_BITSTREAM}\n"));
 		result.push_str("a=fmtp:96 packetization-mode=1\n");
+		// Frames can carry their capture time, for a client that shows the latency.
+		result.push_str("a=x-ss-video.captureTiming:1\n");
 
 		result.push_str(&surround_param_lines(surround_params));
 
@@ -450,6 +452,8 @@ impl RtspServer {
 		let pyrowave_features: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].pyrowaveFeatures").unwrap_or_default();
 		let pyrowave_records = video_format == VideoFormat::PyroWave && pyrowave_features & 1 != 0;
+		let capture_timing: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-video.captureTiming").unwrap_or(0);
+		let capture_timing = capture_timing == 1;
 
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
@@ -515,6 +519,7 @@ impl RtspServer {
 			dynamic_range,
 			hlg,
 			pyrowave_records,
+			capture_timing,
 			chroma_sampling_type,
 			max_reference_frames,
 			full_range,
