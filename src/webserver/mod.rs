@@ -1031,6 +1031,8 @@ impl Webserver {
 			.stage_resume_keys(SessionKeyData {
 				remote_input_key,
 				remote_input_key_id,
+				// The reconnecting client's ANNOUNCE sets them.
+				ciphers: Default::default(),
 			})
 			.await
 		{

@@ -731,6 +731,7 @@ async fn run_benchmark(
 		keys: SessionKeys::Keys(SessionKeyData {
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
+			ciphers: Default::default(),
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
@@ -811,7 +812,10 @@ async fn run_benchmark(
 	};
 
 	tracing::info!("Setting stream contexts...");
-	if let Err(err) = session_manager.set_stream_context(video_ctx, audio_ctx).await {
+	if let Err(err) = session_manager
+		.set_stream_context(video_ctx, audio_ctx, Default::default())
+		.await
+	{
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to set stream context: {err:?}")));
 	}

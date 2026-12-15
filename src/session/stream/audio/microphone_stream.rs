@@ -7,6 +7,10 @@
 //! plus the sequence number (big-endian) followed by zero bytes. A client that asked for
 //! single framing (`x-rl-mic.framing:1`) pads with PKCS#7 alone; older clients first pad the
 //! packet to whole blocks with bytes that hold the pad length, then add PKCS#7.
+//!
+//! A client that asked for AEAD packets (`x-rl-audio.aead:1`, see `stream::cipher`) sets bit 0 of
+//! the first byte and adds the rollover count of the sequence number (u32, little-endian) to the
+//! header. The 16-byte header is the associated data, and the tag follows the ciphertext.
 
 use aes::cipher::{Array, BlockModeDecrypt, KeyIvInit};
 use inout::block_padding::Pkcs7;
@@ -15,6 +19,7 @@ use tokio::net::UdpSocket;
 use super::{MicrophoneHandle, MicrophonePacket};
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::cipher::{Aead, AeadCache, ReplayWindow, TAG_SIZE, stream_nonce};
 use async_shutdown::ShutdownManager;
 
 /// The packet type of a microphone datagram.
@@ -25,6 +30,12 @@ const MAGIC: u32 = 0x1234_5678;
 
 /// The size of the header.
 const HEADER_SIZE: usize = 12;
+
+/// The size of the header of an AEAD datagram: the header, then the rollover count.
+const AEAD_HEADER_SIZE: usize = 16;
+
+/// The flag in the first byte of an AEAD datagram.
+const FLAG_AEAD: u8 = 0x01;
 
 /// The largest datagram a client sends.
 const MAX_DATAGRAM_SIZE: usize = 1400;
@@ -50,6 +61,25 @@ fn parse(datagram: &[u8]) -> Option<(u16, &[u8])> {
 		return None;
 	}
 	Some((u16::from_le_bytes([datagram[2], datagram[3]]), &datagram[HEADER_SIZE..]))
+}
+
+/// The sequence number and the 64-bit counter of an AEAD datagram, or `None` when it is not one.
+fn parse_sealed(datagram: &[u8]) -> Option<(u16, u64)> {
+	if datagram.len() <= AEAD_HEADER_SIZE + TAG_SIZE || datagram[0] & FLAG_AEAD == 0 {
+		return None;
+	}
+	let (sequence, _) = parse(datagram)?;
+	let rollover = u32::from_le_bytes(datagram[12..16].try_into().ok()?);
+	Some((sequence, (u64::from(rollover) << 16) | u64::from(sequence)))
+}
+
+/// The Opus packet of the AEAD datagram with `counter`, or `None` when it does not authenticate.
+fn open_sealed(datagram: &[u8], aead: &Aead, key_id: u32, counter: u64) -> Option<Vec<u8>> {
+	let (header, sealed) = datagram.split_at(AEAD_HEADER_SIZE);
+	let (body, tag) = sealed.split_at(sealed.len() - TAG_SIZE);
+	let mut opus = body.to_vec();
+	let opened = aead.open(&stream_nonce(key_id, counter), header, &mut opus, tag.try_into().ok()?);
+	(opened && !opus.is_empty()).then_some(opus)
 }
 
 /// The Opus packet in an encrypted payload.
@@ -86,17 +116,39 @@ pub(crate) fn spawn(
 		// The sequence numbers as one counter, past the wrap of the 16 bits on the wire.
 		let mut last: Option<u32> = None;
 		let mut received = 0u64;
+		let mut aead = AeadCache::new(Aead::microphone);
+		let mut window = ReplayWindow::new();
 		while let Ok(Ok((length, _address))) = stop.wrap_cancel(socket.recv_from(&mut buffer)).await {
-			let Some((sequence, payload)) = parse(&buffer[..length]) else {
-				continue;
-			};
-			let (key, key_id) = {
-				let keys = keys_rx.borrow();
-				(keys.remote_input_key.clone(), keys.remote_input_key_id as u32)
-			};
-			let Some(opus) = open(payload, &key, key_id, sequence, single_framing) else {
-				tracing::trace!("Dropping a microphone packet that does not decrypt.");
-				continue;
+			let datagram = &buffer[..length];
+			let keys = keys_rx.borrow().clone();
+			let key_id = keys.remote_input_key_id as u32;
+			let (sequence, opus) = if keys.ciphers.audio_aead {
+				// A new key starts the client's counter again.
+				if aead.update(&keys) {
+					window = ReplayWindow::new();
+				}
+				let Some((sequence, counter)) = parse_sealed(datagram) else {
+					continue;
+				};
+				if !window.is_new(counter) {
+					tracing::trace!("Dropping a microphone packet that came before.");
+					continue;
+				}
+				let Some(opus) = aead.get().and_then(|aead| open_sealed(datagram, aead, key_id, counter)) else {
+					tracing::trace!("Dropping a microphone packet that does not authenticate.");
+					continue;
+				};
+				window.accept(counter);
+				(sequence, opus)
+			} else {
+				let Some((sequence, payload)) = parse(datagram) else {
+					continue;
+				};
+				let Some(opus) = open(payload, &keys.remote_input_key, key_id, sequence, single_framing) else {
+					tracing::trace!("Dropping a microphone packet that does not decrypt.");
+					continue;
+				};
+				(sequence, opus)
 			};
 			let extended = match last {
 				Some(last) => last.wrapping_add(u32::from(sequence.wrapping_sub(last as u16)) as i16 as u32),
@@ -155,6 +207,62 @@ mod tests {
 				assert_eq!(open(payload, &KEY, 42, sequence, single), Some(opus));
 			}
 		}
+	}
+
+	/// An AEAD datagram as a client seals it.
+	fn sealed(keys: &crate::session::SessionKeyData, counter: u64, opus: &[u8]) -> Vec<u8> {
+		let mut out = vec![FLAG_AEAD, PACKET_TYPE_OPUS];
+		out.extend_from_slice(&(counter as u16).to_le_bytes());
+		out.extend_from_slice(&1234u32.to_le_bytes());
+		out.extend_from_slice(&MAGIC.to_le_bytes());
+		out.extend_from_slice(&((counter >> 16) as u32).to_le_bytes());
+		let mut body = opus.to_vec();
+		let aead = Aead::microphone(keys.ciphers.cipher, keys).unwrap();
+		let tag = aead
+			.seal(&stream_nonce(keys.remote_input_key_id as u32, counter), &out, &mut body)
+			.unwrap();
+		out.extend_from_slice(&body);
+		out.extend_from_slice(&tag);
+		out
+	}
+
+	#[test]
+	fn aead_datagrams_open_and_tampered_ones_do_not() {
+		use crate::session::stream::cipher::{Cipher, SessionCiphers};
+		for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
+			let keys = crate::session::SessionKeyData {
+				remote_input_key: KEY.to_vec(),
+				remote_input_key_id: 42,
+				ciphers: SessionCiphers {
+					cipher,
+					audio_aead: true,
+				},
+			};
+			let aead = Aead::microphone(cipher, &keys).unwrap();
+			let counter = (3 << 16) | 7;
+			let datagram = sealed(&keys, counter, &[9; 40]);
+			assert_eq!(parse_sealed(&datagram), Some((7, counter)));
+			assert_eq!(open_sealed(&datagram, &aead, 42, counter), Some(vec![9; 40]));
+
+			// Any changed byte, in the header, the ciphertext or the tag, fails.
+			for index in 0..datagram.len() {
+				let mut tampered = datagram.clone();
+				tampered[index] ^= 0x10;
+				let opened =
+					parse_sealed(&tampered).and_then(|(_, counter)| open_sealed(&tampered, &aead, 42, counter));
+				assert_eq!(opened, None, "{cipher:?} byte {index}");
+			}
+			// Another key id, or the audio key, fails.
+			assert_eq!(open_sealed(&datagram, &aead, 43, counter), None);
+			let audio = Aead::audio(cipher, &keys).unwrap();
+			assert_eq!(open_sealed(&datagram, &audio, 42, counter), None);
+			// A stock datagram is not an AEAD one.
+			assert_eq!(parse_sealed(&datagram_cbc(1, &[1, 2, 3])), None);
+		}
+	}
+
+	fn datagram_cbc(sequence: u16, opus: &[u8]) -> Vec<u8> {
+		datagram(sequence, opus, true)
 	}
 
 	#[test]

@@ -11,8 +11,8 @@ use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
-use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
+use crate::session::SessionKeyData;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::{
 	frame::{HdrMetadata, HdrModeState},
@@ -20,6 +20,7 @@ use crate::session::compositor::{
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
+use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
 
 pub(crate) mod capture_timing;
@@ -291,20 +292,32 @@ impl EncryptedControlMessage {
 	}
 }
 
-fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
-	let mut initialization_vector = [0u8; 12];
-	initialization_vector[0..4].copy_from_slice(&sequence_number.to_le_bytes());
-	initialization_vector[10] = b'H';
-	initialization_vector[11] = b'C';
+/// The nonce of the encrypted control message `sequence_number` from `origin` (`H` for the host,
+/// `C` for the client).
+fn control_nonce(sequence_number: u32, origin: u8) -> [u8; 12] {
+	let mut nonce = [0u8; 12];
+	nonce[0..4].copy_from_slice(&sequence_number.to_le_bytes());
+	nonce[10] = origin;
+	nonce[11] = b'C';
+	nonce
+}
 
-	if key.len() != 16 {
-		tracing::warn!("Key length has {} bytes, but expected {} bytes.", key.len(), 16);
+/// Encrypts a control message with the session's AEAD: AES-128-GCM under the launch key, or
+/// ChaCha20-Poly1305 for a client that picked it.
+fn encode_control(keys: &SessionKeyData, sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
+	let Some(aead) = Aead::session(keys.ciphers.cipher, keys) else {
+		tracing::warn!(
+			"Key length has {} bytes, but expected {} bytes.",
+			keys.remote_input_key.len(),
+			16
+		);
 		return Err(());
-	}
+	};
 
-	let mut tag = [0u8; 16];
-	let payload = encrypt(payload, key, &initialization_vector, &mut tag)
-		.map_err(|e| tracing::warn!("Failed to encrypt control data: {e}"))?;
+	let mut payload = payload.to_vec();
+	let tag = aead
+		.seal(&control_nonce(sequence_number, b'H'), b"", &mut payload)
+		.ok_or_else(|| tracing::warn!("Failed to encrypt control data."))?;
 
 	if payload.is_empty() {
 		tracing::warn!("Failed to encrypt control data.");
@@ -505,7 +518,7 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 fn send_to_peer(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
-	key: &[u8],
+	key: &SessionKeyData,
 	sequence_number: u32,
 	payload: &[u8],
 	label: &str,
@@ -525,7 +538,7 @@ fn send_to_peer(
 fn send_to_peer_as(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
-	key: &[u8],
+	key: &SessionKeyData,
 	sequence_number: u32,
 	payload: &[u8],
 	label: &str,
@@ -545,7 +558,7 @@ fn send_to_peer_as(
 fn send_cursor(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
-	key: &[u8],
+	key: &SessionKeyData,
 	sequence_number: &mut u32,
 	message: &cursor::Message,
 ) {
@@ -568,7 +581,7 @@ fn send_hdr_state(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
 	state: &HdrModeState,
-	key: &[u8],
+	key: &SessionKeyData,
 	sequence_number: &mut u32,
 	label: &str,
 ) {
@@ -647,7 +660,7 @@ async fn run_control_loop(
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
 			// The cursor and the frame timing go back to the session, for the browser.
 			extensions.client_left();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
+			let key = context.keys_rx.borrow().clone();
 			send_to_peer(
 				&mut host,
 				peer_id,
@@ -694,7 +707,7 @@ async fn run_control_loop(
 			for update in position.take().into_iter().chain([update]) {
 				let messages = extensions.cursor(&update);
 				if let Some(peer_id) = connected_peer {
-					let key = context.keys_rx.borrow().remote_input_key.clone();
+					let key = context.keys_rx.borrow().clone();
 					for message in &messages {
 						send_cursor(&mut host, peer_id, &key, &mut sequence_number, message);
 					}
@@ -704,7 +717,7 @@ async fn run_control_loop(
 		if let Some(update) = position {
 			let messages = extensions.cursor(&update);
 			if let Some(peer_id) = connected_peer {
-				let key = context.keys_rx.borrow().remote_input_key.clone();
+				let key = context.keys_rx.borrow().clone();
 				for message in &messages {
 					send_cursor(&mut host, peer_id, &key, &mut sequence_number, message);
 				}
@@ -734,7 +747,7 @@ async fn run_control_loop(
 			};
 			tracing::debug!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
+			let key = context.keys_rx.borrow().clone();
 			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
 			sequence_number += 1;
 		}
@@ -789,26 +802,21 @@ async fn run_control_loop(
 				// First check for encrypted control messages and decrypt them.
 				let decrypted;
 				if let ControlMessage::Encrypted(message) = control_message {
-					let mut initialization_vector = [0u8; 12];
-					initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
-					initialization_vector[10] = b'C';
-					initialization_vector[11] = b'C';
-
 					let keys = &*context.keys_rx.borrow();
-					let decrypted_result = decrypt(
-						&message.payload,
-						&keys.remote_input_key,
-						&initialization_vector,
-						&message.tag,
-					);
-
-					decrypted = match decrypted_result {
-						Ok(decrypted) => decrypted,
-						Err(e) => {
-							tracing::warn!("Failed to decrypt control message: {:?}", e);
-							continue;
-						},
-					};
+					let mut payload = message.payload;
+					let opened = Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| {
+						aead.open(
+							&control_nonce(message.sequence_number, b'C'),
+							b"",
+							&mut payload,
+							&message.tag,
+						)
+					});
+					if !opened {
+						tracing::warn!("Failed to decrypt control message ({:?}).", keys.ciphers.cipher);
+						continue;
+					}
+					decrypted = payload;
 
 					control_message = match ControlMessage::from_bytes(&decrypted) {
 						Ok(decrypted_message) => decrypted_message,
@@ -874,7 +882,7 @@ async fn run_control_loop(
 				body: reply.to_vec(),
 			}
 			.as_packet();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
+			let key = context.keys_rx.borrow().clone();
 			send_to_peer_as(
 				&mut host,
 				peer_id,
@@ -892,7 +900,7 @@ async fn run_control_loop(
 			send_hdr_mode = false;
 			if let Some(peer_id) = connected_peer {
 				let state = hdr_metadata_rx.borrow_and_update().clone();
-				let key = context.keys_rx.borrow().remote_input_key.clone();
+				let key = context.keys_rx.borrow().clone();
 				tracing::info!("Informing client: HDR session");
 				send_hdr_state(&mut host, peer_id, &state, &key, &mut sequence_number, "initial");
 			}
@@ -904,7 +912,7 @@ async fn run_control_loop(
 			&& let Some(peer_id) = connected_peer
 		{
 			let state = hdr_metadata_rx.borrow_and_update().clone();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
+			let key = context.keys_rx.borrow().clone();
 			send_hdr_state(
 				&mut host,
 				peer_id,
@@ -924,7 +932,7 @@ async fn run_control_loop(
 	// client as a graceful shutdown so it does not display an error.
 	let termination_payload = build_termination_payload(0x80030023);
 	if let Some(peer_id) = connected_peer {
-		let key = context.keys_rx.borrow().remote_input_key.clone();
+		let key = context.keys_rx.borrow().clone();
 		send_to_peer(
 			&mut host,
 			peer_id,

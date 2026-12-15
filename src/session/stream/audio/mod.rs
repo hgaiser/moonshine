@@ -761,6 +761,11 @@ mod tests {
 		{
 			let bytes = config.bitrate as usize * 5 / 8000 + 2 * config.streams as usize;
 			assert!(bytes <= encoder::MAX_OPUS_PACKET_SIZE, "{config:?} needs {bytes} bytes");
+			// An AEAD packet adds its tag.
+			assert!(
+				bytes <= encoder::MAX_AEAD_OPUS_PACKET_SIZE,
+				"{config:?} needs {bytes} bytes"
+			);
 		}
 	}
 

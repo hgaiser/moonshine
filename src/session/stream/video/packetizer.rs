@@ -1,12 +1,9 @@
-use aes_gcm::{
-	Aes128Gcm, Key, Nonce,
-	aead::{AeadInPlace, KeyInit},
-};
 use fec_rs::ReedSolomon;
 use std::collections::{HashMap, hash_map::Entry};
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
+use crate::session::stream::cipher::{Aead, Cipher};
 
 use crate::session::stream::video::gf16;
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
@@ -166,10 +163,13 @@ pub(crate) struct Packetizer {
 	keys_rx: SessionKeysReceiver,
 	/// Whether video encryption is enabled by the client.
 	encrypt: bool,
-	/// AES-128-GCM cipher for video encryption, `None` when disabled or uninitialized.
-	cipher: Option<Aes128Gcm>,
+	/// The AEAD of video encryption (AES-128-GCM, or ChaCha20-Poly1305 for a client that picked
+	/// it), `None` when disabled or uninitialized.
+	cipher: Option<Aead>,
 	/// Last seen `remote_input_key_id` — used to detect key rotation.
 	last_key_id: i64,
+	/// The cipher `cipher` was made for.
+	last_cipher: Cipher,
 	/// Monotonically increasing IV counter (one increment per encrypted shard).
 	gcm_iv_counter: u64,
 	/// The GF(2^16) encoder, reshaped for each block.
@@ -184,6 +184,7 @@ impl Packetizer {
 			encrypt,
 			cipher: None,
 			last_key_id: i64::MIN,
+			last_cipher: Cipher::default(),
 			gcm_iv_counter: 0,
 			gf16_encoder: None,
 		}
@@ -196,22 +197,30 @@ impl Packetizer {
 			return;
 		}
 		let keys = &*self.keys_rx.borrow();
-		if keys.remote_input_key_id == self.last_key_id {
+		let cipher = keys.ciphers.cipher;
+		let new_key = keys.remote_input_key_id != self.last_key_id;
+		if !new_key && cipher == self.last_cipher {
 			return;
 		}
 		self.last_key_id = keys.remote_input_key_id;
-		if keys.remote_input_key.len() != 16 {
+		self.last_cipher = cipher;
+		self.cipher = Aead::session(cipher, keys);
+		if self.cipher.is_none() {
 			tracing::error!(
 				"Video encryption key must be exactly 16 bytes, got {}",
 				keys.remote_input_key.len()
 			);
-			self.cipher = None;
 			return;
 		}
-		let key = Key::<Aes128Gcm>::from_slice(&keys.remote_input_key);
-		self.cipher = Some(Aes128Gcm::new(key));
-		self.gcm_iv_counter = 0;
-		tracing::debug!("Video encryption cipher updated for key_id={}", self.last_key_id);
+		// Only a new key starts the IV counter again: a change of cipher alone may return to a key
+		// that sealed with the counter's earlier values.
+		if new_key {
+			self.gcm_iv_counter = 0;
+		}
+		tracing::debug!(
+			"Video encryption cipher updated for key_id={}: {cipher:?}",
+			self.last_key_id
+		);
 	}
 
 	/// Pre-create FEC encoders for all possible block sizes to avoid
@@ -574,13 +583,11 @@ impl Packetizer {
 			iv[11] = b'V';
 			self.gcm_iv_counter += 1;
 
-			let nonce = Nonce::from_slice(&iv);
-
 			// Encrypt the shard data in-place, returning a detached 16-byte tag.
 			let shard_data = shard_buf.shard_mut(shard_index);
 			let tag = cipher
-				.encrypt_in_place_detached(nonce, b"", shard_data)
-				.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
+				.seal(&iv, b"", shard_data)
+				.ok_or_else(|| tracing::warn!("Failed to encrypt video shard."))?;
 
 			// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
 			let prefix = shard_buf.prefix_mut(shard_index);
@@ -620,6 +627,7 @@ mod tests {
 		let (_, keys) = tokio::sync::watch::channel(crate::session::SessionKeyData {
 			remote_input_key: vec![0x42; 16],
 			remote_input_key_id: 1,
+			ciphers: Default::default(),
 		});
 		Packetizer::new(false, keys)
 	}
