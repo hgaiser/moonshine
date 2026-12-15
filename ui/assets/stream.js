@@ -12,8 +12,9 @@
 
 import { FrameShards, parseVideoDatagram } from "/fec.js";
 import { OnScreenPad } from "/stream-pad.js";
+import { ExtensionControl } from "/control.js";
 
-const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6 };
+const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6, control: 7 };
 const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5, microphone: 6 };
 const DATAGRAM = { video: 1, audio: 2, microphone: 3 };
 
@@ -628,6 +629,7 @@ class Player {
       `${this.options.title || "Stream"} · ${params.width}×${params.height} @ ${params.fps} · ${CODEC_NAMES[params.codec] ?? params.codec.toUpperCase()}`;
     await this.setupAudio(params).catch(e => this.hint(`No audio: ${e.message}`));
     this.bindInput();
+    this.control = new ExtensionControl(this, CLIENT.control);
     this.keepAwake();
     this.timers = [
       setInterval(() => this.ping(), 1000),
@@ -1410,6 +1412,7 @@ class Player {
   }
 
   onFeedback(payload) {
+    if (this.control?.onFeedback(payload)) return;
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     if (payload.byteLength < 14 || view.getUint16(0, true) !== RUMBLE_DATA) return;
     const slot = view.getUint16(8, true), low = view.getUint16(10, true), high = view.getUint16(12, true);
@@ -1478,6 +1481,7 @@ class Player {
     this.closed = true;
     try { this.releaseAll(); } catch { /* The connection is gone. */ }
     this.stopVibration();
+    this.control?.close();
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
     this.writer?.close().catch(() => {});

@@ -475,13 +475,15 @@ impl RtspServer {
 		let pyrowave_features: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].pyrowaveFeatures").unwrap_or_default();
 		let pyrowave_records = video_format == VideoFormat::PyroWave && pyrowave_features & 1 != 0;
-		if video_format == VideoFormat::PyroWave {
-			tracing::info!("Client asks for PyroWave (record framing: {pyrowave_records}).");
-		}
 
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
 		let chroma_sampling_type = VideoChromaSampling::try_from(chroma_sampling_type).unwrap_or_default();
+		if video_format == VideoFormat::PyroWave {
+			tracing::info!(
+				"Client asks for PyroWave: {chroma_sampling_type:?}, {dynamic_range:?}, record framing {pyrowave_records}."
+			);
+		}
 
 		let max_reference_frames = reference_frames(
 			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
