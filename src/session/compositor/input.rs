@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use ferriscope::{
 	ClipboardData, ClipboardReceiver, ClipboardSender, CursorControl, CursorReceiver, CursorUpdate, DisplayMode,
-	FocusReceiver, FramePacing, InputEvent, InputSender, ModeSender, PacingSender,
+	FocusReceiver, FramePacing, InputEvent, InputSender, ModeSender, PacingSender, TextFieldChange, TextFieldReceiver,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -33,6 +33,8 @@ pub(crate) struct CompositorInput {
 	cursor_updates: broadcast::Sender<CursorUpdate>,
 	/// Whether an app window has the focus.
 	app_focused: Arc<watch::Sender<bool>>,
+	/// The changes of the apps' focused text field, while reports are on.
+	text_fields: broadcast::Sender<TextFieldChange>,
 	/// The compositor output size, which absolute and touch input map onto: the width in the
 	/// high 32 bits, the height in the low.
 	size: Arc<AtomicU64>,
@@ -50,6 +52,7 @@ impl CompositorInput {
 			rate_millihz: Arc::new(AtomicU32::new(60_000)),
 			cursor_updates: broadcast::channel(256).0,
 			app_focused: Arc::new(watch::channel(false).0),
+			text_fields: broadcast::channel(16).0,
 			size: Arc::new(AtomicU64::new(pack(width, height))),
 		}
 	}
@@ -67,7 +70,7 @@ impl CompositorInput {
 		(mode, pacing): (ModeSender, PacingSender),
 		(clipboard, copies): (ClipboardSender, ClipboardReceiver),
 		(cursor, cursor_updates): (CursorControl, CursorReceiver),
-		focus: FocusReceiver,
+		(focus, text_fields): (FocusReceiver, TextFieldReceiver),
 	) {
 		let _ = self.sender.set(sender);
 		let _ = self.mode.set(mode);
@@ -86,6 +89,14 @@ impl CompositorInput {
 			.spawn(move || {
 				while let Some(focused) = focus.recv() {
 					app_focused.send_replace(focused);
+				}
+			});
+		let fields = self.text_fields.clone();
+		let _ = std::thread::Builder::new()
+			.name("text fields".to_string())
+			.spawn(move || {
+				while let Some(change) = text_fields.recv() {
+					let _ = fields.send(change);
 				}
 			});
 		// The apps' copies, for whoever listens; this ends with the compositor.
@@ -122,6 +133,16 @@ impl CompositorInput {
 	/// Whether an app window has the focus, and its changes.
 	pub(crate) fn app_focused(&self) -> watch::Receiver<bool> {
 		self.app_focused.subscribe()
+	}
+
+	/// Start (`true`) or stop the reports of the apps' focused text field.
+	pub(crate) fn set_text_field_reports(&self, on: bool) {
+		self.send(InputEvent::TextFieldReports(on));
+	}
+
+	/// The changes of the apps' focused text field from now on, while reports are on.
+	pub(crate) fn text_fields(&self) -> broadcast::Receiver<TextFieldChange> {
+		self.text_fields.subscribe()
 	}
 
 	/// What the session's apps copy from now on.

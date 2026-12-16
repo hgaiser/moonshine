@@ -12,6 +12,7 @@ use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
 use super::cursor::{CURSOR_REQUEST_MESSAGE, CursorShapes, Message};
 use super::keyboard_layout::{self, KEYBOARD_LAYOUT_MESSAGE};
 use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
+use super::text_field::{self, TEXT_FIELD_MESSAGE, TextFieldNotices};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
@@ -78,6 +79,8 @@ pub(crate) struct Extensions {
 	rate_reports: Option<RateReports>,
 	/// Link notices, while the client asks for them.
 	link_notices: Option<LinkNotices>,
+	/// Text field notices.
+	text_fields: TextFieldNotices,
 }
 
 impl Extensions {
@@ -100,6 +103,7 @@ impl Extensions {
 			keyboard_layout: false,
 			rate_reports: None,
 			link_notices: None,
+			text_fields: TextFieldNotices::new(),
 		}
 	}
 
@@ -143,6 +147,10 @@ impl Extensions {
 		}
 		self.rate_reports = None;
 		self.link_notices = None;
+		if self.text_fields.on() {
+			self.text_fields.set(false);
+			self.compositor.set_text_field_reports(false);
+		}
 		// The next client starts from its launch: its own path, clock and bitrate requests.
 		self.rate = RateController::new(self.video.rate_config(), std::time::Instant::now());
 		self.video.apply_plan(&self.rate.plan());
@@ -177,6 +185,36 @@ impl Extensions {
 		if let Some(plan) = self.rate.fec_report(&report, std::time::Instant::now()) {
 			self.video.apply_plan(&plan);
 		}
+	}
+
+	/// A request for text field notices (0x553B), for a device that may type.
+	fn text_field_request(&mut self, body: &[u8]) {
+		match text_field::parse_request(body) {
+			Some(true) if self.allows(Permissions::KEYBOARD) => {
+				if !self.text_fields.on() {
+					tracing::debug!("Client asks for text field notices.");
+					self.text_fields.set(true);
+					self.compositor.set_text_field_reports(true);
+				}
+			},
+			Some(_) => {
+				if self.text_fields.on() {
+					self.text_fields.set(false);
+					self.compositor.set_text_field_reports(false);
+				}
+			},
+			None => tracing::debug!("Ignoring an invalid text field request of {} bytes.", body.len()),
+		}
+	}
+
+	/// A change of the apps' focused text field: its notice, if the client asked for them.
+	pub fn text_field(&mut self, change: &ferriscope::TextFieldChange) -> Option<FeedbackCommand> {
+		let body = self.text_fields.notice(change)?;
+		tracing::debug!("Sending text field notice {change:?}.");
+		Some(FeedbackCommand::Extension {
+			kind: TEXT_FIELD_MESSAGE,
+			body: body.to_vec(),
+		})
 	}
 
 	/// A request for link notices (0x5538).
@@ -275,6 +313,7 @@ impl Extensions {
 			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
 			FEC_REPORT_MESSAGE => self.fec_report(body),
 			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
+			TEXT_FIELD_MESSAGE => self.text_field_request(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

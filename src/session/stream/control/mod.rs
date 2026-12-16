@@ -33,6 +33,7 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
 pub(crate) mod phase_lock;
 mod roaming;
+pub(crate) mod text_field;
 
 /// When a client was last heard from. The session stops after `stream_timeout` without a client:
 /// Moonlight's pings and an attached browser both keep it alive.
@@ -636,6 +637,8 @@ async fn run_control_loop(
 	let mut copies = input_handler.compositor().copies();
 	// The cursor, for a client that draws it.
 	let mut cursor_updates = input_handler.compositor().cursor_updates();
+	// The apps' focused text field, for a client that shows its own keyboard.
+	let mut text_fields = input_handler.compositor().text_fields();
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -691,6 +694,21 @@ async fn run_control_loop(
 				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
 				Err(_) => break,
 			}
+		}
+
+		// The apps' text fields, for a client that asked for their notices. Only the newest state
+		// goes, so a move from one field to the next keeps the client's keyboard up, and changes
+		// lost to a lag cannot leave it in a stale state.
+		let mut field = None;
+		loop {
+			match text_fields.try_recv() {
+				Ok(change) => field = Some(change),
+				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+				Err(_) => break,
+			}
+		}
+		if let Some(command) = field.and_then(|change| extensions.text_field(&change)) {
+			let _ = feedback_tx.try_send(command);
 		}
 
 		// The cursor's changes, for a client that draws it. Only the newest position goes.
