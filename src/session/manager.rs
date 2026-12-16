@@ -752,6 +752,7 @@ impl SessionManager {
 			encrypt_video: false,
 			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
 			audio_bitrate: None,
+			audio_repeat_bps: None,
 			counters: Default::default(),
 			fec_choice: Default::default(),
 			acknowledged_references: false,

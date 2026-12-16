@@ -555,6 +555,7 @@ impl RtspServer {
 			encrypt_video: self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0),
 			launch_bitrate_kbps: bitrate_kbps as u32,
 			audio_bitrate: None,
+			audio_repeat_bps: None,
 			counters: Default::default(),
 			fec_choice,
 			acknowledged_references,
@@ -652,6 +653,9 @@ impl RtspServer {
 		};
 		if audio_choice.redundancy {
 			audio_stream_context.redundancy = audio_stream_context.repeats_fit(bitrate_kbps as u32);
+			if audio_stream_context.redundancy {
+				video_stream_context.audio_repeat_bps = Some(audio_stream_context.data_wire_bps());
+			}
 			if !audio_stream_context.redundancy {
 				tracing::info!(
 					"The client takes repeated audio packets, but {} kb/s of repeats do not fit in its {bitrate_kbps} kb/s.",

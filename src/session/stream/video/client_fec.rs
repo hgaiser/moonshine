@@ -79,7 +79,7 @@ impl FecReport {
 	}
 
 	/// The share of the shards that did not arrive, or `None` without shards.
-	fn loss(&self) -> Option<f64> {
+	pub(crate) fn loss(&self) -> Option<f64> {
 		let shards = u64::from(self.data_shards) + u64::from(self.parity_shards);
 		(shards > 0).then(|| f64::from(self.missing_shards) / shards as f64)
 	}

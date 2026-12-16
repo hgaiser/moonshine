@@ -148,18 +148,20 @@ impl Shape {
 
 /// A change on its way to the encode loop.
 pub(crate) enum StreamChange {
-	/// A bitrate and frame rate request (0x553C), with where its answer goes.
+	/// A bitrate and frame rate request (0x553C), with the rate controller's answer to its
+	/// bitrate, the bitrate the stream runs at otherwise (the client's unit), and where the
+	/// answer goes.
 	Rate {
 		request: RateRequest,
+		bitrate: Option<super::rate_control::ClientBitrate>,
+		stream_kbps: u32,
 		reply: oneshot::Sender<RateResult>,
 	},
 	/// A new size and frame rate (0x5532). The compositor makes frames of the new size; the
 	/// encoder follows with the first of them.
 	Reshape(Shape),
-	/// The most the path takes now, in kb/s of the client's unit (see `congestion`).
-	Congestion(u32),
-	/// The share of video FEC changed: the encoder's bitrate follows.
-	Fec,
+	/// The rate controller's encoder bitrate, in bit/s.
+	Plan { encoder_bps: u32 },
 }
 
 /// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate
