@@ -222,6 +222,8 @@ async fn run_browser_client(
 		controls.video.clone(),
 		compositor.clone(),
 		controls.input.permissions(),
+		// The browser sends no display luminance.
+		None,
 	);
 	let mut copies = compositor.copies();
 	let mut cursor_updates = compositor.cursor_updates();

@@ -10,10 +10,12 @@ use tokio::sync::mpsc;
 use super::FeedbackCommand;
 use super::clipboard::{CLIPBOARD_MESSAGE, ClipboardSync};
 use super::cursor::{CURSOR_REQUEST_MESSAGE, CursorShapes, Message};
+use super::display_caps::{DISPLAY_CAPS_MESSAGE, DisplayCaps};
 use super::keyboard_layout::{self, KEYBOARD_LAYOUT_MESSAGE};
 use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
 use super::text_field::{self, TEXT_FIELD_MESSAGE, TextFieldNotices};
 use crate::clients::Permissions;
+use crate::session::compositor::frame::HdrMetadata;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
@@ -81,6 +83,17 @@ pub(crate) struct Extensions {
 	link_notices: Option<LinkNotices>,
 	/// Text field notices.
 	text_fields: TextFieldNotices,
+	/// The client's display, for an HDR session: the one of the launch, then the one each display
+	/// luminance message (0x5531) gives.
+	display: Option<DisplayState>,
+}
+
+/// The luminance of the display that shows an HDR session.
+struct DisplayState {
+	/// The display of the launch, which a client that leaves gives back.
+	launch: Option<ferriscope::DisplayLuminance>,
+	/// The display the apps and the stream's metadata follow now.
+	current: Option<ferriscope::DisplayLuminance>,
 }
 
 impl Extensions {
@@ -89,6 +102,7 @@ impl Extensions {
 		video: VideoStreamHandle,
 		compositor: CompositorInput,
 		permissions: Arc<AtomicU32>,
+		hdr_display: Option<Option<ferriscope::DisplayLuminance>>,
 	) -> Self {
 		let rate = RateController::new(video.rate_config(), std::time::Instant::now());
 		Self {
@@ -104,7 +118,52 @@ impl Extensions {
 			rate_reports: None,
 			link_notices: None,
 			text_fields: TextFieldNotices::new(),
+			display: hdr_display.map(|launch| DisplayState {
+				launch,
+				current: launch,
+			}),
 		}
+	}
+
+	/// The HDR metadata of content that declares none: that of the client's display now.
+	pub fn hdr_fallback(&self) -> HdrMetadata {
+		HdrMetadata::fallback_for(self.display.as_ref().and_then(|display| display.current))
+	}
+
+	/// The client's display changed (0x5531): the apps and the stream's metadata follow it.
+	fn display_caps(&mut self, body: &[u8]) {
+		let Some(caps) = DisplayCaps::parse(body) else {
+			tracing::debug!("Ignoring an invalid display luminance of {} bytes.", body.len());
+			return;
+		};
+		let Some(display) = self.display.as_ref() else {
+			tracing::debug!("Ignoring the client's display luminance in an SDR session: {caps:?}");
+			return;
+		};
+		let Some(calibration) = caps.calibration() else {
+			tracing::debug!("The client's display gives no luminance, the session keeps its own: {caps:?}");
+			return;
+		};
+		let luminance = Some(calibration.display_luminance());
+		if display.current == luminance {
+			return;
+		}
+		tracing::info!(
+			"The client's display changed: peak {} nits, full frame {} nits, black {} millinits.",
+			calibration.peak_nits,
+			calibration.max_fall_nits,
+			calibration.min_millinits
+		);
+		self.set_display(luminance);
+	}
+
+	fn set_display(&mut self, luminance: Option<ferriscope::DisplayLuminance>) {
+		if let Some(display) = self.display.as_mut() {
+			display.current = luminance;
+		}
+		self.compositor
+			.send(ferriscope::InputEvent::DisplayLuminance(luminance));
+		self.video.set_display_luminance(luminance);
 	}
 
 	fn allows(&self, bit: u32) -> bool {
@@ -154,6 +213,12 @@ impl Extensions {
 		// The next client starts from its launch: its own path, clock and bitrate requests.
 		self.rate = RateController::new(self.video.rate_config(), std::time::Instant::now());
 		self.video.apply_plan(&self.rate.plan());
+		// The next client starts from the display of the launch.
+		if let Some(display) = self.display.as_ref()
+			&& display.current != display.launch
+		{
+			self.set_display(display.launch);
+		}
 		if std::mem::take(&mut self.keyboard_layout) {
 			self.compositor.send(ferriscope::InputEvent::KeyboardLayout {
 				layout: String::new(),
@@ -314,6 +379,7 @@ impl Extensions {
 			FEC_REPORT_MESSAGE => self.fec_report(body),
 			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
 			TEXT_FIELD_MESSAGE => self.text_field_request(body),
+			DISPLAY_CAPS_MESSAGE => self.display_caps(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

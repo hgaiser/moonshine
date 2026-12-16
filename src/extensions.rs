@@ -17,6 +17,7 @@ use crate::session::stream::audio::pcm;
 use crate::session::stream::cipher;
 use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
 use crate::session::stream::control::cursor::{CURSOR_POSITION_MESSAGE, CURSOR_REQUEST_MESSAGE, CURSOR_SHAPE_VERSION};
+use crate::session::stream::control::display_caps::DISPLAY_CAPS_MESSAGE;
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
@@ -105,16 +106,40 @@ impl HdrCalibration {
 		let max_fall = params.remove("rlHdrMaxFallNits");
 		let min = params.remove("rlHdrMinMillinits");
 
-		let peak = Self::number(&peak?).filter(|peak| (1..=Self::MAX_SENT).contains(peak))?;
+		let peak = Self::number(&peak?)?;
+		let max_fall = match max_fall {
+			Some(value) => Some(Self::number(&value)?),
+			None => None,
+		};
+		let min = match min {
+			Some(value) => Some(Self::number(&value)?),
+			None => None,
+		};
+		Self::from_values(peak, max_fall, min)
+	}
+
+	/// The calibration of a display with a peak and, when known, a full-frame level (both in nits)
+	/// and a black level (in thousandths of a nit), as the launch query and the display luminance
+	/// message (0x5531) give them.
+	///
+	/// A missing full-frame level is two fifths of the peak, a missing black level 0.05 nits. A
+	/// value out of the range a client may send (1 to 10000, 0 to 10000 for the black level) drops
+	/// the whole set; the others are clamped into the range of a display.
+	pub fn from_values(peak: u32, max_fall: Option<u32>, min_millinits: Option<u32>) -> Option<Self> {
+		if !(1..=Self::MAX_SENT).contains(&peak) {
+			return None;
+		}
 		let peak_nits = clamp(peak, Self::PEAK_NITS);
 		let max_fall = match max_fall {
-			Some(value) => Self::number(&value).filter(|fall| (1..=Self::MAX_SENT).contains(fall))?,
+			Some(fall) if (1..=Self::MAX_SENT).contains(&fall) => fall,
+			Some(_) => return None,
 			None => u32::from(peak_nits) * 2 / 5,
 		};
 		let fall_limit = *Self::MAX_FALL_NITS.end();
 		let max_fall_nits = clamp(max_fall, *Self::MAX_FALL_NITS.start()..=peak_nits.min(fall_limit));
-		let min = match min {
-			Some(value) => Self::number(&value).filter(|min| *min <= Self::MAX_SENT)?,
+		let min = match min_millinits {
+			Some(min) if min <= Self::MAX_SENT => min,
+			Some(_) => return None,
 			None => u32::from(Self::DEFAULT_MIN_MILLINITS),
 		};
 		let min_millinits = clamp(min, 0..=Self::MAX_MIN_MILLINITS);
@@ -161,6 +186,7 @@ const CONTROL_IDS: &[u16] = &[
 	TEXT_FIELD_MESSAGE,
 	PIPELINE_RATES_MESSAGE,
 	FEC_REPORT_MESSAGE,
+	DISPLAY_CAPS_MESSAGE,
 ];
 
 /// The control message types the host accepts for a session launched with `launch`.
@@ -267,7 +293,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5538\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538\n"
 		);
 		assert!(!describe_lines(&LaunchExtensions::default(), false).contains("0x5538"));
 	}
@@ -279,7 +305,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch, true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5538,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538,0x553C\n"
 		);
 	}
 

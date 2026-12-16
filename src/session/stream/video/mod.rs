@@ -707,6 +707,11 @@ impl VideoStreamHandle {
 		&self.counters
 	}
 
+	/// The client's display changed: HDR content that declares no metadata gets this display's.
+	pub fn set_display_luminance(&self, display: Option<ferriscope::DisplayLuminance>) {
+		let _ = self.rate_tx.send(rate::StreamChange::DisplayLuminance(display));
+	}
+
 	/// Encode frames of a new size and frame rate, from the first frame of that size on.
 	pub fn reshape(&self, width: u32, height: u32, fps_millihz: u32) {
 		let _ = self.rate_tx.send(rate::StreamChange::Reshape(rate::Shape {
