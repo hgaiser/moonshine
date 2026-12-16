@@ -16,6 +16,7 @@ pub(crate) mod client_fec;
 pub(crate) mod congestion;
 mod gf16;
 mod gso_socket;
+pub(crate) mod link_notice;
 mod packetizer;
 mod pipeline;
 pub(crate) mod pipeline_rates;
