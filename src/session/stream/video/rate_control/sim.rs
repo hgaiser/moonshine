@@ -556,3 +556,32 @@ fn the_wire_rate_stays_when_fec_changes() {
 	// A lower client bitrate: a lower wire rate.
 	assert!(budget.wire_bps(25_000) < wire * 0.51);
 }
+
+#[test]
+fn a_decrease_always_lowers_the_estimate() {
+	let observation = |received_bps: Option<f64>, sent_bps: Option<f64>| Observation {
+		usage: Usage::Overuse,
+		loss: 0.0,
+		spread_loss: 0.0,
+		spread_lost: 0,
+		counted: 100,
+		outage: false,
+		received_bps,
+		sent_bps,
+		sent_long_bps: sent_bps,
+	};
+	let estimate = 20e6;
+	// A backlog drains: more sent than the estimate, and what arrived unknown or high.
+	for (received, sent) in [
+		(None, Some(30e6)),
+		(Some(25e6), Some(30e6)),
+		(None, None),
+		(Some(5e6), Some(30e6)),
+	] {
+		let (target, _) = decrease_target(&observation(received, sent), estimate, DECREASE * estimate);
+		assert!(target <= DECREASE * estimate + 1.0, "{received:?} {sent:?}: {target}");
+	}
+	// A quiet stream with little loss keeps most of its estimate, but still lowers it.
+	let (target, _) = decrease_target(&observation(None, Some(1e6)), estimate, 0.95 * estimate);
+	assert_eq!(target, 0.95 * estimate);
+}

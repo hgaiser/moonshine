@@ -494,12 +494,19 @@ impl RateController {
 
 /// Where a decrease takes the estimate, and whether that comes from what arrived. A stream that
 /// fills the estimate goes to [`DECREASE`] of what arrived; one that sends a large part of it to
-/// [`DECREASE`] of what it sends; a quiet one to `quiet`.
+/// [`DECREASE`] of what it sends; a quiet one to `quiet`. A decrease always lowers the estimate:
+/// while a backlog drains, the stream can send more than the estimate, and [`DECREASE`] of that
+/// is no decrease, so it takes [`DECREASE`] of the estimate then.
 fn decrease_target(observation: &Observation, estimate: f64, quiet: f64) -> (f64, bool) {
-	match (observation.received_bps, observation.sent_bps) {
+	let (target, measured) = match (observation.received_bps, observation.sent_bps) {
 		(Some(received), Some(sent)) if sent >= APP_LIMITED * estimate => (DECREASE * received, true),
 		(_, Some(sent)) if sent >= QUIET * estimate => (DECREASE * sent, false),
 		_ => (quiet, false),
+	};
+	if target < estimate {
+		(target, measured)
+	} else {
+		(DECREASE * estimate, false)
 	}
 }
 

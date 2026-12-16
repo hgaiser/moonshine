@@ -300,6 +300,13 @@ impl Estimator {
 		// Reports lost on the way: what arrived in their time is unknown, so that time does not
 		// count in the received rate, or the video in it would count as missing.
 		let lost_reports = self.next_sequence.is_some_and(|expected| report.sequence != expected);
+		if lost_reports {
+			tracing::debug!(
+				"Arrival reports were lost: report {} came after {:?}.",
+				report.sequence,
+				self.next_sequence.map(|next| next.wrapping_sub(1))
+			);
+		}
 		self.next_sequence = Some(report.sequence.wrapping_add(1));
 		let mut first_arrival: Option<i64> = None;
 		let mut last_arrival: Option<i64> = None;
