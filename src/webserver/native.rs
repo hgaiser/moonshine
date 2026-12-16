@@ -1,17 +1,19 @@
 //! The part of Nightjar's native API (`/api/native/v1`) that Moonshine serves: what the host
-//! offers this device, its library, its session, and restart and shut down.
+//! offers this device, its library, its session, Continue here, and restart and shut down.
 //!
 //! Nightjar reads the capabilities, the library and the session in one pass, and drops all three
 //! when one fails, so the library and the session are here for restart and shut down to show.
 //! The library lists the same apps as `/applist`, with the same ids: covers still come from
 //! `/appasset?appid=`. The session has no actions, so Nightjar keeps quitting through
-//! `/cancel`.
+//! `/cancel`. Continue here (`session/continue-here`) ends another device's stream of the game,
+//! which keeps running, so the caller can resume it; the session tells the device whose stream
+//! moved where it went.
 //!
 //! Every route takes a paired device (its certificate) and answers JSON. A refusal has the real
 //! HTTP status and the body `{"error":{"code":…,"message":…,"setting":null,"retry_after_ms":null}}`.
 //! Nightjar adds `uniqueid` and `uuid` to every query; the routes ignore them.
 
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -28,6 +30,12 @@ use crate::clients::Permissions;
 use crate::config::ApplicationConfig;
 use crate::power::{Action, Power, Tokens};
 use crate::session::manager::{SessionPhase, SessionStatus};
+
+/// How long a device whose stream moved is told where it went, while the other device streams.
+const MOVED_FOR: Duration = Duration::from_secs(120);
+/// How long it is told so while the other device has not resumed yet: a device that never comes
+/// (it crashed, or lost its network) gives the game back after this.
+const ON_ITS_WAY_FOR: Duration = Duration::from_secs(20);
 
 /// Path prefix of every route.
 pub const PREFIX: &str = "/api/native/v1/";
@@ -127,10 +135,31 @@ struct Session {
 	game_running: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	since_unix_ms: Option<u64>,
+	/// The game and the device that plays it, when that is another device.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	playing_on: Option<PlayingOn>,
+	/// Where the caller's stream went, within [`MOVED_FOR`].
+	#[serde(skip_serializing_if = "Option::is_none")]
+	moved_to: Option<MovedTo>,
+	/// The running game is the caller's.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	owns_game: bool,
 	actions: Vec<()>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
+struct PlayingOn {
+	device: String,
+	app: SessionApp,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+struct MovedTo {
+	device: String,
+	since_unix_ms: u64,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 struct SessionApp {
 	install_id: String,
 	app_id: u32,
@@ -227,13 +256,21 @@ fn library(applications: &[ApplicationConfig], running: Option<i32>) -> Library 
 	}
 }
 
-/// The session as `caller` sees it, with the app for a device that may view or launch.
+/// The session as `caller` sees it.
 ///
-/// The owner is `you` for the device that launched or last resumed the stream, and `unknown` for
-/// any other: Nightjar then shows the game as running and lets that device resume it, as with
-/// `/serverinfo`'s `currentgame`. `other_device` would mark the game as held by another device,
-/// without a way to take it over.
-fn session(status: Option<&SessionStatus>, caller: &str, permissions: Permissions) -> Session {
+/// The owner is `you` for the device that launched or last resumed the stream, `other_device`
+/// for another paired device, and `unknown` when the session does not know its device (a browser
+/// started it). The app goes to a device that may view or launch, except for `other_device`:
+/// then `playing_on` names the game and the device, for a device that may list or view, and
+/// Nightjar offers Continue here. `moved_to` tells a device whose stream moved where it went, for
+/// [`ON_ITS_WAY_FOR`] while the other device is on its way, and [`MOVED_FOR`] while it streams. `name` gives a device's name.
+fn session(
+	status: Option<&SessionStatus>,
+	caller: &str,
+	permissions: Permissions,
+	name: &dyn Fn(&str) -> String,
+	now: SystemTime,
+) -> Session {
 	let Some(status) = status else {
 		return Session {
 			revision: 0,
@@ -242,6 +279,9 @@ fn session(status: Option<&SessionStatus>, caller: &str, permissions: Permission
 			app: None,
 			game_running: false,
 			since_unix_ms: None,
+			playing_on: None,
+			moved_to: None,
+			owns_game: false,
 			actions: Vec::new(),
 		};
 	};
@@ -252,32 +292,61 @@ fn session(status: Option<&SessionStatus>, caller: &str, permissions: Permission
 	};
 	let owner = match status.client.as_deref() {
 		Some(client) if client == caller => "you",
-		_ => "unknown",
+		Some(_) => "other_device",
+		None => "unknown",
 	};
-	let sees_app = permissions.allows(Permissions::VIEW | Permissions::LAUNCH);
+	let unix_ms = |time: SystemTime| time.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).ok();
 	let application = &status.context.application;
-	let since = status
-		.started
-		.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_millis() as u64)
-		.ok();
+	let app = SessionApp {
+		install_id: install_id(application),
+		app_id: status.context.application_id as u32,
+		title: application.title.clone(),
+	};
+	let may_see_devices = permissions.allows(Permissions::LIST | Permissions::VIEW);
+	let playing_on = (owner == "other_device" && may_see_devices).then(|| PlayingOn {
+		device: name(status.client.as_deref().unwrap_or_default()),
+		app: app.clone(),
+	});
+	let moved_to = status
+		.moved
+		.as_ref()
+		.filter(|moved| {
+			let age = now.duration_since(moved.since).unwrap_or_default();
+			// On its way (the caller still holds the session) or streaming.
+			let current = if status.client.as_deref() == Some(caller) {
+				age < ON_ITS_WAY_FOR
+			} else {
+				status.client.as_deref() == Some(moved.to.as_str()) && age < MOVED_FOR
+			};
+			moved.from.as_deref() == Some(caller) && moved.to != caller && current
+		})
+		.map(|moved| MovedTo {
+			device: if may_see_devices {
+				name(&moved.to)
+			} else {
+				String::new()
+			},
+			since_unix_ms: unix_ms(moved.since).unwrap_or(0),
+		});
+	let since = unix_ms(status.started);
 	let mut revision = Sha256::new();
 	revision.update(state.as_bytes());
 	revision.update(owner.as_bytes());
 	revision.update(status.context.application_id.to_le_bytes());
 	revision.update(since.unwrap_or(0).to_le_bytes());
+	revision.update(moved_to.as_ref().map_or(0, |moved| moved.since_unix_ms).to_le_bytes());
 	let revision = u64::from_le_bytes(revision.finalize()[..8].try_into().expect("eight bytes"));
+	let sees_app = owner != "other_device" && permissions.allows(Permissions::VIEW | Permissions::LAUNCH);
 	Session {
 		revision,
 		state,
 		owner,
-		app: sees_app.then(|| SessionApp {
-			install_id: install_id(application),
-			app_id: status.context.application_id as u32,
-			title: application.title.clone(),
-		}),
+		app: sees_app.then_some(app),
 		game_running: true,
 		since_unix_ms: since,
+		playing_on,
+		moved_to,
+		owns_game: owner == "you",
 		actions: Vec::new(),
 	}
 }
@@ -308,8 +377,15 @@ impl Webserver {
 			(Method::GET, "library") => self.native_library(permissions).await,
 			(Method::GET, "session") => Ok(json_response(
 				StatusCode::OK,
-				&session(self.session_manager.status().await.as_ref(), fingerprint, permissions),
+				&session(
+					self.session_manager.status().await.as_ref(),
+					fingerprint,
+					permissions,
+					&|device| self.device_name(device),
+					SystemTime::now(),
+				),
 			)),
+			(Method::POST, "session/continue-here") => self.native_continue_here(fingerprint, permissions).await,
 			(Method::GET, "power") => Ok(self.native_power(fingerprint, permissions).await),
 			(Method::POST, "power/restart") => {
 				self.native_power_action(request, fingerprint, permissions, Action::Restart)
@@ -329,7 +405,7 @@ impl Webserver {
 	}
 
 	async fn native_capabilities(&self, permissions: Permissions) -> Response<Full<Bytes>> {
-		let mut features = vec!["library", "session"];
+		let mut features = vec!["library", "session", "session.continue_here"];
 		// As for sleep: listed while the setting is on and logind lets Moonshine do it.
 		if self.power.supported(Action::Restart).await {
 			features.push("power.restart");
@@ -338,7 +414,7 @@ impl Webserver {
 			features.push("power.shutdown");
 		}
 		let may_power = Power::allowed(permissions);
-		let restart_shutdown = may_power && features.len() > 2;
+		let restart_shutdown = may_power && features.iter().any(|feature| feature.starts_with("power."));
 		json_response(
 			StatusCode::OK,
 			&Capabilities {
@@ -359,6 +435,50 @@ impl Webserver {
 				},
 			},
 		)
+	}
+
+	/// A paired device's name, or a stand-in while the user has not named it.
+	fn device_name(&self, fingerprint: &str) -> String {
+		self.client_manager
+			.paired_devices()
+			.ok()
+			.and_then(|devices| devices.into_iter().find(|device| device.fingerprint == fingerprint))
+			.map(|device| device.name)
+			.filter(|name| !name.trim().is_empty())
+			.unwrap_or_else(|| "Unnamed device".to_string())
+	}
+
+	/// Continue here: the stream of the device that plays ends, the game keeps running, and the
+	/// caller resumes it next with the normal `/resume`.
+	async fn native_continue_here(
+		&self,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		if !(permissions.allows(Permissions::VIEW) && permissions.allows(Permissions::LAUNCH)) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not take over the game.",
+			));
+		}
+		let Some(status) = self.session_manager.continue_here(fingerprint).await else {
+			return Err(Refusal::new(
+				StatusCode::CONFLICT,
+				"no_session",
+				"No game runs on this PC.",
+			));
+		};
+		Ok(json_response(
+			StatusCode::OK,
+			&session(
+				Some(&status),
+				fingerprint,
+				permissions,
+				&|device| self.device_name(device),
+				SystemTime::now(),
+			),
+		))
 	}
 
 	async fn native_library(&self, permissions: Permissions) -> Result<Response<Full<Bytes>>, Refusal> {
@@ -484,6 +604,109 @@ impl Webserver {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::SessionContext;
+	use crate::session::manager::StreamMove;
+
+	fn name(fingerprint: &str) -> String {
+		format!("device {fingerprint}")
+	}
+
+	/// A streaming session of `client`, with the stream's last move.
+	fn streaming(client: Option<&str>, moved: Option<StreamMove>) -> SessionStatus {
+		SessionStatus {
+			phase: SessionPhase::Active,
+			context: SessionContext {
+				application: app("Game"),
+				application_id: 7,
+				resolution: (1280, 720),
+				refresh_rate: 60,
+				refresh_rate_millihz: 60_000,
+				keys: crate::session::SessionKeys::new(vec![0; 16], 1),
+				audio_channels: Default::default(),
+				audio_channel_mask: 0,
+				hdr: false,
+				extensions: Default::default(),
+			},
+			client: client.map(str::to_string),
+			started: UNIX_EPOCH + Duration::from_secs(1000),
+			stream: None,
+			browser_rejoin: false,
+			moved,
+		}
+	}
+
+	fn view(status: &SessionStatus, caller: &str, permissions: u32, now: SystemTime) -> serde_json::Value {
+		serde_json::to_value(session(Some(status), caller, Permissions(permissions), &name, now)).unwrap()
+	}
+
+	const ALL: u32 = u32::MAX;
+
+	#[test]
+	fn the_owner_sees_its_game() {
+		let value = view(&streaming(Some("a"), None), "a", ALL, SystemTime::now());
+		assert_eq!(value["owner"], "you");
+		assert_eq!(value["app"]["app_id"], 7);
+		assert_eq!(value["owns_game"], true);
+		assert!(value.get("playing_on").is_none() && value.get("moved_to").is_none());
+	}
+
+	#[test]
+	fn another_device_is_offered_continue_here() {
+		let value = view(&streaming(Some("a"), None), "b", ALL, SystemTime::now());
+		assert_eq!(value["owner"], "other_device");
+		assert_eq!(value["app"], serde_json::Value::Null);
+		assert_eq!(value["playing_on"]["device"], "device a");
+		assert_eq!(value["playing_on"]["app"]["title"], "Game");
+		assert!(value.get("owns_game").is_none());
+		// Without List or View, the device is not named.
+		let value = view(&streaming(Some("a"), None), "b", Permissions::LAUNCH, SystemTime::now());
+		assert!(value.get("playing_on").is_none());
+	}
+
+	#[test]
+	fn a_session_without_a_device_keeps_its_game_for_everyone() {
+		let value = view(&streaming(None, None), "b", ALL, SystemTime::now());
+		assert_eq!(value["owner"], "unknown");
+		assert_eq!(value["app"]["app_id"], 7);
+	}
+
+	#[test]
+	fn a_device_whose_stream_moved_is_told_where_while_the_move_holds() {
+		let since = UNIX_EPOCH + Duration::from_secs(2000);
+		let moved = StreamMove {
+			from: Some("a".into()),
+			to: "b".into(),
+			since,
+		};
+		let soon = since + Duration::from_secs(5);
+		// On its way: "a" still holds the session.
+		let value = view(&streaming(Some("a"), Some(moved.clone())), "a", ALL, soon);
+		assert_eq!(value["moved_to"]["device"], "device b");
+		assert_eq!(value["moved_to"]["since_unix_ms"], 2_000_000);
+		// Streaming on "b".
+		let value = view(&streaming(Some("b"), Some(moved.clone())), "a", ALL, soon);
+		assert_eq!(value["moved_to"]["device"], "device b");
+		assert_eq!(value["owner"], "other_device");
+		// Only "a" is told.
+		let value = view(&streaming(Some("b"), Some(moved.clone())), "c", ALL, soon);
+		assert!(value.get("moved_to").is_none());
+		// A third device took it.
+		let value = view(&streaming(Some("c"), Some(moved.clone())), "a", ALL, soon);
+		assert!(value.get("moved_to").is_none());
+		// "b" never resumed: the game came back after 20 s.
+		let late = since + ON_ITS_WAY_FOR;
+		let value = view(&streaming(Some("a"), Some(moved.clone())), "a", ALL, late);
+		assert!(value.get("moved_to").is_none());
+		assert_eq!(value["owns_game"], true);
+		// While "b" streams, two minutes.
+		let value = view(&streaming(Some("b"), Some(moved.clone())), "a", ALL, late);
+		assert!(value.get("moved_to").is_some());
+		let value = view(&streaming(Some("b"), Some(moved.clone())), "a", ALL, since + MOVED_FOR);
+		assert!(value.get("moved_to").is_none());
+		// Without List or View, the device is not named.
+		let value = view(&streaming(Some("b"), Some(moved)), "a", Permissions::LAUNCH, soon);
+		assert_eq!(value["moved_to"]["device"], "");
+	}
 
 	fn app(title: &str) -> ApplicationConfig {
 		ApplicationConfig {
@@ -525,7 +748,7 @@ mod tests {
 
 	#[test]
 	fn an_idle_host_has_an_idle_session() {
-		let value = serde_json::to_value(session(None, "a", Permissions(u32::MAX))).unwrap();
+		let value = serde_json::to_value(session(None, "a", Permissions(u32::MAX), &name, SystemTime::now())).unwrap();
 		assert_eq!(value["state"], "idle");
 		assert_eq!(value["owner"], "none");
 		assert_eq!(value["app"], serde_json::Value::Null);

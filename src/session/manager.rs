@@ -41,6 +41,26 @@ pub enum SessionPhase {
 	Active,
 }
 
+/// A stream that moved to another device (Continue here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamMove {
+	/// The device whose stream ended, if the session knew it.
+	pub from: Option<String>,
+	/// The device that asked for the stream.
+	pub to: String,
+	/// When it asked.
+	pub since: SystemTime,
+}
+
+impl StreamMove {
+	/// Whether the move still holds after `client` resumed the session: only the device the
+	/// stream moved to completes it. Another device (or the first one again) takes the session
+	/// back, and the first device must not be told that its stream went elsewhere.
+	fn kept_by(&self, client: Option<&str>) -> bool {
+		client == Some(self.to.as_str())
+	}
+}
+
 /// A snapshot of the current session.
 #[derive(Clone, Debug)]
 pub struct SessionStatus {
@@ -60,6 +80,9 @@ pub struct SessionStatus {
 
 	/// Whether a browser can attach to the session again: a browser streamed it and went away.
 	pub browser_rejoin: bool,
+
+	/// The last move of the stream to another device, if there was one in this session.
+	pub moved: Option<StreamMove>,
 }
 
 /// The settings a session is created with. Changes apply to the next session.
@@ -164,6 +187,9 @@ struct SessionManagerInner {
 	/// Certificate fingerprint of the client that launched the current session, if known.
 	session_client: Option<String>,
 
+	/// The last move of the stream to another device in this session (Continue here).
+	moved: Option<StreamMove>,
+
 	/// The inputs the session's client may send ([`crate::clients::Permissions`] bits). Every
 	/// session's input handler shares it, so a resume by another device applies its own.
 	input_permissions: Arc<AtomicU32>,
@@ -197,6 +223,7 @@ impl SessionManagerInner {
 		self.video_start = None;
 		self.audio_start = None;
 		self.session_client = None;
+		self.moved = None;
 		self.session_started = None;
 		self.stop = ShutdownManager::new();
 	}
@@ -272,6 +299,7 @@ impl SessionManager {
 			video_start: None,
 			audio_start: None,
 			session_client: None,
+			moved: None,
 			input_permissions: Arc::new(AtomicU32::new(Permissions::SESSION)),
 			session_started: None,
 			shutdown: shutdown.clone(),
@@ -380,7 +408,40 @@ impl SessionManager {
 			started: guard.session_started.unwrap_or_else(SystemTime::now),
 			stream: self.stats_tx.join().0,
 			browser_rejoin: matches!(session, SessionState::Active(active) if active.browser_can_rejoin()),
+			moved: guard.moved.clone(),
 		})
+	}
+
+	/// The resume of `fingerprint` was refused: if the stream was moving to it, the move failed,
+	/// and the device that had the session has it again.
+	pub(crate) async fn resume_refused(&self, fingerprint: Option<&str>) {
+		let mut guard = self.inner.lock().await;
+		if guard.moved.as_ref().is_some_and(|moved| moved.kept_by(fingerprint)) {
+			tracing::info!("The device that continues here could not resume; the move is dropped.");
+			guard.moved = None;
+		}
+	}
+
+	/// Continue here: the stream of the session's device ends, the app keeps running, and the
+	/// session notes that the stream moved to `to`, which resumes it next. `None` when there is no
+	/// session; the session's status otherwise.
+	pub(crate) async fn continue_here(&self, to: &str) -> Option<SessionStatus> {
+		{
+			let mut guard = self.inner.lock().await;
+			let session = guard.session.as_ref()?;
+			if guard.session_client.as_deref() != Some(to) {
+				tracing::info!("Another device continues the session here; ending the current device's stream.");
+				if let SessionState::Active(active) = session {
+					active.end_gamestream_stream();
+				}
+				guard.moved = Some(StreamMove {
+					from: guard.session_client.clone(),
+					to: to.to_string(),
+					since: SystemTime::now(),
+				});
+			}
+		}
+		self.status().await
 	}
 
 	/// Record which client launched the current session.
@@ -388,6 +449,13 @@ impl SessionManager {
 	pub(crate) async fn set_session_client(&self, fingerprint: Option<String>, permissions: Permissions) {
 		let mut guard = self.inner.lock().await;
 		if guard.session.is_some() {
+			if guard
+				.moved
+				.as_ref()
+				.is_some_and(|moved| !moved.kept_by(fingerprint.as_deref()))
+			{
+				guard.moved = None;
+			}
 			guard.session_client = fingerprint;
 			guard
 				.input_permissions
@@ -902,4 +970,22 @@ pub struct BrowserStreamRequest {
 	pub yuv444: bool,
 	/// The audio channels for a new session.
 	pub audio_channels: crate::session::stream::audio::AudioChannels,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_the_device_the_stream_moved_to_keeps_the_move() {
+		let moved = StreamMove {
+			from: Some("a".into()),
+			to: "b".into(),
+			since: SystemTime::UNIX_EPOCH,
+		};
+		assert!(moved.kept_by(Some("b")));
+		assert!(!moved.kept_by(Some("a")));
+		assert!(!moved.kept_by(Some("c")));
+		assert!(!moved.kept_by(None));
+	}
 }
