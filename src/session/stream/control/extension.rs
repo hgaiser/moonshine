@@ -17,6 +17,7 @@ use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
+use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
 use crate::session::stream::video::rate_control::RateController;
@@ -75,6 +76,8 @@ pub(crate) struct Extensions {
 	keyboard_layout: bool,
 	/// Reports of the pipeline's frame rates, while the client asks for them.
 	rate_reports: Option<RateReports>,
+	/// Link notices, while the client asks for them.
+	link_notices: Option<LinkNotices>,
 }
 
 impl Extensions {
@@ -96,6 +99,7 @@ impl Extensions {
 			phase_lock: None,
 			keyboard_layout: false,
 			rate_reports: None,
+			link_notices: None,
 		}
 	}
 
@@ -138,6 +142,7 @@ impl Extensions {
 			self.compositor.set_pacing(ferriscope::FramePacing::default());
 		}
 		self.rate_reports = None;
+		self.link_notices = None;
 		// The next client starts from its launch: its own path, clock and bitrate requests.
 		self.rate = RateController::new(self.video.rate_config(), std::time::Instant::now());
 		self.video.apply_plan(&self.rate.plan());
@@ -174,8 +179,30 @@ impl Extensions {
 		}
 	}
 
-	/// The messages that are due now: the pipeline's frame rates.
+	/// A request for link notices (0x5538).
+	fn link_notice_request(&mut self, body: &[u8]) {
+		match link_notice::parse_request(body) {
+			Some(true) if self.video.rate_config().adaptive => {
+				tracing::debug!("Client asks for link notices.");
+				self.link_notices.get_or_insert_with(LinkNotices::new);
+			},
+			Some(_) => self.link_notices = None,
+			None => tracing::debug!("Ignoring an invalid link notice request of {} bytes.", body.len()),
+		}
+	}
+
+	/// A message that is due now: a link notice, or the pipeline's frame rates.
 	pub fn due(&mut self, now: std::time::Instant) -> Option<FeedbackCommand> {
+		if let Some(notices) = self.link_notices.as_mut() {
+			let notice = self.rate.link_notice();
+			if let Some(body) = notices.poll(notice, now) {
+				tracing::debug!("Sending link notice {notice:?}.");
+				return Some(FeedbackCommand::Extension {
+					kind: LINK_NOTICE_MESSAGE,
+					body: body.to_vec(),
+				});
+			}
+		}
 		let report = self.rate_reports.as_mut()?.poll(self.video.counters(), now)?;
 		Some(FeedbackCommand::Extension {
 			kind: PIPELINE_RATES_MESSAGE,
@@ -247,6 +274,7 @@ impl Extensions {
 			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
 			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
 			FEC_REPORT_MESSAGE => self.fec_report(body),
+			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

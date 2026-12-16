@@ -218,7 +218,10 @@ impl RtspServer {
 			result.push_str(&microphone_stream::describe_lines(self.audio_config.microphone_port));
 		}
 
-		result.push_str(&crate::extensions::describe_lines(extensions));
+		result.push_str(&crate::extensions::describe_lines(
+			extensions,
+			self.video_config.adaptive_bitrate,
+		));
 
 		result
 	}

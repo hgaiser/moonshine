@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use self::estimator::{Estimator, Observation, Usage};
 use super::client_fec::{AutoFec, FecReport};
 use super::congestion::{ArrivalReport, SendLog};
+use super::link_notice::LinkNotice;
 use super::rate::{self, Outcome};
 use super::video_bitrate_within;
 
@@ -252,6 +253,15 @@ impl RateController {
 
 	fn floor_bps(&self) -> f64 {
 		FLOOR_BPS.min(self.ceiling_bps())
+	}
+
+	/// Where the bitrate stands, for a link notice (0x5538).
+	pub fn link_notice(&self) -> LinkNotice {
+		LinkNotice {
+			state: self.plan.link,
+			ceiling_kbps: (self.target_encoder_bps() / 1000.0) as u32,
+			current_kbps: self.plan.encoder_bps / 1000,
+		}
 	}
 
 	/// Whether the host lowers the bitrate now.
