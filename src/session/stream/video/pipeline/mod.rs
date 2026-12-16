@@ -3,6 +3,7 @@
 //! This module handles video encoding with pixelforge
 //! and packetization for network transmission.
 
+mod content_rate;
 mod dmabuf;
 mod encoder;
 mod fence;
@@ -1150,6 +1151,8 @@ impl VideoPipelineInner {
 		// made again with the first frame of the size asked for.
 		let mut shape = Shape::of(ctx);
 		let mut wanted = shape;
+		// The rate the frames come at, for the encoder's budget of each frame.
+		let mut content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
 
 		// The metadata of HDR content that declares none.
 		let hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
@@ -1321,6 +1324,14 @@ impl VideoPipelineInner {
 
 			if let Some(frame) = received_frame {
 				ctx.counters.captured(frame.info.sequence);
+				if let Some(fps_millihz) = content_rate.frame(std::time::Instant::now()) {
+					match encoder.set_frame_rate(fps_millihz) {
+						Ok(()) => {
+							tracing::debug!("Budgeting each frame for {fps_millihz} mHz, the rate frames come at.")
+						},
+						Err(e) => tracing::warn!("The encoder did not take a frame rate of {fps_millihz} mHz: {e}"),
+					}
+				}
 				// Drop-to-catch-up: if the consumer (packetize/network-send) is too
 				// far behind, skip this capture *before* encoding it so the stream
 				// stays realtime instead of accumulating latency. Dropping pre-encode
@@ -1455,6 +1466,7 @@ impl VideoPipelineInner {
 					);
 					encoder = next_encoder;
 					shape = next;
+					content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
 					frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(shape.fps_millihz.max(1)));
 					// The new encoder numbers its frames from 0; the client's frame indices carry on.
 					frame_number_base = frame_number_base.wrapping_sub(submitted_count);
