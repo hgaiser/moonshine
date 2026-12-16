@@ -170,6 +170,15 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::Now,
 	),
 	setting(
+		"allow_restart_shutdown",
+		&["allow_restart_shutdown"],
+		GENERAL,
+		"Let devices restart and shut down the computer",
+		"Paired devices that may launch apps can restart or shut it down while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
+	),
+	setting(
 		"hdr",
 		&["compositor", "hdr"],
 		VIDEO,
@@ -960,6 +969,7 @@ impl UiBackend {
 
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
 		self.webserver.set_allow_sleep(config.allow_sleep);
+		self.webserver.set_allow_restart_shutdown(config.allow_restart_shutdown);
 		self.session_manager
 			.update_settings(SessionSettings {
 				compositor: config.compositor.clone(),

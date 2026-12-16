@@ -285,20 +285,22 @@ The service unit runs Moonshine with this group (`SupplementaryGroups=moonshine`
 The packages create the group and install the rule. For a build from source, see [BUILDING.md](BUILDING.md).
 If Moonshine cannot get the inhibitor, it logs a warning, and streaming still works. `moonshine healthcheck` shows the result in its "Sleep inhibit" check. Run from a terminal, this check fails if your user is not in the group, even when the service works.
 
-### Put the host to sleep from a client
+### Put the host to sleep, restart or shut it down from a client
 
 #### How to
 
-Nightjar shows "Sleep PC" in the PC's options. It works while no stream runs, for a paired device with the launch permission.
-The packaged service allows it by default. To turn it off, turn off "Let devices put the computer to sleep" in the control panel, or set `allow_sleep = false` at the top of `config.toml`.
-Wake the computer again with Wake-on-LAN, which Moonlight and Nightjar send.
+Nightjar shows "Sleep PC", "Restart" and "Shut down" in the PC's options. They work while no stream runs, for a paired device with the launch permission.
+The packaged service allows them by default. To turn them off, turn off "Let devices put the computer to sleep" or "Let devices restart and shut down the computer" in the control panel, or set `allow_sleep = false` or `allow_restart_shutdown = false` at the top of `config.toml`.
+Wake the computer again with Wake-on-LAN, which Moonlight and Nightjar send. After a shut down, Wake-on-LAN works only if the network card and the firmware keep it on when the computer is off.
 
 #### Details
 
-Moonshine asks logind to suspend (`Suspend`), as `systemctl suspend` does.
-Moonshine runs without a login session, so logind asks for an administrator's password unless polkit allows the suspend. The polkit rule that comes with Moonshine (`51-moonshine-sleep.rules`) allows it for processes in the `moonshine` group, as the sleep inhibitor rule does. It allows a plain suspend only: logind still refuses while another user is logged in.
-Before it hands out the token that a client spends to suspend, Moonshine checks that no stream runs and that no other program blocks sleep (logind's inhibitors, for example Steam during a download). The client shows the reason when it cannot.
-To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-sleep.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-sleep.rules` from a package). Clients then show that the PC cannot sleep.
+Moonshine asks logind to suspend, reboot or power off (`Suspend`, `Reboot`, `PowerOff`), as `systemctl suspend`, `reboot` and `poweroff` do.
+Moonshine runs without a login session, so logind asks for an administrator's password unless polkit allows the action. The polkit rule that comes with Moonshine (`51-moonshine-power.rules`) allows these three actions for processes in the `moonshine` group, as the sleep inhibitor rule does. It allows the plain actions only: logind still refuses while another user is logged in.
+Before it hands out the token that a client spends to confirm, Moonshine checks that no stream runs and that no other program blocks the action (logind's inhibitors, for example Steam during a download). The client shows the reason when it cannot.
+Restart and shut down use Nightjar's native API. Moonshine serves the part of it that Nightjar reads with them: the host's capabilities, its library (the same apps as the app list) and its session.
+To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
+To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, restart or shut down.
 
 ### Run a desktop environment for a full remote desktop
 
