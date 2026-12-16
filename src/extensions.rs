@@ -21,6 +21,7 @@ use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
+use crate::session::stream::control::text_field::TEXT_FIELD_MESSAGE;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::link_notice::LINK_NOTICE_MESSAGE;
@@ -157,6 +158,7 @@ const CONTROL_IDS: &[u16] = &[
 	CURSOR_POSITION_MESSAGE,
 	PHASE_REPORT_MESSAGE,
 	KEYBOARD_LAYOUT_MESSAGE,
+	TEXT_FIELD_MESSAGE,
 	PIPELINE_RATES_MESSAGE,
 	FEC_REPORT_MESSAGE,
 ];
@@ -242,6 +244,7 @@ pub fn serverinfo_fields() -> String {
 		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>\
 		 <FecGf16Version>1</FecGf16Version>\
 		 <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
+		 <TextInputVersion>1</TextInputVersion>\
 		 <LaunchCurtainVersion>1</LaunchCurtainVersion>\
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
@@ -264,7 +267,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x5538\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5538\n"
 		);
 		assert!(!describe_lines(&LaunchExtensions::default(), false).contains("0x5538"));
 	}
@@ -276,7 +279,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch, true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553D,0x5539,0x5538,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5538,0x553C\n"
 		);
 	}
 
