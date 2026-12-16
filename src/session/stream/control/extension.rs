@@ -15,10 +15,11 @@ use super::phase_lock::{PHASE_REPORT_MESSAGE, PhaseLock, Report};
 use crate::clients::Permissions;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
-use crate::session::stream::video::client_fec::{AutoFec, FEC_REPORT_MESSAGE, FecReport};
-use crate::session::stream::video::congestion::{ArrivalReport, CongestionController, TRANSPORT_FEEDBACK_MESSAGE};
+use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
+use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
+use crate::session::stream::video::rate_control::RateController;
 
 /// Control message type of a change of the stream's size and frame rate.
 pub const RECONFIGURE_MESSAGE: u16 = 0x5532;
@@ -62,8 +63,8 @@ pub(crate) struct Extensions {
 	video: VideoStreamHandle,
 	/// The compositor, whose output follows the stream's size and frame rate.
 	compositor: CompositorInput,
-	/// The bitrate controller, from the first arrival report on.
-	congestion: Option<CongestionController>,
+	/// The stream's bitrate, FEC and audio repeats.
+	rate: RateController,
 	/// What the session's device may do ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	clipboard: ClipboardSync,
@@ -74,8 +75,6 @@ pub(crate) struct Extensions {
 	keyboard_layout: bool,
 	/// Reports of the pipeline's frame rates, while the client asks for them.
 	rate_reports: Option<RateReports>,
-	/// The share of video FEC under `auto`, from the first FEC report on.
-	auto_fec: Option<AutoFec>,
 }
 
 impl Extensions {
@@ -85,18 +84,18 @@ impl Extensions {
 		compositor: CompositorInput,
 		permissions: Arc<AtomicU32>,
 	) -> Self {
+		let rate = RateController::new(video.rate_config(), std::time::Instant::now());
 		Self {
 			feedback_tx,
 			video,
 			compositor,
-			congestion: None,
+			rate,
 			permissions,
 			clipboard: ClipboardSync::new(),
 			cursor: CursorShapes::new(),
 			phase_lock: None,
 			keyboard_layout: false,
 			rate_reports: None,
-			auto_fec: None,
 		}
 	}
 
@@ -139,6 +138,9 @@ impl Extensions {
 			self.compositor.set_pacing(ferriscope::FramePacing::default());
 		}
 		self.rate_reports = None;
+		// The next client starts from its launch: its own path, clock and bitrate requests.
+		self.rate = RateController::new(self.video.rate_config(), std::time::Instant::now());
+		self.video.apply_plan(&self.rate.plan());
 		if std::mem::take(&mut self.keyboard_layout) {
 			self.compositor.send(ferriscope::InputEvent::KeyboardLayout {
 				layout: String::new(),
@@ -167,26 +169,8 @@ impl Extensions {
 			return;
 		};
 		tracing::trace!("FEC report: {report:?}");
-		let shards = report.data_shards + report.parity_shards;
-		if shards > 0 {
-			self.video
-				.path_loss()
-				.report(f64::from(report.missing_shards) / f64::from(shards));
-		}
-		if !self.video.fec_auto() {
-			return;
-		}
-		let now = std::time::Instant::now();
-		let percent = self.video.fec_percentage();
-		let fec = self.auto_fec.get_or_insert_with(|| AutoFec::new(percent, now));
-		if let Some(percent) = fec.update(&report, now) {
-			tracing::info!(
-				"The client's FEC reports set video FEC to {percent}% ({} of {} shards missing, {} blocks lost).",
-				report.missing_shards,
-				report.data_shards + report.parity_shards,
-				report.unrecovered_blocks
-			);
-			self.video.set_fec_percentage(percent);
+		if let Some(plan) = self.rate.fec_report(&report, std::time::Instant::now()) {
+			self.video.apply_plan(&plan);
 		}
 	}
 
@@ -281,20 +265,8 @@ impl Extensions {
 			return;
 		};
 		let now = std::time::Instant::now();
-		let ceiling = self.video.launch_bitrate_kbps();
-		let controller = self
-			.congestion
-			.get_or_insert_with(|| CongestionController::new(ceiling));
-		let sample = controller.sample(&report, self.video.send_log(), now);
-		tracing::trace!("Path: {sample:?}");
-		self.video.path_loss().report(sample.loss);
-		if let Some(kbps) = controller.update(sample, now) {
-			tracing::info!(
-				"Arrival reports set the bitrate to {kbps} kb/s (loss {:.1}%, queue {:?}).",
-				sample.loss * 100.0,
-				sample.queue.unwrap_or_default()
-			);
-			self.video.limit_bitrate(kbps);
+		if let Some(plan) = self.rate.arrivals(&report, self.video.send_log(), now) {
+			self.video.apply_plan(&plan);
 		}
 	}
 
@@ -318,13 +290,18 @@ impl Extensions {
 
 	/// A request to change the bitrate or frame rate. The encode loop applies it between frames;
 	/// its answer goes back to the client then.
-	fn change_rate(&self, body: &[u8]) {
+	fn change_rate(&mut self, body: &[u8]) {
 		let Some(request) = RateRequest::parse(body) else {
 			tracing::debug!("Ignoring a malformed rate change of {} bytes.", body.len());
 			return;
 		};
 		tracing::debug!("Client asks for a rate change: {request:?}");
-		let answer = self.video.change_rate(request);
+		// Only a bitrate makes the client steer; a query or a frame rate does not.
+		let bitrate = (request.bitrate_kbps != 0).then(|| {
+			self.rate
+				.client_bitrate(request.bitrate_kbps, std::time::Instant::now())
+		});
+		let answer = self.video.change_rate(request, bitrate, self.rate.stream_kbps());
 		let feedback_tx = self.feedback_tx.clone();
 		let compositor = self.compositor.clone();
 		tokio::spawn(async move {

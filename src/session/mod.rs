@@ -344,7 +344,7 @@ impl LaunchedSession {
 
 		// Start audio stream — gated, returns its StartSignal.
 		let (audio_trigger, audio_handle) = audio
-			.start(audio_ctx, keys_rx, video_handle.path_loss())
+			.start(audio_ctx, keys_rx, video_handle.audio_repeats())
 			.map_err(|()| tracing::error!("Failed to start audio stream"))?;
 
 		// Clone the start flags for external triggering (e.g. bench binary).

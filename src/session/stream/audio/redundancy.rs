@@ -6,20 +6,13 @@
 //! both copies. The client gives up on a missing packet about four packets and 10 ms after its
 //! FEC block began, so the delay stays well inside that.
 //!
-//! The client reports no audio loss. Audio and video share the path, so the host repeats while
-//! the client's video reports (packet arrivals, 0x5547, and FEC results, 0x5539) showed loss in
-//! the last [`HOLD`], and only when one more copy of each audio packet fits in [`REPEAT_SHARE`]
-//! of the client's bitrate. The audio FEC (two parity packets for four) stays as it is.
+//! The client reports no audio loss. Audio and video share the path, so the rate controller
+//! (`video::rate_control`) turns the repeats on while the client's video reports show loss, and
+//! only when they fit in its estimate of the path. A stream takes repeats at all only when one
+//! more copy of each audio packet fits in [`REPEAT_SHARE`] of the client's bitrate. The audio FEC
+//! (two parity packets for four) stays as it is.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-/// A report with at least this share of packets lost counts as loss.
-const LOSS_THRESHOLD: f64 = 0.01;
-
-/// How long after the last loss the host keeps repeating.
-const HOLD: Duration = Duration::from_secs(5);
 
 /// The delay of a repeat after its original, about.
 const REPEAT_DELAY_US: u32 = 5_000;
@@ -29,47 +22,6 @@ const REPEAT_SHARE: u64 = 10;
 
 /// Size of the RTP header.
 const RTP_HEADER_SIZE: u64 = 12;
-
-/// When the client last reported loss, shared by its control stream and the audio sender.
-pub(crate) struct PathLoss {
-	epoch: Instant,
-	/// Milliseconds since `epoch` of the last loss, plus one; 0 for none.
-	last_loss: AtomicU64,
-}
-
-impl Default for PathLoss {
-	fn default() -> Self {
-		Self {
-			epoch: Instant::now(),
-			last_loss: AtomicU64::new(0),
-		}
-	}
-}
-
-impl PathLoss {
-	/// A client report: `lost` is the share of its packets that did not arrive.
-	pub fn report(&self, lost: f64) {
-		self.report_at(lost, Instant::now());
-	}
-
-	fn report_at(&self, lost: f64, now: Instant) {
-		if lost >= LOSS_THRESHOLD {
-			let ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
-			self.last_loss.store(ms + 1, Ordering::Relaxed);
-		}
-	}
-
-	/// Whether the client reported loss in the last [`HOLD`].
-	pub fn recent(&self, now: Instant) -> bool {
-		match self.last_loss.load(Ordering::Relaxed) {
-			0 => false,
-			at => {
-				let since = now.saturating_duration_since(self.epoch).as_millis() as u64;
-				since.saturating_sub(at - 1) < HOLD.as_millis() as u64
-			},
-		}
-	}
-}
 
 /// Bits per second that one copy of each audio data packet takes on the wire: the RTP header and
 /// the payload, which AES-CBC pads to whole blocks (at least one byte).
@@ -117,11 +69,7 @@ impl Repeater {
 			self.repeating = repeat;
 			match repeat {
 				true => tracing::info!("The client reports loss: sending each audio packet twice."),
-				false => tracing::info!(
-					"No loss for {} s: audio packets go out once ({} repeats).",
-					HOLD.as_secs(),
-					self.repeats
-				),
+				false => tracing::info!("Audio packets go out once again ({} repeats).", self.repeats),
 			}
 		}
 		self.recent.push_back(datagram);
@@ -141,29 +89,6 @@ impl Repeater {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn loss_turns_repeats_on_for_a_while() {
-		let loss = PathLoss::default();
-		let start = loss.epoch;
-		assert!(!loss.recent(start));
-		// Less than 1% is not loss.
-		loss.report_at(0.005, start);
-		assert!(!loss.recent(start));
-		loss.report_at(0.05, start + Duration::from_secs(1));
-		assert!(loss.recent(start + Duration::from_secs(1)));
-		assert!(loss.recent(start + Duration::from_millis(5_999)));
-		assert!(!loss.recent(start + Duration::from_secs(6)));
-		// A clean report does not end it early; new loss extends it.
-		loss.report_at(0.0, start + Duration::from_secs(2));
-		assert!(loss.recent(start + Duration::from_secs(5)));
-		loss.report_at(0.2, start + Duration::from_secs(5));
-		assert!(loss.recent(start + Duration::from_secs(9)));
-		// Loss at the epoch itself counts.
-		let fresh = PathLoss::default();
-		fresh.report_at(1.0, fresh.epoch);
-		assert!(fresh.recent(fresh.epoch));
-	}
 
 	#[test]
 	fn repeats_follow_their_originals() {

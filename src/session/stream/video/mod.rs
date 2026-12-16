@@ -10,7 +10,6 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::audio::PathLoss;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 pub(crate) mod client_fec;
@@ -22,6 +21,7 @@ mod pipeline;
 pub(crate) mod pipeline_rates;
 mod pyrowave_records;
 pub(crate) mod rate;
+pub(crate) mod rate_control;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
@@ -107,6 +107,16 @@ pub struct VideoStreamConfig {
 	/// How the encoder holds the stream to its bitrate.
 	#[serde(default)]
 	pub rate_control: RateControlMode,
+
+	/// Whether the host lowers the bitrate when a client's reports show that the network cannot
+	/// carry it (Nightjar clients), and raises it again after. With `false`, the stream keeps the
+	/// client's bitrate; the share of FEC still follows the client's reports.
+	#[serde(default = "default_adaptive_bitrate")]
+	pub adaptive_bitrate: bool,
+}
+
+fn default_adaptive_bitrate() -> bool {
+	true
 }
 
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
@@ -169,6 +179,7 @@ impl Default for VideoStreamConfig {
 			max_packet_size: 0,
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
+			adaptive_bitrate: true,
 		}
 	}
 }
@@ -521,6 +532,10 @@ pub struct VideoStreamContext {
 	/// (a Moonlight launch). `None` when it is the encoder's own.
 	pub audio_bitrate: Option<usize>,
 
+	/// The wire rate of one more copy of each audio packet, when the client takes repeated audio
+	/// packets.
+	pub audio_repeat_bps: Option<u64>,
+
 	/// Frame counts of the pipeline's stages, for the client's statistics.
 	pub counters: Arc<pipeline_rates::PipelineCounters>,
 
@@ -545,13 +560,13 @@ impl VideoStreamContext {
 		self.fec_percent.load(Ordering::Relaxed)
 	}
 
-	/// The encoder's bitrate, in bits per second, for a client bitrate of `kbps`. Less FEC than
-	/// at the start leaves room, but the encoder stays at most at the bitrate it was made with.
-	pub fn encoder_bitrate(&self, kbps: u32, fec_percentage: u8) -> usize {
-		let bitrate = kbps as usize * 1000;
-		match self.audio_bitrate {
-			Some(audio_bitrate) => video_bitrate_within(bitrate, fec_percentage, audio_bitrate).min(self.bitrate),
-			None => bitrate,
+	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
+	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+		rate_control::Budget {
+			launch_kbps: self.launch_bitrate_kbps,
+			launch_encoder_bps: self.bitrate,
+			audio_bps: self.audio_bitrate,
+			launch_fec_percent: fec_percent,
 		}
 	}
 }
@@ -583,16 +598,14 @@ pub(crate) struct VideoStreamHandle {
 	rate_tx: mpsc::UnboundedSender<rate::StreamChange>,
 	/// When each video datagram was sent, for the client's arrival reports.
 	send_log: Arc<congestion::SendLog>,
-	/// The bitrate the client launched with, in kb/s.
-	launch_bitrate_kbps: u32,
 	/// Frame counts of the pipeline's stages.
 	counters: Arc<pipeline_rates::PipelineCounters>,
 	/// The stream's share of video FEC in percent.
 	fec_percent: Arc<AtomicU8>,
-	/// The client's reports set the share of video FEC.
-	fec_auto: bool,
-	/// The loss the client's reports show, which the audio follows.
-	path_loss: Arc<PathLoss>,
+	/// What the rate controller starts from.
+	rate_config: rate_control::RateConfig,
+	/// Whether audio packets go out twice, which the rate controller decides.
+	audio_repeats: Arc<AtomicBool>,
 }
 
 impl VideoStreamHandle {
@@ -636,12 +649,51 @@ impl VideoStreamHandle {
 		self.resume_pending.store(true, Ordering::Relaxed);
 	}
 
-	/// Ask the encode loop to change the bitrate or frame rate. The answer comes once the loop
-	/// has applied it, or never when the stream has stopped.
-	pub fn change_rate(&self, request: rate::RateRequest) -> tokio::sync::oneshot::Receiver<rate::RateResult> {
+	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
+	/// controller's answer to the request's bitrate; `stream_kbps` the bitrate the stream runs
+	/// at otherwise, in the client's unit. The answer comes once the loop has applied it, or
+	/// never when the stream has stopped.
+	pub fn change_rate(
+		&self,
+		request: rate::RateRequest,
+		bitrate: Option<rate_control::ClientBitrate>,
+		stream_kbps: u32,
+	) -> tokio::sync::oneshot::Receiver<rate::RateResult> {
 		let (reply, answer) = tokio::sync::oneshot::channel();
-		let _ = self.rate_tx.send(rate::StreamChange::Rate { request, reply });
+		if let Some(bitrate) = &bitrate {
+			self.share_plan(&bitrate.plan);
+		}
+		let _ = self.rate_tx.send(rate::StreamChange::Rate {
+			request,
+			bitrate,
+			stream_kbps,
+			reply,
+		});
 		answer
+	}
+
+	/// What the rate controller starts from.
+	pub fn rate_config(&self) -> rate_control::RateConfig {
+		self.rate_config
+	}
+
+	/// Whether audio packets go out twice, for the audio sender.
+	pub fn audio_repeats(&self) -> Arc<AtomicBool> {
+		self.audio_repeats.clone()
+	}
+
+	/// The rate controller's plan: the FEC share and the audio repeats at once, the encoder's
+	/// bitrate from its next frame on.
+	pub fn apply_plan(&self, plan: &rate_control::RatePlan) {
+		self.share_plan(plan);
+		let _ = self.rate_tx.send(rate::StreamChange::Plan {
+			encoder_bps: plan.encoder_bps,
+		});
+	}
+
+	fn share_plan(&self, plan: &rate_control::RatePlan) {
+		self.fec_percent.store(plan.fec_percent, Ordering::Relaxed);
+		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
 	}
 
 	/// When each video datagram was sent.
@@ -649,42 +701,9 @@ impl VideoStreamHandle {
 		&self.send_log
 	}
 
-	/// The loss the client's reports show.
-	pub fn path_loss(&self) -> Arc<PathLoss> {
-		self.path_loss.clone()
-	}
-
-	/// Whether the client's reports set the share of video FEC.
-	pub fn fec_auto(&self) -> bool {
-		self.fec_auto
-	}
-
-	/// The stream's share of video FEC, in percent of the data.
-	pub fn fec_percentage(&self) -> u8 {
-		self.fec_percent.load(Ordering::Relaxed)
-	}
-
-	/// Use a share of `percent` video FEC from the next frame on. The encoder's bitrate follows,
-	/// so the stream stays within the client's bitrate.
-	pub fn set_fec_percentage(&self, percent: u8) {
-		self.fec_percent.store(percent, Ordering::Relaxed);
-		let _ = self.rate_tx.send(rate::StreamChange::Fec);
-	}
-
 	/// Frame counts of the pipeline's stages.
 	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
 		&self.counters
-	}
-
-	/// The bitrate the client launched with, in kb/s: the most a bitrate change may set.
-	pub fn launch_bitrate_kbps(&self) -> u32 {
-		self.launch_bitrate_kbps
-	}
-
-	/// Hold the encoder to at most `kbps` (in the client's unit) for the path's sake; the
-	/// client's own bitrate stays the ceiling.
-	pub fn limit_bitrate(&self, kbps: u32) {
-		let _ = self.rate_tx.send(rate::StreamChange::Congestion(kbps));
 	}
 
 	/// Encode frames of a new size and frame rate, from the first frame of that size on.
@@ -801,7 +820,6 @@ impl VideoStream {
 
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
-		let launch_bitrate_kbps = context.launch_bitrate_kbps;
 		let counters = context.counters.clone();
 		let fec_percent = match context.fec_choice {
 			client_fec::FecChoice::Fixed(percent) => percent,
@@ -812,6 +830,16 @@ impl VideoStream {
 		// PyroWave keeps its own share.
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
+		let rate_config = rate_control::RateConfig {
+			budget: context.budget(fec_percent),
+			fec: if fec_auto {
+				rate_control::FecPolicy::Auto(fec_percent)
+			} else {
+				rate_control::FecPolicy::Fixed(fec_percent)
+			},
+			adaptive: config.adaptive_bitrate,
+			audio_repeat_bps: context.audio_repeat_bps,
+		};
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -855,11 +883,10 @@ impl VideoStream {
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
-			launch_bitrate_kbps,
 			counters,
 			fec_percent: fec_percent_shared,
-			fec_auto,
-			path_loss: Default::default(),
+			rate_config,
+			audio_repeats: Default::default(),
 		})
 	}
 }
@@ -947,7 +974,7 @@ fn spawn_handle_video_packets(
 								let now = std::time::Instant::now();
 								for shard in shards.as_bytes().chunks(shards.shard_size().max(1)) {
 									if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
-										send_log.record(id, now);
+										send_log.record(id, shard.len(), now);
 									}
 								}
 

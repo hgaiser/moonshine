@@ -21,7 +21,6 @@ use self::microphone::Microphone;
 pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
 pub(crate) use self::pcm::AudioCodec;
 use self::pulse_server::PulseServer;
-pub(crate) use self::redundancy::PathLoss;
 use self::redundancy::Repeater;
 
 /// Where the audio stream sends its packets.
@@ -499,13 +498,13 @@ impl AudioStream {
 		})
 	}
 
-	/// `path_loss` holds the client's loss reports, which turn on repeated packets for a client
-	/// that takes them.
+	/// `repeats` says when the rate controller wants each audio packet sent twice, for a client
+	/// that takes repeats.
 	pub fn start(
 		self,
 		context: AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
-		path_loss: Arc<PathLoss>,
+		repeats: Arc<AtomicBool>,
 	) -> Result<(StartSignal, AudioHandle), ()> {
 		log::stream_start(&context);
 
@@ -535,7 +534,7 @@ impl AudioStream {
 		let repeats = context.redundancy.then(|| {
 			let distance = redundancy::repeat_distance(context.packet_us());
 			tracing::info!("Audio packets go out twice, {distance} packet(s) apart, while the client reports loss.");
-			(Repeater::new(distance), path_loss)
+			(Repeater::new(distance), repeats)
 		});
 		spawn_handle_audio_packets(
 			packet_rx,
@@ -598,7 +597,7 @@ fn spawn_handle_audio_packets(
 	mut start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
 	sink: watch::Receiver<AudioSink>,
-	mut repeats: Option<(Repeater, Arc<PathLoss>)>,
+	mut repeats: Option<(Repeater, Arc<AtomicBool>)>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop).await {
@@ -634,7 +633,7 @@ fn spawn_handle_audio_packets(
 								if let Some((repeater, loss)) = repeats.as_mut()
 									&& packet.len() > RTP_HEADER_SIZE
 									&& packet[1] & 0x7f == OPUS_PAYLOAD_TYPE
-									&& let Some(repeat) = repeater.sent(packet, loss.recent(std::time::Instant::now()))
+									&& let Some(repeat) = repeater.sent(packet, loss.load(Ordering::Relaxed))
 									&& let Err(e) = socket.send_to(repeat.as_slice(), client_address).await
 								{
 									tracing::warn!("Failed to send a repeated packet to client: {e}");

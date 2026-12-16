@@ -205,6 +205,15 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::NextStream,
 	),
 	setting(
+		"adaptive_bitrate",
+		&["stream", "video", "adaptive_bitrate"],
+		VIDEO,
+		"Lower the bitrate for the network",
+		"For Nightjar clients: lower the bitrate when the network cannot carry it, and raise it again after.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
 		"encrypt",
 		&["stream", "video", "encrypt"],
 		VIDEO,
