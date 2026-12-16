@@ -26,6 +26,7 @@ use crate::session::stream::video::VideoStreamHandle;
 pub(crate) mod capture_timing;
 pub(crate) mod clipboard;
 pub(crate) mod cursor;
+pub(crate) mod display_caps;
 pub(crate) mod extension;
 mod feedback;
 pub(crate) mod input;
@@ -346,8 +347,8 @@ pub(crate) struct ControlStreamContext {
 	pub capture_timing: bool,
 	/// The client asked for the state of the app's start.
 	pub launch_curtain: bool,
-	/// The HDR metadata to send while the content declares none.
-	pub hdr_fallback: HdrMetadata,
+	/// The luminance of the client's display at launch, as it measured it.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
 }
 
 impl ControlStreamContext {
@@ -363,11 +364,10 @@ impl ControlStreamContext {
 			hdr: hdr_effective,
 			capture_timing,
 			launch_curtain: ctx.extensions.launch_curtain,
-			hdr_fallback: HdrMetadata::fallback_for(
-				ctx.extensions
-					.hdr_calibration
-					.map(|calibration| calibration.display_luminance()),
-			),
+			display_luminance: ctx
+				.extensions
+				.hdr_calibration
+				.map(|calibration| calibration.display_luminance()),
 		}
 	}
 }
@@ -632,6 +632,7 @@ async fn run_control_loop(
 		video_handle.clone(),
 		input_handler.compositor().clone(),
 		input_handler.permissions(),
+		context.hdr.then_some(context.display_luminance),
 	);
 	// What the session's apps copy, for clipboard sync.
 	let mut copies = input_handler.compositor().copies();
@@ -932,7 +933,7 @@ async fn run_control_loop(
 					&mut host,
 					peer_id,
 					&state,
-					context.hdr_fallback,
+					extensions.hdr_fallback(),
 					&key,
 					&mut sequence_number,
 					"initial",
@@ -951,7 +952,7 @@ async fn run_control_loop(
 				&mut host,
 				peer_id,
 				&state,
-				context.hdr_fallback,
+				extensions.hdr_fallback(),
 				&key,
 				&mut sequence_number,
 				"metadata update",

@@ -162,6 +162,9 @@ pub(crate) enum StreamChange {
 	Reshape(Shape),
 	/// The rate controller's encoder bitrate, in bit/s.
 	Plan { encoder_bps: u32 },
+	/// The luminance of the client's display changed (0x5531): HDR content that declares no
+	/// metadata was made for it.
+	DisplayLuminance(Option<ferriscope::DisplayLuminance>),
 }
 
 /// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate

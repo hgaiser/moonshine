@@ -297,7 +297,7 @@ struct FrameContext {
 	/// Whether HDR SEI metadata should be injected on key frames for this frame
 	/// (true when the encoder's VUI is BT.2020+PQ).
 	inject_hdr: bool,
-	/// HDR mastering metadata to inject, if any.
+	/// HDR mastering metadata to inject: the content's, or the fallback of the client's display.
 	hdr_metadata: Option<HdrMetadata>,
 	/// The color space of the captured frame; `None` for the IDR re-encode path.
 	content: Option<FrameColorSpace>,
@@ -457,12 +457,10 @@ async fn run_packet_consumer(
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
 		if packet.key_frame && frame_context.inject_hdr {
-			// Fall back to default HDR10 metadata when the content provides none
-			// (e.g. scRGB swapchains carry no mastering metadata), staying
-			// consistent with the control-stream HDR metadata.
-			let m = frame_context
-				.hdr_metadata
-				.unwrap_or_else(|| HdrMetadata::fallback_for(ctx.display_luminance));
+			// The frame carries its content's metadata, or, for content that declares none (e.g.
+			// scRGB swapchains), that of the client's display now, as the control stream's HDR
+			// mode message does.
+			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
 		}
 
@@ -812,6 +810,7 @@ impl VideoPipelineInner {
 		encoder: &mut StreamEncoder,
 		encoder_bps: &mut Option<u32>,
 		wanted: &mut Shape,
+		hdr_fallback: &mut HdrMetadata,
 	) {
 		while let Ok(change) = changes.try_recv() {
 			match change {
@@ -852,6 +851,9 @@ impl VideoPipelineInner {
 						next.fps_millihz
 					);
 					*wanted = next;
+				},
+				StreamChange::DisplayLuminance(display) => {
+					*hdr_fallback = HdrMetadata::fallback_for(display);
 				},
 			}
 		}
@@ -1155,7 +1157,7 @@ impl VideoPipelineInner {
 		let mut content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
 
 		// The metadata of HDR content that declares none.
-		let hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
+		let mut hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
 
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
@@ -1259,7 +1261,13 @@ impl VideoPipelineInner {
 			}
 
 			// Apply the client's bitrate and frame rate changes.
-			self.apply_changes(&mut rate_rx, &mut encoder, &mut encoder_bps, &mut wanted);
+			self.apply_changes(
+				&mut rate_rx,
+				&mut encoder,
+				&mut encoder_bps,
+				&mut wanted,
+				&mut hdr_fallback,
+			);
 
 			// Try to receive a frame from compositor (with timeout).
 			let received_frame = match frames.recv_timeout(frame_interval) {
@@ -1285,7 +1293,7 @@ impl VideoPipelineInner {
 									submit: submitted_at.duration_since(now),
 									submitted_at,
 									inject_hdr,
-									hdr_metadata: last_hdr_state.metadata,
+									hdr_metadata: last_hdr_state.metadata.or(Some(hdr_fallback)),
 									content: None,
 								};
 								// Count this frame in flight; released when the network sender takes
@@ -1438,7 +1446,13 @@ impl VideoPipelineInner {
 				// encoder is made again for it, and its first frame is a key frame. A change that
 				// came while waiting for the frame applies first, so a new size and rate make one
 				// encoder.
-				self.apply_changes(&mut rate_rx, &mut encoder, &mut encoder_bps, &mut wanted);
+				self.apply_changes(
+					&mut rate_rx,
+					&mut encoder,
+					&mut encoder_bps,
+					&mut wanted,
+					&mut hdr_fallback,
+				);
 				let resized = (width, height) != (shape.width, shape.height);
 				let reshaped =
 					(width, height) == (wanted.width, wanted.height) && wanted.fps_millihz != shape.fps_millihz;
@@ -1557,7 +1571,7 @@ impl VideoPipelineInner {
 							submit: t4_encoded.duration_since(t3_converted),
 							submitted_at: t4_encoded,
 							inject_hdr,
-							hdr_metadata: last_hdr_state.metadata,
+							hdr_metadata: last_hdr_state.metadata.or(Some(hdr_fallback)),
 							content: Some(content),
 						};
 						// Count this frame in flight; released when the network sender takes
