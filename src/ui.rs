@@ -161,6 +161,15 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::NextStream,
 	),
 	setting(
+		"allow_sleep",
+		&["allow_sleep"],
+		GENERAL,
+		"Let devices put the computer to sleep",
+		"Paired devices that may launch apps can suspend it while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
+	),
+	setting(
 		"hdr",
 		&["compositor", "hdr"],
 		VIDEO,
@@ -950,6 +959,7 @@ impl UiBackend {
 		*self.current.lock().unwrap_or_else(PoisonError::into_inner) = config.clone();
 
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
+		self.webserver.set_allow_sleep(config.allow_sleep);
 		self.session_manager
 			.update_settings(SessionSettings {
 				compositor: config.compositor.clone(),

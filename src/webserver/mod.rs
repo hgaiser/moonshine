@@ -28,6 +28,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 use crate::clients::Permissions;
+use crate::power::Power;
 use crate::{
 	ShutdownReason,
 	app_scanner::ApplicationManager,
@@ -96,6 +97,8 @@ pub struct Webserver {
 	server_certs: String,
 	supported_codecs: u32,
 	hdr_supported: bool,
+	/// Sleep PC: the setting and the tokens that wait.
+	power: Power,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -115,6 +118,7 @@ impl Webserver {
 		server_certs: String,
 		client_manager: ClientManager,
 		session_manager: SessionManager,
+		allow_sleep: bool,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let server = Self {
@@ -129,6 +133,7 @@ impl Webserver {
 			server_certs,
 			supported_codecs,
 			hdr_supported,
+			power: Power::new(allow_sleep),
 			shutdown: shutdown.clone(),
 		};
 
@@ -336,6 +341,11 @@ impl Webserver {
 	}
 
 	/// Allow or refuse new clients to pair. Paired clients are not affected.
+	/// Let paired devices put the host to sleep, or not.
+	pub fn set_allow_sleep(&self, allow: bool) {
+		self.power.set_allow(allow);
+	}
+
 	pub fn set_pairing_enabled(&self, enabled: bool) {
 		// Turning pairing off or on also unlocks PAKE pairing after too many attempts.
 		if self.pairing_enabled.swap(enabled, Ordering::Relaxed) != enabled {
@@ -421,6 +431,13 @@ impl Webserver {
 					}
 					pake::finish(request, &peer_cert_fingerprint, &self.client_manager).await
 				},
+				(&Method::GET, crate::power::CAPABILITIES_PATH) => self.power_offer(&peer_cert_fingerprint).await,
+				(&Method::POST, crate::power::SLEEP_PATH) => self.sleep(request, &peer_cert_fingerprint).await,
+				(_, crate::power::SLEEP_PATH) => self.power_reply(crate::power::Reply {
+					status: 405,
+					message: "Sleep takes a POST.".to_string(),
+					..Default::default()
+				}),
 				(&Method::GET, "/unpair") => self.unpair(params).await,
 				(&Method::GET, "/launch") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
@@ -667,6 +684,13 @@ impl Webserver {
 			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
 		{
 			response += &format!("<Permission>{}</Permission>", permissions.0);
+			// Sleep PC, for the paired device: only HTTPS carries these, as the client expects.
+			response += &format!(
+				"<PowerActionVersion>{}</PowerActionVersion><SleepSupported>{}</SleepSupported><SleepAllowed>{}</SleepAllowed>",
+				crate::power::VERSION,
+				u8::from(self.sleep_supported().await),
+				u8::from(Power::allowed(permissions)),
+			);
 		}
 		response += &crate::extensions::serverinfo_fields();
 		response += &format!(
@@ -1123,6 +1147,107 @@ impl Webserver {
 	}
 
 	/// A 403 reply when the paired client may not do any of `mask`, `None` when it may.
+	/// Whether the host can sleep: the setting is on and logind lets Moonshine suspend.
+	async fn sleep_supported(&self) -> bool {
+		self.power.allow() && crate::power::can_suspend().await
+	}
+
+	/// The answer of a power action, with its status as the HTTP status too.
+	fn power_reply(&self, reply: crate::power::Reply) -> Response<Full<Bytes>> {
+		let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+		let mut response = Response::new(Full::new(Bytes::from(reply.document())));
+		*response.status_mut() = status;
+		response
+			.headers_mut()
+			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+		response
+	}
+
+	/// What a power action may do for this device now: the refusal, or the paired device's
+	/// fingerprint and a reply with what the host supports and allows it.
+	async fn power_state(
+		&self,
+		peer_cert_fingerprint: &Option<String>,
+	) -> Result<(String, crate::power::Reply), crate::power::Reply> {
+		let fingerprint = peer_cert_fingerprint
+			.as_deref()
+			.filter(|fingerprint| self.client_manager.is_cert_paired(fingerprint).unwrap_or(false))
+			.ok_or_else(|| crate::power::Reply {
+				status: 401,
+				message: "This device is not paired.".to_string(),
+				..Default::default()
+			})?;
+		self.client_manager.record_seen(fingerprint);
+		let allowed = self.client_manager.permissions(fingerprint).is_some_and(Power::allowed);
+		let reply = crate::power::Reply {
+			status: 200,
+			supported: self.sleep_supported().await,
+			allowed,
+			..Default::default()
+		};
+		Ok((fingerprint.to_string(), reply))
+	}
+
+	/// Why the host cannot sleep now, or `None` when it is idle.
+	async fn power_busy(&self) -> Option<String> {
+		let stream_running = !matches!(self.session_manager.get_session_context().await, Ok(None));
+		crate::power::busy_reason(stream_running, &crate::power::blockers().await)
+	}
+
+	/// `GET /power-actions/v1`: the host's sleep offer for this device.
+	async fn power_offer(&self, peer_cert_fingerprint: &Option<String>) -> Response<Full<Bytes>> {
+		let (fingerprint, mut reply) = match self.power_state(peer_cert_fingerprint).await {
+			Ok(state) => state,
+			Err(refusal) => return self.power_reply(refusal),
+		};
+		if reply.supported && reply.allowed {
+			match self.power_busy().await {
+				Some(reason) => reply.message = reason,
+				None => reply.token = Some(self.power.issue(&fingerprint, std::time::Instant::now())),
+			}
+		}
+		self.power_reply(reply)
+	}
+
+	/// `POST /power-actions/v1/sleep?token=`: spend a token and put the host to sleep.
+	async fn sleep(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		peer_cert_fingerprint: &Option<String>,
+	) -> Response<Full<Bytes>> {
+		let (fingerprint, mut reply) = match self.power_state(peer_cert_fingerprint).await {
+			Ok(state) => state,
+			Err(refusal) => return self.power_reply(refusal),
+		};
+		let refuse = |mut reply: crate::power::Reply, status: u16, message: &str| {
+			reply.status = status;
+			reply.message = message.to_string();
+			self.power_reply(reply)
+		};
+		let token = crate::power::request_token(request.uri().query()).map(str::to_string);
+		let browser = request.headers().contains_key(header::ORIGIN);
+		let body = Limited::new(request.into_body(), 1024).collect().await;
+		let Some(token) = token.filter(|_| !browser && body.is_ok_and(|body| body.to_bytes().is_empty())) else {
+			return refuse(reply, 400, "A sleep request carries one token and no body.");
+		};
+		if !reply.allowed {
+			return refuse(reply, 403, "This device may not put this PC to sleep.");
+		}
+		if !reply.supported {
+			return refuse(reply, 501, "This PC cannot sleep from a client.");
+		}
+		if let Some(reason) = self.power_busy().await {
+			return refuse(reply, 409, &reason);
+		}
+		if !self.power.spend(&fingerprint, &token, std::time::Instant::now()) {
+			return refuse(reply, 409, "The sleep token expired or was used. Ask again.");
+		}
+		reply.status = 202;
+		reply.accepted = true;
+		crate::power::suspend_soon();
+		self.power_reply(reply)
+	}
+
 	fn verify_permission(&self, peer_cert_fingerprint: &Option<String>, mask: u32) -> Option<Response<Full<Bytes>>> {
 		let permissions = peer_cert_fingerprint
 			.as_deref()

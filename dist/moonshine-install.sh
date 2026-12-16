@@ -288,12 +288,13 @@ install_opt() {
     # Deploy service unit with path patched
     "sed 's|/usr/bin/start-moonshine.sh|${MOONSHINE_HOME}/start-moonshine.sh|' '${S}/share/moonshine/moonshine@.service' > /etc/systemd/system/moonshine@.service"
 
-    # Deploy udev rules, modules-load config, sysusers config and polkit sleep-inhibit rules
+    # Deploy udev rules, modules-load config, sysusers config and polkit sleep rules
     "cp '${S}/share/moonshine/60-moonshine.rules' /etc/udev/rules.d/60-moonshine.rules"
     "cp '${S}/share/moonshine/72-moonshine-isolation.rules' /etc/udev/rules.d/72-moonshine-isolation.rules"
     "cp '${S}/share/moonshine/moonshine-modules.conf' /etc/modules-load.d/moonshine.conf"
     "cp '${S}/share/moonshine/moonshine-sysusers.conf' /etc/sysusers.d/moonshine.conf"
     "cp '${S}/share/moonshine/50-moonshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules"
+    "cp '${S}/share/moonshine/51-moonshine-sleep.rules' /etc/polkit-1/rules.d/51-moonshine-sleep.rules"
 
     # Create profile.d for PATH
     "echo 'export PATH=\"\${PATH}:${MOONSHINE_HOME}/bin\"' > /etc/profile.d/moonshine.sh"
@@ -335,6 +336,7 @@ uninstall_cmds() {
         "rm -f /etc/vulkan/implicit_layer.d/VkLayer_moonshine_wsi.json"
         "rm -f /etc/vulkan/implicit_layer.d/VkLayer_FERRISCOPE_wsi.x86_64.json"
         "rm -f /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules"
+        "rm -f /etc/polkit-1/rules.d/51-moonshine-sleep.rules"
         "rm -f /etc/profile.d/moonshine.sh"
         "rm -f /etc/atomic-update.conf.d/moonshine.conf"
         "if [[ -f /etc/apparmor.d/moonshine ]]; then rm -f /etc/apparmor.d/moonshine; printf moonshine > /sys/kernel/security/apparmor/.remove 2>/dev/null || true; fi"

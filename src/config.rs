@@ -50,6 +50,15 @@ pub struct Config {
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
 
+	/// Let paired devices with the launch permission put the computer to sleep while no stream
+	/// runs (Nightjar's "Sleep PC").
+	///
+	/// Moonshine asks logind to suspend. This requires the polkit rule shipped with Moonshine
+	/// (`51-moonshine-sleep.rules`, handled by the packages) and the `moonshine` group. Set to
+	/// `false` to disable.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_sleep: bool,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -130,6 +139,10 @@ impl Default for UiConfig {
 }
 
 fn default_inhibit_sleep() -> bool {
+	true
+}
+
+fn default_allow_sleep() -> bool {
 	true
 }
 
@@ -247,6 +260,7 @@ impl Default for Config {
 			})],
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
+			allow_sleep: true,
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

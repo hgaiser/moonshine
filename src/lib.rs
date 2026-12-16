@@ -10,6 +10,7 @@ pub mod extensions;
 pub mod gpu;
 pub mod healthcheck;
 pub mod pake;
+pub mod power;
 pub mod rtsp;
 pub mod sandbox;
 pub mod session;
