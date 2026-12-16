@@ -312,6 +312,7 @@ impl Moonshine {
 			cert,
 			client_manager.clone(),
 			session_manager.clone(),
+			config.allow_sleep,
 			shutdown.clone(),
 		)?;
 
