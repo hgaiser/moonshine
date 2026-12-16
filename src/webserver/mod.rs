@@ -41,6 +41,7 @@ use self::pairing::handle_pair_request;
 
 use super::session::stream::audio::{AudioChannels, SurroundParams};
 
+mod native;
 mod pairing;
 mod pake;
 
@@ -119,6 +120,7 @@ impl Webserver {
 		client_manager: ClientManager,
 		session_manager: SessionManager,
 		allow_sleep: bool,
+		allow_restart_shutdown: bool,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let server = Self {
@@ -133,7 +135,7 @@ impl Webserver {
 			server_certs,
 			supported_codecs,
 			hdr_supported,
-			power: Power::new(allow_sleep),
+			power: Power::new(allow_sleep, allow_restart_shutdown),
 			shutdown: shutdown.clone(),
 		};
 
@@ -343,7 +345,12 @@ impl Webserver {
 	/// Allow or refuse new clients to pair. Paired clients are not affected.
 	/// Let paired devices put the host to sleep, or not.
 	pub fn set_allow_sleep(&self, allow: bool) {
-		self.power.set_allow(allow);
+		self.power.set_allow_sleep(allow);
+	}
+
+	/// Let paired devices restart and shut down the host, or not.
+	pub fn set_allow_restart_shutdown(&self, allow: bool) {
+		self.power.set_allow_restart_shutdown(allow);
 	}
 
 	pub fn set_pairing_enabled(&self, enabled: bool) {
@@ -431,6 +438,7 @@ impl Webserver {
 					}
 					pake::finish(request, &peer_cert_fingerprint, &self.client_manager).await
 				},
+				(_, path) if path.starts_with(native::PREFIX) => self.native_api(request, &peer_cert_fingerprint).await,
 				(&Method::GET, crate::power::CAPABILITIES_PATH) => self.power_offer(&peer_cert_fingerprint).await,
 				(&Method::POST, crate::power::SLEEP_PATH) => self.sleep(request, &peer_cert_fingerprint).await,
 				(_, crate::power::SLEEP_PATH) => self.power_reply(crate::power::Reply {
@@ -691,6 +699,9 @@ impl Webserver {
 				u8::from(self.sleep_supported().await),
 				u8::from(Power::allowed(permissions)),
 			);
+			// Nightjar's native API: restart and shut down, and the library and session it reads
+			// with them.
+			response += &format!("<NativeApiVersion>{}</NativeApiVersion>", native::VERSION);
 		}
 		response += &crate::extensions::serverinfo_fields();
 		response += &format!(
@@ -1149,7 +1160,7 @@ impl Webserver {
 	/// A 403 reply when the paired client may not do any of `mask`, `None` when it may.
 	/// Whether the host can sleep: the setting is on and logind lets Moonshine suspend.
 	async fn sleep_supported(&self) -> bool {
-		self.power.allow() && crate::power::can_suspend().await
+		self.power.supported(crate::power::Action::Sleep).await
 	}
 
 	/// The answer of a power action, with its status as the HTTP status too.
@@ -1188,10 +1199,10 @@ impl Webserver {
 		Ok((fingerprint.to_string(), reply))
 	}
 
-	/// Why the host cannot sleep now, or `None` when it is idle.
-	async fn power_busy(&self) -> Option<String> {
+	/// Why the host cannot do `action` now, or `None` when it is idle.
+	async fn power_busy(&self, action: crate::power::Action) -> Option<String> {
 		let stream_running = !matches!(self.session_manager.get_session_context().await, Ok(None));
-		crate::power::busy_reason(stream_running, &crate::power::blockers().await)
+		crate::power::busy_reason(stream_running, &crate::power::blockers(action).await)
 	}
 
 	/// `GET /power-actions/v1`: the host's sleep offer for this device.
@@ -1201,9 +1212,15 @@ impl Webserver {
 			Err(refusal) => return self.power_reply(refusal),
 		};
 		if reply.supported && reply.allowed {
-			match self.power_busy().await {
+			match self.power_busy(crate::power::Action::Sleep).await {
 				Some(reason) => reply.message = reason,
-				None => reply.token = Some(self.power.issue(&fingerprint, std::time::Instant::now())),
+				None => {
+					reply.token = Some(self.power.issue(
+						&fingerprint,
+						crate::power::Tokens::Sleep,
+						std::time::Instant::now(),
+					))
+				},
 			}
 		}
 		self.power_reply(reply)
@@ -1236,15 +1253,20 @@ impl Webserver {
 		if !reply.supported {
 			return refuse(reply, 501, "This PC cannot sleep from a client.");
 		}
-		if let Some(reason) = self.power_busy().await {
+		if let Some(reason) = self.power_busy(crate::power::Action::Sleep).await {
 			return refuse(reply, 409, &reason);
 		}
-		if !self.power.spend(&fingerprint, &token, std::time::Instant::now()) {
+		if !self.power.spend(
+			&fingerprint,
+			crate::power::Tokens::Sleep,
+			&token,
+			std::time::Instant::now(),
+		) {
 			return refuse(reply, 409, "The sleep token expired or was used. Ask again.");
 		}
 		reply.status = 202;
 		reply.accepted = true;
-		crate::power::suspend_soon();
+		crate::power::act_soon(crate::power::Action::Sleep);
 		self.power_reply(reply)
 	}
 

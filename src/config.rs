@@ -54,10 +54,18 @@ pub struct Config {
 	/// runs (Nightjar's "Sleep PC").
 	///
 	/// Moonshine asks logind to suspend. This requires the polkit rule shipped with Moonshine
-	/// (`51-moonshine-sleep.rules`, handled by the packages) and the `moonshine` group. Set to
+	/// (`51-moonshine-power.rules`, installed by the packages) and the `moonshine` group. Set to
 	/// `false` to disable.
 	#[serde(default = "default_allow_sleep")]
 	pub allow_sleep: bool,
+
+	/// Let paired devices with the launch permission restart and shut down the computer while no
+	/// stream runs (Nightjar's "Restart" and "Shut down").
+	///
+	/// Moonshine asks logind to reboot or power off, through the same polkit rule as sleep. Set
+	/// to `false` to disable. Wake-on-LAN often cannot start a computer that is fully off.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_restart_shutdown: bool,
 
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
@@ -261,6 +269,7 @@ impl Default for Config {
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
 			allow_sleep: true,
+			allow_restart_shutdown: true,
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

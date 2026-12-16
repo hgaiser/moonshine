@@ -36,8 +36,8 @@ contents:
     dst: /usr/lib/systemd/system/moonshine@.service
   - src: ./dist/50-moonshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
-  - src: ./dist/51-moonshine-sleep.rules
-    dst: /usr/share/polkit-1/rules.d/51-moonshine-sleep.rules
+  - src: ./dist/51-moonshine-power.rules
+    dst: /usr/share/polkit-1/rules.d/51-moonshine-power.rules
   - src: ./dist/moonshine-sysusers.conf
     dst: /usr/lib/sysusers.d/moonshine.conf
   # ferriscope's WSI layer, staged by dist/install-wsi.sh.

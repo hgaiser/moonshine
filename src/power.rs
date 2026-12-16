@@ -17,18 +17,22 @@
 //! </root>
 //! ```
 //!
-//! - Supported: `allow_sleep` is on and logind's `CanSuspend` answers `yes`. Moonshine runs
-//!   without a login session, so that takes the polkit rule `51-moonshine-sleep.rules` (the
-//!   `moonshine` group may suspend).
+//! - Supported: `allow_sleep` is on and logind's `CanSuspend` answers `yes` (or `inhibited`).
+//!   Moonshine runs without a login session, so that takes the polkit rule
+//!   `51-moonshine-power.rules` (the `moonshine` group may suspend, restart and power off).
 //! - Allowed: the device has the launch permission.
 //! - Idle: no stream runs, and no other program holds a block-mode sleep inhibitor (Steam during
-//!   a download, for one). The refusal names what keeps the host awake, and the client shows it.
+//!   a download, for one). The refusal names what keeps the host on, and the client shows it.
 //!
 //! Refusals: 400 for a request without exactly one token or with a body, 401 for a device that is
 //! not paired, 403 for one without the permission, 409 while the host is busy or for a token that
 //! is unknown, expired or spent, 501 when the host cannot sleep.
 //!
-//! With `MOONSHINE_POWER_DRY_RUN` set, the host reports that it can sleep and logs the suspend
+//! Restart and shut down use the same tokens, checks and logind calls (`Reboot`, `PowerOff`)
+//! through Nightjar's native API (`crate::webserver::native`), under their own setting,
+//! `allow_restart_shutdown`.
+//!
+//! With `MOONSHINE_POWER_DRY_RUN` set, the host reports that it can do every action and logs it
 //! instead, for tests.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,8 +49,8 @@ pub const SLEEP_PATH: &str = "/power-actions/v1/sleep";
 pub const VERSION: u32 = 1;
 /// How long a token may be spent.
 pub const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
-/// How long the host waits after its answer before it suspends, so the answer gets out.
-const SUSPEND_DELAY: Duration = Duration::from_millis(500);
+/// How long the host waits after its answer before it acts, so the answer gets out.
+const ACTION_DELAY: Duration = Duration::from_millis(500);
 /// The most tokens that wait at once; the oldest goes first.
 const MAX_TOKENS: usize = 16;
 /// The inhibitor Moonshine itself holds during a stream.
@@ -67,45 +71,115 @@ fn dry_run() -> bool {
 	std::env::var_os("MOONSHINE_POWER_DRY_RUN").is_some()
 }
 
+/// What a client asks the host to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+	Sleep,
+	Restart,
+	ShutDown,
+}
+
+impl Action {
+	/// logind's question whether the host may do it.
+	fn can_method(self) -> &'static str {
+		match self {
+			Action::Sleep => "CanSuspend",
+			Action::Restart => "CanReboot",
+			Action::ShutDown => "CanPowerOff",
+		}
+	}
+
+	/// logind's method that does it.
+	fn method(self) -> &'static str {
+		match self {
+			Action::Sleep => "Suspend",
+			Action::Restart => "Reboot",
+			Action::ShutDown => "PowerOff",
+		}
+	}
+
+	/// The kind of inhibitor that blocks it.
+	fn inhibitor(self) -> &'static str {
+		match self {
+			Action::Sleep => "sleep",
+			Action::Restart | Action::ShutDown => "shutdown",
+		}
+	}
+
+	/// The words for logs.
+	fn describe(self) -> &'static str {
+		match self {
+			Action::Sleep => "put the host to sleep",
+			Action::Restart => "restart the host",
+			Action::ShutDown => "shut the host down",
+		}
+	}
+}
+
+/// Which actions a token is for: restart and shut down share theirs, as Nightjar's native API
+/// has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tokens {
+	Sleep,
+	RestartShutDown,
+}
+
 /// A token, for the device that got it.
 struct Token {
 	value: String,
 	client: String,
+	kind: Tokens,
 	made: Instant,
 }
 
-/// The sleep setting and the tokens that wait.
+/// The power settings and the tokens that wait.
 #[derive(Clone)]
 pub struct Power {
-	allow: Arc<AtomicBool>,
+	allow_sleep: Arc<AtomicBool>,
+	allow_restart_shutdown: Arc<AtomicBool>,
 	tokens: Arc<Mutex<Vec<Token>>>,
 }
 
 impl Power {
-	pub fn new(allow: bool) -> Self {
+	pub fn new(allow_sleep: bool, allow_restart_shutdown: bool) -> Self {
 		Self {
-			allow: Arc::new(AtomicBool::new(allow)),
+			allow_sleep: Arc::new(AtomicBool::new(allow_sleep)),
+			allow_restart_shutdown: Arc::new(AtomicBool::new(allow_restart_shutdown)),
 			tokens: Arc::default(),
 		}
 	}
 
 	/// Turn sleep on or off.
-	pub fn set_allow(&self, allow: bool) {
-		self.allow.store(allow, Ordering::Relaxed);
+	pub fn set_allow_sleep(&self, allow: bool) {
+		self.allow_sleep.store(allow, Ordering::Relaxed);
 	}
 
-	/// Whether sleep is on.
-	pub fn allow(&self) -> bool {
-		self.allow.load(Ordering::Relaxed)
+	/// Turn restart and shut down on or off.
+	pub fn set_allow_restart_shutdown(&self, allow: bool) {
+		self.allow_restart_shutdown.store(allow, Ordering::Relaxed);
 	}
 
-	/// Whether a device with `permissions` may put the host to sleep.
+	/// Whether the setting of `action` is on.
+	pub fn allow(&self, action: Action) -> bool {
+		match action {
+			Action::Sleep => &self.allow_sleep,
+			Action::Restart | Action::ShutDown => &self.allow_restart_shutdown,
+		}
+		.load(Ordering::Relaxed)
+	}
+
+	/// Whether the setting of `action` is on and logind lets Moonshine do it.
+	pub async fn supported(&self, action: Action) -> bool {
+		self.allow(action) && can(action).await
+	}
+
+	/// Whether a device with `permissions` may make the host sleep, restart or shut down.
 	pub fn allowed(permissions: Permissions) -> bool {
 		permissions.allows(Permissions::LAUNCH)
 	}
 
-	/// A new token for `client` (its certificate fingerprint).
-	pub fn issue(&self, client: &str, now: Instant) -> String {
+	/// A new token of `kind` for `client` (its certificate fingerprint).
+	pub fn issue(&self, client: &str, kind: Tokens, now: Instant) -> String {
 		let mut bytes = [0u8; 32];
 		aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut bytes)
 			.expect("the system random source works");
@@ -118,15 +192,20 @@ impl Power {
 		tokens.push(Token {
 			value: value.clone(),
 			client: client.to_string(),
+			kind,
 			made: now,
 		});
 		value
 	}
 
-	/// Spend `client`'s `token`: whether it was one of its own that lived and was not spent.
-	pub fn spend(&self, client: &str, token: &str, now: Instant) -> bool {
+	/// Spend `client`'s `token` of `kind`: whether it was one of its own that lived and was not
+	/// spent.
+	pub fn spend(&self, client: &str, kind: Tokens, token: &str, now: Instant) -> bool {
 		let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-		let Some(at) = tokens.iter().position(|t| t.value == token && t.client == client) else {
+		let Some(at) = tokens
+			.iter()
+			.position(|t| t.value == token && t.client == client && t.kind == kind)
+		else {
 			return false;
 		};
 		let token = tokens.remove(at);
@@ -188,26 +267,27 @@ pub fn request_token(query: Option<&str>) -> Option<&str> {
 	(token.len() == 64 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(token)
 }
 
-/// Why the host cannot sleep now, in words a client can show; `None` when it is idle.
+/// Why the host cannot do an action now, in words a client can show; `None` when it is idle.
 pub fn busy_reason(stream_running: bool, blockers: &[String]) -> Option<String> {
 	if stream_running {
 		return Some("A stream is running on this PC.".to_string());
 	}
 	match blockers {
 		[] => None,
-		[one] => Some(format!("{one} keeps this PC awake.")),
-		many => Some(format!("{} keep this PC awake.", many.join(", "))),
+		[one] => Some(format!("{one} keeps this PC on.")),
+		many => Some(format!("{} keep this PC on.", many.join(", "))),
 	}
 }
 
-/// Whether logind's answer to `CanSuspend` lets Moonshine suspend: `yes`, or `inhibited`, which
-/// newer logind answers while a program blocks sleep (the offer then names it as busy).
-fn suspend_answer_supported(answer: &str) -> bool {
+/// Whether logind's answer to `CanSuspend` (or `CanReboot`, `CanPowerOff`) lets Moonshine do
+/// it: `yes`, or `inhibited`, which newer logind answers while a program blocks it (the offer
+/// then names it as busy).
+fn answer_supported(answer: &str) -> bool {
 	matches!(answer, "yes" | "inhibited")
 }
 
-/// Whether logind lets Moonshine suspend (see [`suspend_answer_supported`]).
-pub async fn can_suspend() -> bool {
+/// Whether logind lets Moonshine do `action` (see [`answer_supported`]).
+async fn can(action: Action) -> bool {
 	if dry_run() {
 		return true;
 	}
@@ -218,7 +298,7 @@ pub async fn can_suspend() -> bool {
 				Some("org.freedesktop.login1"),
 				"/org/freedesktop/login1",
 				Some("org.freedesktop.login1.Manager"),
-				"CanSuspend",
+				action.can_method(),
 				&(),
 			)
 			.await?;
@@ -226,22 +306,23 @@ pub async fn can_suspend() -> bool {
 	}
 	.await;
 	match answer {
-		Ok(answer) if suspend_answer_supported(&answer) => true,
+		Ok(answer) if answer_supported(&answer) => true,
 		Ok(answer) => {
 			tracing::debug!(
-				"logind answers '{answer}' to a suspend: is the polkit rule 51-moonshine-sleep.rules installed, and does Moonshine run with the 'moonshine' group?"
+				"logind answers '{answer}' to {}: is the polkit rule 51-moonshine-power.rules installed, and does Moonshine run with the 'moonshine' group?",
+				action.can_method()
 			);
 			false
 		},
 		Err(e) => {
-			tracing::debug!("Cannot ask logind whether the host can suspend: {e}");
+			tracing::debug!("Cannot ask logind {}: {e}", action.can_method());
 			false
 		},
 	}
 }
 
-/// The programs other than Moonshine that block sleep, as "who (why)".
-pub async fn blockers() -> Vec<String> {
+/// The programs other than Moonshine that block `action`, as "who (why)".
+pub async fn blockers(action: Action) -> Vec<String> {
 	if dry_run() {
 		return Vec::new();
 	}
@@ -260,7 +341,7 @@ pub async fn blockers() -> Vec<String> {
 	}
 	.await;
 	match inhibitors {
-		Ok(inhibitors) => blocking(&inhibitors),
+		Ok(inhibitors) => blocking(&inhibitors, action.inhibitor()),
 		Err(e) => {
 			tracing::debug!("Cannot list logind's inhibitors: {e}");
 			Vec::new()
@@ -268,13 +349,13 @@ pub async fn blockers() -> Vec<String> {
 	}
 }
 
-/// Of logind's inhibitors (what, who, why, mode, uid, pid), the block-mode sleep inhibitors of
-/// other programs.
-fn blocking(inhibitors: &[Inhibitor]) -> Vec<String> {
+/// Of logind's inhibitors (what, who, why, mode, uid, pid), the block-mode inhibitors of `kind`
+/// (`sleep` or `shutdown`) of other programs.
+fn blocking(inhibitors: &[Inhibitor], kind: &str) -> Vec<String> {
 	inhibitors
 		.iter()
 		.filter(|(what, who, _, mode, _, _)| {
-			mode == "block" && what.split(':').any(|kind| kind == "sleep") && who != OWN_INHIBITOR
+			mode == "block" && what.split(':').any(|what| what == kind) && who != OWN_INHIBITOR
 		})
 		.map(|(_, who, why, _, _, _)| match why.is_empty() {
 			true => who.clone(),
@@ -283,15 +364,15 @@ fn blocking(inhibitors: &[Inhibitor]) -> Vec<String> {
 		.collect()
 }
 
-/// Suspend the host after a short delay, so the answer to the request gets out first.
-pub fn suspend_soon() {
-	tokio::spawn(async {
-		tokio::time::sleep(SUSPEND_DELAY).await;
+/// Do `action` after a short delay, so the answer to the request gets out first.
+pub fn act_soon(action: Action) {
+	tokio::spawn(async move {
+		tokio::time::sleep(ACTION_DELAY).await;
 		if dry_run() {
-			tracing::info!("A client put the host to sleep (dry run: no suspend).");
+			tracing::info!("A client asked to {} (dry run: nothing happens).", action.describe());
 			return;
 		}
-		tracing::info!("A client puts the host to sleep.");
+		tracing::info!("A client asked to {}.", action.describe());
 		let result: zbus::Result<()> = async {
 			let connection = system_bus().await?;
 			connection
@@ -299,7 +380,7 @@ pub fn suspend_soon() {
 					Some("org.freedesktop.login1"),
 					"/org/freedesktop/login1",
 					Some("org.freedesktop.login1.Manager"),
-					"Suspend",
+					action.method(),
 					&(false,),
 				)
 				.await?;
@@ -307,7 +388,7 @@ pub fn suspend_soon() {
 		}
 		.await;
 		if let Err(e) = result {
-			tracing::warn!("logind did not suspend the host: {e}");
+			tracing::warn!("logind did not {}: {e}", action.describe());
 		}
 	});
 }
@@ -320,32 +401,33 @@ mod tests {
 
 	#[test]
 	fn a_token_is_spent_once_by_its_own_device() {
-		let power = Power::new(true);
+		let power = Power::new(true, true);
 		let now = Instant::now();
-		let token = power.issue(A, now);
+		let token = power.issue(A, Tokens::Sleep, now);
 		assert_eq!(token.len(), 64);
-		assert!(!power.spend("client-b", &token, now), "another device");
-		assert!(power.spend(A, &token, now));
-		assert!(!power.spend(A, &token, now), "spent");
+		assert!(!power.spend("client-b", Tokens::Sleep, &token, now), "another device");
+		assert!(!power.spend(A, Tokens::RestartShutDown, &token, now), "another kind");
+		assert!(power.spend(A, Tokens::Sleep, &token, now));
+		assert!(!power.spend(A, Tokens::Sleep, &token, now), "spent");
 	}
 
 	#[test]
 	fn a_token_expires() {
-		let power = Power::new(true);
+		let power = Power::new(true, true);
 		let now = Instant::now();
-		let token = power.issue(A, now);
-		assert!(!power.spend(A, &token, now + TOKEN_LIFETIME));
+		let token = power.issue(A, Tokens::Sleep, now);
+		assert!(!power.spend(A, Tokens::Sleep, &token, now + TOKEN_LIFETIME));
 	}
 
 	#[test]
 	fn the_oldest_tokens_go_past_the_limit() {
-		let power = Power::new(true);
+		let power = Power::new(true, true);
 		let now = Instant::now();
-		let first = power.issue(A, now);
+		let first = power.issue(A, Tokens::Sleep, now);
 		for _ in 0..MAX_TOKENS {
-			power.issue(A, now);
+			power.issue(A, Tokens::Sleep, now);
 		}
-		assert!(!power.spend(A, &first, now));
+		assert!(!power.spend(A, Tokens::Sleep, &first, now));
 	}
 
 	#[test]
@@ -376,7 +458,7 @@ mod tests {
 		assert!(document.contains("<SleepAccepted>0</SleepAccepted>"));
 		let busy = Reply {
 			status: 409,
-			message: "Steam (\"download\") keeps this PC awake.".to_string(),
+			message: "Steam (\"download\") keeps this PC on.".to_string(),
 			supported: true,
 			allowed: true,
 			..Reply::default()
@@ -384,15 +466,15 @@ mod tests {
 		let document = busy.document();
 		assert!(!document.contains("SleepToken>"));
 		assert!(document.contains("<SleepAvailable>0</SleepAvailable>"));
-		assert!(document.contains("status_message=\"Steam (&quot;download&quot;) keeps this PC awake.\""));
+		assert!(document.contains("status_message=\"Steam (&quot;download&quot;) keeps this PC on.\""));
 	}
 
 	#[test]
 	fn an_inhibited_suspend_is_supported_and_a_challenge_is_not() {
-		assert!(suspend_answer_supported("yes"));
-		assert!(suspend_answer_supported("inhibited"));
+		assert!(answer_supported("yes"));
+		assert!(answer_supported("inhibited"));
 		for answer in ["challenge", "no", "na"] {
-			assert!(!suspend_answer_supported(answer), "{answer}");
+			assert!(!answer_supported(answer), "{answer}");
 		}
 	}
 
@@ -415,11 +497,12 @@ mod tests {
 			inhibitor("idle", "Firefox", "video", "block"),
 			inhibitor("sleep", "backup", "", "block"),
 		];
-		assert_eq!(blocking(&inhibitors), ["Steam (Downloading)", "backup"]);
+		assert_eq!(blocking(&inhibitors, "sleep"), ["Steam (Downloading)", "backup"]);
+		assert_eq!(blocking(&inhibitors, "shutdown"), ["Steam (Downloading)"]);
 		assert_eq!(busy_reason(false, &[]), None);
 		assert_eq!(
 			busy_reason(false, &["Steam (Downloading)".to_string()]),
-			Some("Steam (Downloading) keeps this PC awake.".to_string())
+			Some("Steam (Downloading) keeps this PC on.".to_string())
 		);
 		assert_eq!(
 			busy_reason(true, &[]),

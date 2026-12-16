@@ -313,6 +313,7 @@ impl Moonshine {
 			client_manager.clone(),
 			session_manager.clone(),
 			config.allow_sleep,
+			config.allow_restart_shutdown,
 			shutdown.clone(),
 		)?;
 
