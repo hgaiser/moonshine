@@ -78,6 +78,15 @@ impl StreamEncoder {
 		}
 	}
 
+	/// Budget each frame from the next one on for `fps_millihz` frames a second, with a buffer of
+	/// one frame. PyroWave keeps its budget: the browser's frames come at the stream's rate.
+	pub fn set_frame_rate(&mut self, fps_millihz: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => encoder.set_frame_rate(fps_millihz, 1000, 1_000_000 / fps_millihz.max(1)),
+			Self::PyroWave(_) => Ok(()),
+		}
+	}
+
 	/// Make the next frame a key frame. PyroWave frames all are.
 	pub fn request_idr(&mut self) {
 		if let Self::Video(encoder) = self {
