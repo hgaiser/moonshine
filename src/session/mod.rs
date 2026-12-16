@@ -492,6 +492,13 @@ impl ResumeState {
 		}
 	}
 
+	/// End the Moonlight client's stream gracefully; the app keeps running.
+	pub(crate) fn end_gamestream_stream(&self) {
+		self.controls
+			.kick_gamestream
+			.store(true, std::sync::atomic::Ordering::Relaxed);
+	}
+
 	/// Why a resuming Moonlight client cannot use the running streams, if it cannot. The encoders
 	/// and packetizers keep the settings they started with, and another client (or a browser)
 	/// may have started them.

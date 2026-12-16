@@ -1070,6 +1070,9 @@ impl Webserver {
 					layout(channels),
 				);
 				tracing::warn!("{message}");
+				self.session_manager
+					.resume_refused(peer_cert_fingerprint.as_deref())
+					.await;
 				return xml_error(400, &message);
 			}
 			let hdr = params
@@ -1083,6 +1086,9 @@ impl Webserver {
 					if hdr { "HDR" } else { "SDR" },
 				);
 				tracing::warn!("{message}");
+				self.session_manager
+					.resume_refused(peer_cert_fingerprint.as_deref())
+					.await;
 				return xml_error(400, &message);
 			}
 		}
@@ -1101,6 +1107,9 @@ impl Webserver {
 			Err(()) => {
 				let message = "Failed to stage resume session keys".to_string();
 				tracing::warn!("{message}");
+				self.session_manager
+					.resume_refused(peer_cert_fingerprint.as_deref())
+					.await;
 				return xml_error(400, &message);
 			},
 		}
