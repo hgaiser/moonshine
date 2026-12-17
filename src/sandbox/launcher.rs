@@ -14,8 +14,9 @@
 //! own, with a private `$XDG_RUNTIME_DIR`, and the init starts a user manager there (see
 //! `user_manager.rs`).
 //!
-//! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
-//! [`STOP_WAIT`].
+//! Stop: SIGTERM to the init, which stops every process in the sandbox, and SIGKILL after the stop
+//! timeout. Moonshine itself sends SIGKILL to the init when the sandbox still runs
+//! [`STOP_MARGIN`] later.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -34,7 +35,7 @@ use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::HostCommands;
 use super::hostdev::Entry;
-use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
+use super::init::{GO_FD, InitSpec, READY_FD};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
@@ -43,9 +44,9 @@ use crate::session::manager::SessionShutdownReason;
 /// Where the init (Moonshine's own binary) is mounted in the sandbox.
 const INIT_PATH: &str = "/run/.moonshine-init";
 
-/// How long Moonshine waits for the sandbox to stop before SIGKILL. Longer than the init's own
-/// budget ([`STOP_TIMEOUT`]), shorter than the session's shutdown timeout.
-const STOP_WAIT: Duration = Duration::from_secs(8);
+/// How much longer than the init's own budget (the stop timeout) Moonshine waits for the sandbox
+/// to stop, before it sends SIGKILL to the init.
+const STOP_MARGIN: Duration = Duration::from_secs(3);
 
 /// How long to wait for bwrap and the device helper to be ready.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,6 +97,8 @@ pub(crate) struct LaunchSpec<'a> {
 pub(crate) struct SandboxedApplication {
 	/// A pidfd of the init. It becomes readable when the init (and so the sandbox) exits.
 	init: OwnedFd,
+	/// How long to wait for the sandbox to stop before SIGKILL.
+	stop_wait: Duration,
 	stopping: Arc<AtomicBool>,
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
@@ -171,6 +174,7 @@ impl SandboxedApplication {
 		let init_spec = InitSpec {
 			command: spec.command.to_vec(),
 			user_manager: user_manager.as_ref().map(|(_, manager)| manager.clone()),
+			stop_timeout: spec.sandbox.stop_timeout(),
 		};
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
@@ -353,6 +357,7 @@ impl SandboxedApplication {
 
 		let application = Self {
 			init,
+			stop_wait: spec.sandbox.stop_timeout() + STOP_MARGIN,
 			stopping,
 			devices,
 			helper: Some(helper),
@@ -389,7 +394,10 @@ impl Drop for SandboxedApplication {
 		self.stopping.store(true, Ordering::SeqCst);
 		if !wait_for_exit(&self.init, Duration::ZERO) {
 			let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::TERM);
-			if !wait_for_exit(&self.init, STOP_WAIT) {
+			// The wait can take as long as the configured stop timeout: on a runtime thread, let the
+			// runtime move its other tasks to another thread meanwhile.
+			let stopped = block_in_place_if_possible(|| wait_for_exit(&self.init, self.stop_wait));
+			if !stopped {
 				tracing::warn!("The sandbox did not stop in time; killing it.");
 				let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::KILL);
 				wait_for_exit(&self.init, Duration::from_secs(2));
@@ -403,6 +411,15 @@ impl Drop for SandboxedApplication {
 		}
 		self.uinput_proxy.take();
 		tracing::info!("Sandbox stopped.");
+	}
+}
+
+/// Run `f` with [`tokio::task::block_in_place`] on a worker thread of a multi-threaded runtime,
+/// and directly anywhere else (`block_in_place` panics on a current-thread runtime).
+fn block_in_place_if_possible<T>(f: impl FnOnce() -> T) -> T {
+	match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+		Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+		_ => f(),
 	}
 }
 
@@ -917,8 +934,6 @@ async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, Owne
 		},
 	}
 }
-
-const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
 
 #[cfg(test)]
 mod tests {
