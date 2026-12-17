@@ -17,6 +17,7 @@ use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::cipher::SessionCiphers;
+use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::control::{InputHandler, KeepAlive};
@@ -59,6 +60,22 @@ pub struct SessionKeyData {
 
 	/// The session ciphers the client picked in its ANNOUNCE: how the streams use the key.
 	pub ciphers: SessionCiphers,
+
+	/// The IDs that tell this client's streams apart on the shared ports.
+	pub ids: ClientIds,
+}
+
+impl SessionKeyData {
+	/// The keys of a client's `/launch` or `/resume`, with new stream IDs.
+	pub(crate) fn new(remote_input_key: Vec<u8>, remote_input_key_id: i64) -> Self {
+		Self {
+			remote_input_key,
+			remote_input_key_id,
+			// The client's ANNOUNCE sets them.
+			ciphers: SessionCiphers::default(),
+			ids: ClientIds::generate(),
+		}
+	}
 }
 
 pub(crate) type SessionKeysReceiver = watch::Receiver<SessionKeyData>;
@@ -73,11 +90,7 @@ pub enum SessionKeys {
 
 impl SessionKeys {
 	pub(crate) fn new(remote_input_key: Vec<u8>, remote_input_key_id: i64) -> Self {
-		Self::Keys(SessionKeyData {
-			remote_input_key,
-			remote_input_key_id,
-			ciphers: SessionCiphers::default(),
-		})
+		Self::Keys(SessionKeyData::new(remote_input_key, remote_input_key_id))
 	}
 
 	pub(crate) fn clone_rx(&self) -> Option<SessionKeysReceiver> {
@@ -475,6 +488,14 @@ impl ResumeState {
 		Ok(())
 	}
 
+	/// The keys of the client that resumes the session, until PLAY applies them.
+	fn pending_keys(&self) -> Option<&SessionKeyData> {
+		match &self.pending {
+			PendingResume::Staged(keys) | PendingResume::Announced(keys) => Some(keys),
+			PendingResume::None => None,
+		}
+	}
+
 	/// The ciphers that the announced client picked, for its keys.
 	fn set_ciphers(&mut self, ciphers: SessionCiphers) {
 		if let PendingResume::Announced(keys) = &mut self.pending {
@@ -594,11 +615,7 @@ mod tests {
 	use crate::session::stream::video::{VideoChromaSampling, VideoDynamicRange};
 
 	fn keys(id: i64) -> SessionKeyData {
-		SessionKeyData {
-			remote_input_key: vec![0x42; 16],
-			remote_input_key_id: id,
-			ciphers: SessionCiphers::default(),
-		}
+		SessionKeyData::new(vec![0x42; 16], id)
 	}
 
 	fn stream_contexts(video_format: VideoFormat) -> (VideoStreamContext, AudioStreamContext) {

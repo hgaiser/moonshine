@@ -549,6 +549,7 @@ mod tests {
 			let keys = SessionKeyData {
 				remote_input_key: vec![3; 16],
 				remote_input_key_id: 9,
+				ids: crate::session::stream::client_ids::ClientIds::generate(),
 				ciphers: SessionCiphers {
 					cipher,
 					audio_aead: true,

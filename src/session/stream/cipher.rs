@@ -296,6 +296,7 @@ mod tests {
 		SessionKeyData {
 			remote_input_key: (7..23).collect(),
 			remote_input_key_id: 77,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
 			ciphers: SessionCiphers::default(),
 		}
 	}
@@ -437,6 +438,7 @@ mod tests {
 		let keys = SessionKeyData {
 			remote_input_key: vec![1; 15],
 			remote_input_key_id: 1,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
 			ciphers: SessionCiphers::default(),
 		};
 		assert!(Aead::session(Cipher::Aes128Gcm, &keys).is_none());

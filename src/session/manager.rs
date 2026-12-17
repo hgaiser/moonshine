@@ -858,6 +858,18 @@ impl SessionManager {
 		Ok(())
 	}
 
+	/// The stream IDs of the client that launched or resumed the session last: of one that resumes
+	/// it now, before its keys are in use.
+	pub(crate) async fn client_ids(&self) -> Option<crate::session::stream::client_ids::ClientIds> {
+		let guard = self.inner.lock().await;
+		if let Some(SessionState::Active(active)) = guard.session.as_ref()
+			&& let Some(keys) = active.resume.pending_keys()
+		{
+			return Some(keys.ids);
+		}
+		guard.keys_tx.as_ref().map(|keys| keys.borrow().ids)
+	}
+
 	/// Store keys from `/resume` until RTSP PLAY activates them.
 	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
 	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {

@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::client_ids::Ping;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 use self::encoder::AudioEncoder;
@@ -676,6 +677,7 @@ impl AudioStream {
 			self.stop.clone(),
 			sink_rx,
 			repeats,
+			keys_rx.clone(),
 		);
 		if let (Some(socket), Some(microphone)) = (self.microphone_socket, handle.microphone.clone()) {
 			microphone_stream::spawn(
@@ -731,6 +733,7 @@ fn spawn_handle_audio_packets(
 	stop: ShutdownManager<SessionShutdownReason>,
 	sink: watch::Receiver<AudioSink>,
 	mut repeats: Option<(Repeater, Arc<AtomicBool>)>,
+	keys_rx: SessionKeysReceiver,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop).await {
@@ -790,9 +793,13 @@ fn spawn_handle_audio_packets(
 						Err(_) => break,
 					};
 
-					if &buf[..len] == b"PING" {
+					let ping = keys_rx.borrow().ids.audio_ping(&buf[..len]);
+					if matches!(ping, Ping::Ours | Ping::Legacy) {
 						tracing::trace!("Received audio stream PING message from {address}.");
 						client_address = Some(address);
+					} else if ping == Ping::Other {
+						// A client from an earlier connection, which still pings: its stream ended.
+						tracing::trace!("Ignoring an audio PING for another client from {address}.");
 					} else {
 						tracing::warn!("Received unknown message on audio stream of length {len}.");
 					}
@@ -899,6 +906,7 @@ mod tests {
 			stop.clone(),
 			watch::channel(AudioSink::GameStream).1,
 			None,
+			watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
