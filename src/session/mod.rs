@@ -12,15 +12,19 @@ use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioHandle;
+use crate::session::stream::audio::AudioPort;
 use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
+use crate::session::stream::control::guests::{GuestLink, GuestLinks};
 use crate::session::stream::control::{InputHandler, KeepAlive};
+use crate::session::stream::video::ClientRole;
 use crate::session::stream::video::StatsSender;
 use crate::session::stream::video::VideoFormat;
+use crate::session::stream::video::VideoPort;
 use crate::session::stream::video::VideoStream;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::VideoStreamHandle;
@@ -351,14 +355,15 @@ impl LaunchedSession {
 		let started_with = (video_ctx.clone(), audio_ctx.clone());
 
 		// Start video stream — gated, returns VideoStreamHandle.
-		let video_handle = video_stream
+		let (video_handle, video_port) = video_stream
 			.start(video_config, video_ctx, keys_rx.clone(), stop.clone())
 			.map_err(|()| tracing::error!("Failed to start video stream"))?;
 
 		// Start audio stream — gated, returns its StartSignal.
-		let (audio_trigger, audio_handle) = audio
-			.start(audio_ctx, keys_rx, video_handle.audio_repeats())
-			.map_err(|()| tracing::error!("Failed to start audio stream"))?;
+		let (audio_trigger, audio_handle, audio_port) =
+			audio
+				.start(audio_ctx, keys_rx, video_handle.audio_repeats())
+				.map_err(|()| tracing::error!("Failed to start audio stream"))?;
 
 		// Clone the start flags for external triggering (e.g. bench binary).
 		let video_start = video_handle.start_signal();
@@ -375,6 +380,7 @@ impl LaunchedSession {
 			input: control_stream.input_handler(),
 			keepalive: KeepAlive::new(),
 			kick_gamestream: Arc::new(AtomicBool::new(false)),
+			guests: GuestLinks::default(),
 		};
 
 		// Start control stream — receives both handles.
@@ -387,6 +393,7 @@ impl LaunchedSession {
 			hdr_metadata_rx,
 			controls.keepalive.clone(),
 			controls.kick_gamestream.clone(),
+			controls.guests.clone(),
 		);
 
 		let sleep_inhibitor = if inhibit_sleep {
@@ -408,6 +415,8 @@ impl LaunchedSession {
 				controls,
 				browser: None,
 				attachment: Arc::new(AtomicU64::new(0)),
+				video_port,
+				audio_port,
 			},
 			video_start,
 			audio_start,
@@ -426,6 +435,8 @@ pub(crate) struct SessionControls {
 	pub keepalive: KeepAlive,
 	/// Set to end the Moonlight client's stream.
 	pub kick_gamestream: Arc<AtomicBool>,
+	/// The guests whose streams run beside the owner's.
+	pub guests: GuestLinks,
 }
 
 /// Active session state — streams are active.
@@ -449,6 +460,10 @@ pub(crate) struct ActiveSession {
 	browser: Option<browser::Attachment>,
 	/// Counts attachments; the client of the current one owns the sinks.
 	attachment: Arc<AtomicU64>,
+	/// Starts guests' video beside the owner's.
+	video_port: VideoPort,
+	/// Starts guests' audio beside the owner's.
+	audio_port: AudioPort,
 }
 
 impl ActiveSession {
@@ -514,6 +529,95 @@ impl ActiveSession {
 		];
 		let differences: Vec<String> = differences.into_iter().flatten().collect();
 		(!differences.is_empty()).then(|| differences.join(", "))
+	}
+
+	/// Whether the owner's device is connected to the control stream.
+	pub(crate) fn owner_connected(&self) -> bool {
+		self.controls.guests.owner_connected()
+	}
+
+	/// Whether a guest can join with these streams, and why not. A guest gets its own encoders on
+	/// the session's capture and sound, so only what those fix has to match: the dynamic range,
+	/// the audio layout and the codec of the sound.
+	pub(crate) fn guest_mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
+		let (running, running_audio) = &self.started_with;
+		let differences = [
+			(running.dynamic_range != video.dynamic_range).then(|| {
+				format!(
+					"dynamic range {:?} (asked: {:?})",
+					running.dynamic_range, video.dynamic_range
+				)
+			}),
+			(running_audio.codec != audio.codec)
+				.then(|| format!("audio codec {} (asked: {})", running_audio.codec, audio.codec)),
+			(running_audio.audio_config.channels != audio.audio_config.channels
+				|| running_audio.audio_config.high_quality != audio.audio_config.high_quality)
+				.then(|| {
+					format!(
+						"audio {:?} (asked: {:?})",
+						running_audio.audio_config.channels, audio.audio_config.channels
+					)
+				}),
+		];
+		let differences: Vec<String> = differences.into_iter().flatten().collect();
+		(!differences.is_empty()).then(|| differences.join(", "))
+	}
+
+	/// Start a guest's encoders and senders beside the owner's. They run until the guest leaves,
+	/// `guest_stop` ends them, or the session ends. They start once the guest's control stream
+	/// asks to.
+	pub(crate) fn start_guest(
+		&self,
+		name: String,
+		keys_rx: SessionKeysReceiver,
+		video: VideoStreamContext,
+		audio: AudioStreamContext,
+		session_stop: &ShutdownManager<SessionShutdownReason>,
+	) -> Result<(), ()> {
+		let guest_stop = ShutdownManager::new();
+		// The guest's streams end with the session, and the session finishes stopping only after
+		// they did: they hold the session's ports and the GPU.
+		let Ok(delay_session) = session_stop.delay_shutdown_token() else {
+			return Err(());
+		};
+		tokio::spawn({
+			let session_stop = session_stop.clone();
+			let guest_stop = guest_stop.clone();
+			async move {
+				tokio::select! {
+					_ = session_stop.wait_shutdown_triggered() => {
+						let _ = guest_stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+					},
+					_ = guest_stop.wait_shutdown_triggered() => {},
+				}
+				guest_stop.wait_shutdown_complete().await;
+				drop(delay_session);
+			}
+		});
+		// The guest gets the capture's size: its encoder starts at the size the owner's stream
+		// started with, and follows the frames from there.
+		let (running, _) = &self.started_with;
+		let video = VideoStreamContext {
+			width: running.width,
+			height: running.height,
+			..video
+		};
+		let video = self
+			.video_port
+			.start_client(video, keys_rx.clone(), guest_stop.clone(), ClientRole::Guest)
+			.map_err(|()| tracing::error!("Failed to start a guest's video"))?;
+		let audio_start = self
+			.audio_port
+			.start_guest(&audio, keys_rx.clone(), guest_stop.clone())
+			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
+		self.controls.guests.add(Arc::new(GuestLink {
+			keys_rx,
+			video,
+			audio_start,
+			stop: guest_stop,
+			name,
+		}));
+		Ok(())
 	}
 
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.

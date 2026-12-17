@@ -16,6 +16,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
+use tee::AudioTee;
 
 use self::encoder::AudioEncoder;
 use self::microphone::Microphone;
@@ -72,6 +73,7 @@ pub(crate) mod pcm;
 mod pulse_server;
 mod record;
 mod redundancy;
+mod tee;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -506,7 +508,7 @@ impl AudioStream {
 		context: AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
 		repeats: Arc<AtomicBool>,
-	) -> Result<(StartSignal, AudioHandle), ()> {
+	) -> Result<(StartSignal, AudioHandle, AudioPort), ()> {
 		log::stream_start(&context);
 
 		// Apply QoS to UDP socket.
@@ -541,7 +543,13 @@ impl AudioStream {
 		let socket = Arc::new(self.udp_socket);
 		let routes = PingRoutes::new(Port::Audio);
 		let address = routes.add(keys_rx.clone(), true);
-		spawn_audio_port(socket.clone(), routes, self.stop.clone());
+		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
+		let port = AudioPort {
+			socket: socket.clone(),
+			routes,
+			tee: AudioTee::default(),
+			owner_context: context.clone(),
+		};
 		spawn_handle_audio_packets(
 			packet_rx,
 			socket,
@@ -572,6 +580,7 @@ impl AudioStream {
 			context.packet_duration_ms,
 			frame_tx,
 			frame_recycle_rx,
+			port.tee.clone(),
 			microphone,
 			self.stop.clone(),
 		)
@@ -593,7 +602,59 @@ impl AudioStream {
 			start.waiter(),
 		)?;
 
-		Ok((start, handle))
+		Ok((start, handle, port))
+	}
+}
+
+/// What a client's audio shares with the session's other clients: the port and the mixed sound.
+#[derive(Clone)]
+pub(crate) struct AudioPort {
+	socket: Arc<UdpSocket>,
+	routes: PingRoutes,
+	tee: AudioTee,
+	/// The owner's stream: the sound comes in its layout and packet duration.
+	owner_context: AudioStreamContext,
+}
+
+impl AudioPort {
+	/// Start a guest's encoder and sender, on the session's sound. A guest gets the owner's layout
+	/// and packet duration, which the PulseAudio server mixes for; its encryption is its own. They
+	/// wait for the returned start signal.
+	pub fn start_guest(
+		&self,
+		context: &AudioStreamContext,
+		keys_rx: SessionKeysReceiver,
+		stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<StartSignal, ()> {
+		let owner = &self.owner_context;
+		let start = StartSignal::new();
+		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(64);
+		let address = self.routes.add(keys_rx.clone(), false);
+		spawn_handle_audio_packets(
+			packet_rx,
+			self.socket.clone(),
+			address,
+			start.waiter(),
+			stop.clone(),
+			watch::channel(AudioSink::GameStream).1,
+			None,
+		);
+		let (frame_rx, frame_recycle_tx) = self.tee.add();
+		AudioEncoder::spawn(
+			SINK_SAMPLE_RATE,
+			owner.packet_duration_ms,
+			owner.codec,
+			&owner.audio_config.stream_config,
+			frame_rx,
+			frame_recycle_tx,
+			keys_rx,
+			context.encrypt_audio,
+			Arc::new(AtomicBool::new(false)),
+			packet_tx,
+			stop,
+			start.waiter(),
+		)?;
+		Ok(start)
 	}
 }
 
@@ -602,6 +663,8 @@ impl AudioStream {
 fn spawn_audio_port(socket: Arc<UdpSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
 	tokio::spawn(async move {
 		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
+		// The session finishes stopping once the port's socket is closed, so the next one can bind it.
+		let _delay_stop = stop.delay_shutdown_token();
 		let mut buf = [0; 1024];
 		while !stop.is_shutdown_triggered() {
 			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {

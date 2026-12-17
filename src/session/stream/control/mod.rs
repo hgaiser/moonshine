@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use crate::session::stream::client_ids::Connect;
+use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
@@ -31,6 +32,7 @@ pub(crate) mod cursor;
 pub(crate) mod display_caps;
 pub(crate) mod extension;
 mod feedback;
+pub(crate) mod guests;
 pub(crate) mod input;
 pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
@@ -440,6 +442,7 @@ impl ControlStream {
 		hdr_metadata_rx: watch::Receiver<HdrModeState>,
 		keepalive: KeepAlive,
 		kick: Arc<AtomicBool>,
+		guest_links: GuestLinks,
 	) {
 		let Self {
 			stop: stop_session_manager,
@@ -459,6 +462,7 @@ impl ControlStream {
 				hdr_metadata_rx,
 				keepalive,
 				kick,
+				guest_links,
 			)
 			.await;
 		});
@@ -522,6 +526,79 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 	buf.extend(payload_len.to_le_bytes());
 	buf.extend(error_code.to_be_bytes());
 	buf
+}
+
+/// What a guest's message did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestEvent {
+	/// The guest started its streams.
+	Started,
+	Other,
+}
+
+/// Handle a message of a guest: the parts that drive its own streams.
+fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
+	let Ok(mut message) = ControlMessage::from_bytes(data) else {
+		return GuestEvent::Other;
+	};
+	let decrypted;
+	if let ControlMessage::Encrypted(sealed) = message {
+		let keys = &*guest.link.keys_rx.borrow();
+		let mut payload = sealed.payload;
+		let opened = Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| {
+			aead.open(
+				&control_nonce(sealed.sequence_number, b'C'),
+				b"",
+				&mut payload,
+				&sealed.tag,
+			)
+		});
+		if !opened {
+			tracing::warn!("Failed to decrypt a control message of guest {}.", guest.link.name);
+			return GuestEvent::Other;
+		}
+		decrypted = payload;
+		message = match ControlMessage::from_bytes(&decrypted) {
+			Ok(message) => message,
+			Err(()) => return GuestEvent::Other,
+		};
+	}
+	guest.last_seen = std::time::Instant::now();
+	let video = &guest.link.video;
+	match message {
+		ControlMessage::RequestIdrFrame => video.request_idr_frame(),
+		ControlMessage::InvalidateReferenceFrames { first, last } => video.invalidate_reference_frames(first, last),
+		ControlMessage::LtrFrameAck { frame } => video.acknowledge_reference_frame(frame),
+		ControlMessage::StartB if !guest.started => {
+			guest.started = true;
+			video.trigger();
+			guest.link.audio_start.trigger();
+			tracing::info!("Guest {} started its streams.", guest.link.name);
+			return GuestEvent::Started;
+		},
+		ControlMessage::InputData(_) => {
+			tracing::trace!("Ignoring input of guest {}.", guest.link.name);
+		},
+		_ => {},
+	}
+	GuestEvent::Other
+}
+
+/// End a guest's streams, and tell its device the stream ended without an error.
+fn end_guest(host: &mut Host, peer_id: tokio_enet::PeerId, guest: ConnectedGuest, reason: SessionShutdownReason) {
+	let key = guest.link.keys_rx.borrow().clone();
+	send_to_peer(
+		host,
+		peer_id,
+		&key,
+		guest.sequence_number,
+		&build_termination_payload(0x80030023),
+		"guest termination",
+	);
+	guest.link.end(reason);
+	if let Some(peer) = host.peer_mut(peer_id) {
+		peer.disconnect_later(0);
+	}
 }
 
 /// Send an encrypted control packet to the connected peer if it exists and is connected.
@@ -619,6 +696,7 @@ async fn run_control_loop(
 	mut hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	keepalive: KeepAlive,
 	kick: Arc<AtomicBool>,
+	guest_links: GuestLinks,
 ) {
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
@@ -659,6 +737,8 @@ async fn run_control_loop(
 	let app_focused = input_handler.compositor().app_focused();
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+	// The guests' peers.
+	let mut guests = ConnectedGuests::new();
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Check if the timeout has passed.
@@ -667,11 +747,23 @@ async fn run_control_loop(
 			break;
 		}
 
+		// A guest that went silent, or whose streams stopped, leaves.
+		for peer_id in guests::silent(&guests, timeout) {
+			if let Some(guest) = guests.remove(&peer_id) {
+				tracing::info!(
+					"Guest {} left: no word for {stream_timeout} seconds, or its streams stopped.",
+					guest.link.name
+				);
+				end_guest(&mut host, peer_id, guest, SessionShutdownReason::GuestLeft);
+			}
+		}
+
 		// A browser took over: end the Moonlight client's stream, as a server shutdown would.
 		if kick.swap(false, Ordering::Relaxed)
 			&& let Some(peer_id) = connected_peer.take()
 		{
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
+			guest_links.set_owner_connected(false);
 			// The cursor and the frame timing go back to the session, for the browser.
 			extensions.client_left();
 			let key = context.keys_rx.borrow().clone();
@@ -793,17 +885,36 @@ async fn run_control_loop(
 					ids.connect_data
 				);
 				match ids.connect(data) {
-					Connect::Ours | Connect::Legacy => connected_peer = Some(peer_id),
-					Connect::Other => {
-						// A client from an earlier connection: the session is another client's now.
-						tracing::info!("Refusing a control connection for another client.");
+					Connect::Legacy if connected_peer.is_some() && !guests.is_empty() => {
+						// A client without IDs beside a guest: it cannot be told from a guest, so it
+						// does not replace the owner.
+						tracing::info!("Refusing a control connection without IDs while a guest streams.");
 						host.disconnect_now(peer_id, 0);
+					},
+					Connect::Ours | Connect::Legacy => {
+						connected_peer = Some(peer_id);
+						guest_links.set_owner_connected(true);
+					},
+					Connect::Other => match guest_links.find(data) {
+						Some(link) => {
+							tracing::info!("Guest {} connected to the control stream.", link.name);
+							guests.insert(peer_id, ConnectedGuest::new(link));
+						},
+						None => {
+							// A client from an earlier connection: the session is another client's now.
+							tracing::info!("Refusing a control connection for another client.");
+							host.disconnect_now(peer_id, 0);
+						},
 					},
 				}
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
-				if connected_peer == Some(peer_id) {
+				if let Some(guest) = guests.remove(&peer_id) {
+					tracing::info!("Guest {} disconnected.", guest.link.name);
+					guest.link.end(SessionShutdownReason::GuestLeft);
+				} else if connected_peer == Some(peer_id) {
 					connected_peer = None;
+					guest_links.set_owner_connected(false);
 					extensions.client_left();
 				}
 			},
@@ -833,7 +944,26 @@ async fn run_control_loop(
 					None => {},
 				}
 			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
+			Ok(Some(Event::Receive {
+				peer_id, ref packet, ..
+			})) => {
+				if let Some(guest) = guests.get_mut(&peer_id) {
+					if guest_message(guest, packet.data()) == GuestEvent::Started && context.hdr {
+						// The guest's stream has the session's HDR mode.
+						let state = hdr_metadata_rx.borrow().clone();
+						let key = guest.link.keys_rx.borrow().clone();
+						send_hdr_state(
+							&mut host,
+							peer_id,
+							&state,
+							extensions.hdr_fallback(),
+							&key,
+							&mut guest.sequence_number,
+							"guest initial",
+						);
+					}
+					continue;
+				}
 				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
 					Ok(control_message) => control_message,
 					Err(()) => break,
@@ -992,6 +1122,10 @@ async fn run_control_loop(
 			"termination",
 		);
 	}
+	for (peer_id, guest) in guests.drain() {
+		end_guest(&mut host, peer_id, guest, SessionShutdownReason::ManagerShutdown);
+	}
+	guest_links.end_all(SessionShutdownReason::ManagerShutdown);
 	let _ = host.flush().await;
 
 	// Explicitly drop the ENet host before the delay shutdown token

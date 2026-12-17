@@ -777,14 +777,15 @@ impl VideoStream {
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
+	/// Start the owner's video: the port that reads every client's PINGs, and the owner's encoder
+	/// and sender. The port starts guests' video later.
 	pub fn start(
 		self,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<VideoStreamHandle, ()> {
+	) -> Result<(VideoStreamHandle, VideoPort), ()> {
 		let Self {
 			socket,
 			frames,
@@ -797,6 +798,77 @@ impl VideoStream {
 		if context.qos {
 			let _ = socket.set_tos_v4(160);
 		}
+
+		// The port gives each client's PINGs to its sender.
+		let routes = PingRoutes::new(Port::Video);
+		spawn_video_port(socket.clone(), routes.clone(), stop.clone());
+
+		let port = VideoPort {
+			socket,
+			routes,
+			frames,
+			gpu,
+			config,
+		};
+		let handle = port.start_client(
+			context,
+			keys_rx,
+			stop,
+			ClientRole::Owner {
+				hdr_metadata_tx,
+				stats_tx,
+			},
+		)?;
+		Ok((handle, port))
+	}
+}
+
+/// What a client's video shares with the session's other clients: the port, the capture and the
+/// GPU.
+#[derive(Clone)]
+pub(crate) struct VideoPort {
+	socket: Arc<UdpGsoSocket>,
+	routes: PingRoutes,
+	frames: FrameHub,
+	gpu: GpuContext,
+	config: VideoStreamConfig,
+}
+
+/// Whose video a client's encoder makes.
+pub(crate) enum ClientRole {
+	/// The owner's: the HDR mode and the statistics of the session follow its stream.
+	Owner {
+		hdr_metadata_tx: watch::Sender<HdrModeState>,
+		stats_tx: StatsSender,
+	},
+	/// A guest's, beside the owner's.
+	Guest,
+}
+
+impl VideoPort {
+	/// Start a client's encoder and sender, on the session's capture. They wait for the start
+	/// signal of the returned handle.
+	pub fn start_client(
+		&self,
+		context: VideoStreamContext,
+		keys_rx: SessionKeysReceiver,
+		stop: ShutdownManager<SessionShutdownReason>,
+		role: ClientRole,
+	) -> Result<VideoStreamHandle, ()> {
+		let config = self.config.clone();
+		let socket = self.socket.clone();
+		let owner = matches!(role, ClientRole::Owner { .. });
+		let (hdr_metadata_tx, stats_tx) = match role {
+			ClientRole::Owner {
+				hdr_metadata_tx,
+				stats_tx,
+			} => (hdr_metadata_tx, stats_tx),
+			// A guest's HDR mode and statistics are its own; nothing reads them yet.
+			ClientRole::Guest => (
+				watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr)).0,
+				StatsSender::new(1),
+			),
+		};
 
 		// Room for a keyframe burst, which is several times the average frame,
 		// unless configured otherwise.
@@ -850,10 +922,7 @@ impl VideoStream {
 			audio_repeat_bps: context.audio_repeat_bps,
 		};
 
-		// The port gives each client's PINGs to its sender.
-		let routes = PingRoutes::new(Port::Video);
-		let address = routes.add(keys_rx.clone(), true);
-		spawn_video_port(socket.clone(), routes, stop.clone());
+		let address = self.routes.add(keys_rx.clone(), owner);
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -871,8 +940,8 @@ impl VideoStream {
 
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
-			frames,
-			gpu,
+			self.frames.clone(),
+			self.gpu.clone(),
 			config,
 			context,
 			keys_rx,
@@ -910,6 +979,8 @@ impl VideoStream {
 fn spawn_video_port(socket: Arc<UdpGsoSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
 	tokio::spawn(async move {
 		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
+		// The session finishes stopping once the port's socket is closed, so the next one can bind it.
+		let _delay_stop = stop.delay_shutdown_token();
 		let mut buf = [0; 1024];
 		while !stop.is_shutdown_triggered() {
 			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {
