@@ -9,6 +9,7 @@ pub mod audio;
 pub mod cipher;
 pub mod client_ids;
 pub mod control;
+pub(crate) mod ping_routes;
 mod start;
 pub mod video;
 

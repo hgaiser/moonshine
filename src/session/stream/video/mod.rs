@@ -10,7 +10,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::client_ids::Ping;
+use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
 use frame_hub::FrameHub;
 
@@ -740,7 +740,7 @@ impl VideoStreamHandle {
 }
 
 pub(crate) struct VideoStream {
-	socket: UdpGsoSocket,
+	socket: Arc<UdpGsoSocket>,
 	frames: FrameHub,
 	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -769,7 +769,7 @@ impl VideoStream {
 		);
 
 		Ok(Self {
-			socket,
+			socket: Arc::new(socket),
 			frames: FrameHub::new(frames),
 			gpu,
 			hdr_metadata_tx,
@@ -850,10 +850,16 @@ impl VideoStream {
 			audio_repeat_bps: context.audio_repeat_bps,
 		};
 
+		// The port gives each client's PINGs to its sender.
+		let routes = PingRoutes::new(Port::Video);
+		let address = routes.add(keys_rx.clone(), true);
+		spawn_video_port(socket.clone(), routes, stop.clone());
+
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
 			socket,
+			address,
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
@@ -861,7 +867,6 @@ impl VideoStream {
 			sink_rx.clone(),
 			send_log.clone(),
 			context.encrypt_video,
-			keys_rx.clone(),
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -901,10 +906,36 @@ impl VideoStream {
 	}
 }
 
+/// Read the PINGs on the video port and give each to its client's sender.
+fn spawn_video_port(socket: Arc<UdpGsoSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
+	tokio::spawn(async move {
+		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
+		let mut buf = [0; 1024];
+		while !stop.is_shutdown_triggered() {
+			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {
+				Ok(Ok(message)) => message,
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to receive message: {e}");
+					break;
+				},
+				Err(_) => break,
+			};
+			match routes.route(&buf[..len], address) {
+				Routed::Client => {},
+				// A client from an earlier connection, which still pings: its stream ended.
+				Routed::Stale => tracing::trace!("Ignoring a video PING for another client from {address}."),
+				Routed::Unknown => tracing::warn!("Received unknown message on video stream of length {len}."),
+			}
+		}
+		tracing::debug!("Video port stopped.");
+	});
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
-	socket: UdpGsoSocket,
+	socket: Arc<UdpGsoSocket>,
+	mut address: ClientAddress,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
@@ -912,15 +943,14 @@ fn spawn_handle_video_packets(
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
 	encrypted: bool,
-	keys_rx: SessionKeysReceiver,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
 			return;
 		}
 
-		let mut buf = [0; 1024];
-		let mut client_address = None;
+		// A PING may have come before the start.
+		let mut client_address = address.current();
 		// Epoch of the last reset fired; batches packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
 		// Rate-limits the GSO-fallback warning.
@@ -1018,32 +1048,18 @@ fn spawn_handle_video_packets(
 					}
 				},
 
-				message = stop_session_manager.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
+				ping = address.next_ping() => {
+					let Some(ping_address) = ping else {
+						break;
 					};
+					tracing::trace!("Received video stream PING message from {ping_address}.");
+					client_address = Some(ping_address);
 
-					let ping = keys_rx.borrow().ids.video_ping(&buf[..len]);
-					if matches!(ping, Ping::Ours | Ping::Legacy) {
-						tracing::trace!("Received video stream PING message from {address}.");
-						client_address = Some(address);
-
-						// Fire a resume's reset now that frames reach the client's current address.
-						if resume_pending.swap(false, Ordering::Relaxed) {
-							tracing::info!("Resumed client address is {address}, resetting video stream.");
-							reset_epoch += 1;
-							let _ = reset_tx.send(reset_epoch);
-						}
-					} else if ping == Ping::Other {
-						// A client from an earlier connection, which still pings: its stream ended.
-						tracing::trace!("Ignoring a video PING for another client from {address}.");
-					} else {
-						tracing::warn!("Received unknown message on video stream of length {len}.");
+					// Fire a resume's reset now that frames reach the client's current address.
+					if resume_pending.swap(false, Ordering::Relaxed) {
+						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
+						reset_epoch += 1;
+						let _ = reset_tx.send(reset_epoch);
 					}
 				},
 			}
@@ -1070,7 +1086,8 @@ mod tests {
 		let stop = ShutdownManager::new();
 		spawn_handle_video_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
@@ -1078,7 +1095,6 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
-			test_keys(),
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1099,7 +1115,8 @@ mod tests {
 		// Until started, the sender doesn't drain the channel, like a stalled socket.
 		spawn_handle_video_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
@@ -1107,7 +1124,6 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
-			test_keys(),
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
