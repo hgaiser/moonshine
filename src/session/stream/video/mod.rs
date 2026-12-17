@@ -10,6 +10,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::client_ids::Ping;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 pub(crate) mod client_fec;
@@ -858,6 +859,7 @@ impl VideoStream {
 			sink_rx.clone(),
 			send_log.clone(),
 			context.encrypt_video,
+			keys_rx.clone(),
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -908,6 +910,7 @@ fn spawn_handle_video_packets(
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
 	encrypted: bool,
+	keys_rx: SessionKeysReceiver,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1023,7 +1026,8 @@ fn spawn_handle_video_packets(
 						Err(_) => break,
 					};
 
-					if &buf[..len] == b"PING" {
+					let ping = keys_rx.borrow().ids.video_ping(&buf[..len]);
+					if matches!(ping, Ping::Ours | Ping::Legacy) {
 						tracing::trace!("Received video stream PING message from {address}.");
 						client_address = Some(address);
 
@@ -1033,6 +1037,9 @@ fn spawn_handle_video_packets(
 							reset_epoch += 1;
 							let _ = reset_tx.send(reset_epoch);
 						}
+					} else if ping == Ping::Other {
+						// A client from an earlier connection, which still pings: its stream ended.
+						tracing::trace!("Ignoring a video PING for another client from {address}.");
 					} else {
 						tracing::warn!("Received unknown message on video stream of length {len}.");
 					}
@@ -1047,6 +1054,10 @@ fn spawn_handle_video_packets(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn test_keys() -> SessionKeysReceiver {
+		watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1
+	}
 
 	#[tokio::test]
 	async fn shutdown_before_start_releases_packet_handler() {
@@ -1065,6 +1076,7 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
+			test_keys(),
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1093,6 +1105,7 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
+			test_keys(),
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

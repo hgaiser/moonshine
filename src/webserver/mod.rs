@@ -1093,12 +1093,7 @@ impl Webserver {
 
 		match self
 			.session_manager
-			.update_keys(SessionKeyData {
-				remote_input_key,
-				remote_input_key_id,
-				// The reconnecting client's ANNOUNCE sets them.
-				ciphers: Default::default(),
-			})
+			.update_keys(SessionKeyData::new(remote_input_key, remote_input_key_id))
 			.await
 		{
 			Ok(()) => {},

@@ -22,6 +22,7 @@ use crate::session::stream::audio::microphone_stream;
 use crate::session::stream::audio::pcm;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 use crate::session::stream::cipher::{self, Cipher, SessionCiphers};
+use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoDynamicRange;
@@ -29,6 +30,11 @@ use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::video_bitrate_within;
+
+/// The SETUP answer's header with the payload of the client's video or audio PINGs.
+const PING_PAYLOAD_HEADER: &str = "X-SS-Ping-Payload";
+/// The SETUP answer's header with the data of the client's ENet connect.
+const CONNECT_DATA_HEADER: &str = "X-SS-Connect-Data";
 
 /// Upper bound for one RTSP request (headers and SDP payload), including partial reads.
 const MAX_RTSP_REQUEST_BYTES: usize = 64 * 1024;
@@ -258,7 +264,14 @@ impl RtspServer {
 			.build(Vec::new())
 	}
 
-	fn handle_setup_request(&self, request: &rtsp_types::Request<Vec<u8>>, cseq: i32) -> rtsp_types::Response<Vec<u8>> {
+	/// Answer a SETUP. `ids` are the stream IDs of the client that launched or resumed last: the
+	/// client puts them in its PINGs and its connect, so its streams are told apart from others.
+	fn handle_setup_request(
+		&self,
+		request: &rtsp_types::Request<Vec<u8>>,
+		cseq: i32,
+		ids: Option<ClientIds>,
+	) -> rtsp_types::Response<Vec<u8>> {
 		let transports = match request.typed_header::<rtsp_types::headers::Transports>() {
 			Ok(transports) => transports,
 			Err(e) => {
@@ -332,11 +345,22 @@ impl RtspServer {
 
 					tracing::debug!("Responding with server_port={port} for stream '{stream_id}'.");
 
-					return rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
+					let mut response = rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 						.header(headers::CSEQ, cseq.to_string())
 						.header(headers::SESSION, "MoonshineSession;timeout = 90".to_string())
-						.header(headers::TRANSPORT, format!("server_port={port}"))
-						.build(Vec::new());
+						.header(headers::TRANSPORT, format!("server_port={port}"));
+					if let Some(ids) = ids {
+						let (name, value) = match stream_id {
+							"video" => (PING_PAYLOAD_HEADER, ids.video_ping_header()),
+							"audio" => (PING_PAYLOAD_HEADER, ids.audio_ping_header()),
+							_ => (CONNECT_DATA_HEADER, ids.connect_data.to_string()),
+						};
+						response = response.header(
+							rtsp_types::HeaderName::from_static_str(name).expect("a valid header name"),
+							value,
+						);
+					}
+					return response.build(Vec::new());
 				},
 				t => {
 					tracing::warn!("Received request for unsupported transport: {:?}", t);
@@ -785,7 +809,10 @@ impl RtspServer {
 					Method::Announce => self.handle_announce_request(request, cseq).await,
 					Method::Describe => self.handle_describe_request(request, cseq).await,
 					Method::Options => self.handle_options_request(request, cseq),
-					Method::Setup => self.handle_setup_request(request, cseq),
+					Method::Setup => {
+						let ids = self.session_manager.client_ids().await;
+						self.handle_setup_request(request, cseq, ids)
+					},
 					Method::Play => self.handle_play_request(request, cseq).await,
 					method => {
 						tracing::warn!("Received request with unsupported method {:?}", method);

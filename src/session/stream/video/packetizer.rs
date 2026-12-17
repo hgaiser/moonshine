@@ -627,6 +627,7 @@ mod tests {
 		let (_, keys) = tokio::sync::watch::channel(crate::session::SessionKeyData {
 			remote_input_key: vec![0x42; 16],
 			remote_input_key_id: 1,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
 			ciphers: Default::default(),
 		});
 		Packetizer::new(false, keys)

@@ -9,6 +9,8 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
+use crate::session::stream::client_ids::Connect;
+
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
@@ -784,8 +786,20 @@ async fn run_control_loop(
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
-			Ok(Some(Event::Connect { peer_id, .. })) => {
-				connected_peer = Some(peer_id);
+			Ok(Some(Event::Connect { peer_id, data })) => {
+				let ids = context.keys_rx.borrow().ids;
+				tracing::debug!(
+					"Control connect with data {data} (this client's: {}).",
+					ids.connect_data
+				);
+				match ids.connect(data) {
+					Connect::Ours | Connect::Legacy => connected_peer = Some(peer_id),
+					Connect::Other => {
+						// A client from an earlier connection: the session is another client's now.
+						tracing::info!("Refusing a control connection for another client.");
+						host.disconnect_now(peer_id, 0);
+					},
+				}
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				if connected_peer == Some(peer_id) {

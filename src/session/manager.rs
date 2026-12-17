@@ -829,6 +829,12 @@ impl SessionManager {
 		Ok(())
 	}
 
+	/// The stream IDs of the client that launched or resumed the session last.
+	pub(crate) async fn client_ids(&self) -> Option<crate::session::stream::client_ids::ClientIds> {
+		let guard = self.inner.lock().await;
+		guard.keys_tx.as_ref().map(|keys| keys.borrow().ids)
+	}
+
 	/// Update the session keys for the active session.
 	pub(crate) async fn update_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
 		let guard = self.inner.lock().await;
