@@ -213,6 +213,7 @@ impl SandboxedApplication {
 				.map(|(_, manager)| private_runtime(manager, &spec)),
 			x11_sockets: x11_sockets(),
 			x11_locks: x11_locks(),
+			hidden: hidden_paths(&spec.sandbox.hide),
 		};
 		let mut args = bwrap_args(&plan);
 		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -448,6 +449,18 @@ pub(super) struct MountPlan {
 	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
 	/// the host's `/tmp`.
 	pub x11_locks: Vec<PathBuf>,
+	/// The paths of the `hide` setting, mounted over last.
+	pub hidden: Vec<Hidden>,
+}
+
+/// A path of the host that the sandbox hides.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Hidden {
+	/// A folder, covered by an empty tmpfs.
+	Folder(PathBuf),
+	/// Anything else, covered by `/dev/null`. bwrap's `--ro-bind` mounts it `nodev`, so opening the
+	/// file fails with `EACCES`.
+	File(PathBuf),
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
@@ -541,6 +554,13 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			push(&[&"--ro-bind", lock, lock]);
 		}
 	}
+	// Last, so that no later mount shows a hidden path again.
+	for hidden in &plan.hidden {
+		match hidden {
+			Hidden::Folder(path) => push(&[&"--tmpfs", path]),
+			Hidden::File(path) => push(&[&"--ro-bind", &"/dev/null", path]),
+		}
+	}
 	push(&[
 		&"--ro-bind-data",
 		&MANAGER_FD.to_string(),
@@ -618,6 +638,36 @@ fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateR
 		binds,
 		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
 	}
+}
+
+/// The paths of the `hide` setting that exist, with `~` and variables expanded and symbolic links
+/// resolved (a mount on a link would cover its target anyway, and the link must lead to the cover).
+fn hidden_paths(configured: &[PathBuf]) -> Vec<Hidden> {
+	let mut hidden = Vec::new();
+	for path in configured {
+		let text = path.to_string_lossy();
+		let expanded = match shellexpand::full(&text) {
+			Ok(expanded) => PathBuf::from(expanded.as_ref()),
+			Err(e) => {
+				tracing::warn!("Cannot expand the hidden path {text:?}, so the sandbox does not hide it: {e}");
+				continue;
+			},
+		};
+		if !expanded.is_absolute() {
+			tracing::warn!("The hidden path {text:?} is not absolute, so the sandbox does not hide it.");
+			continue;
+		}
+		let Ok(resolved) = expanded.canonicalize() else {
+			tracing::debug!("The hidden path {} does not exist.", expanded.display());
+			continue;
+		};
+		hidden.push(if resolved.is_dir() {
+			Hidden::Folder(resolved)
+		} else {
+			Hidden::File(resolved)
+		});
+	}
+	hidden
 }
 
 /// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
@@ -964,6 +1014,55 @@ mod tests {
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("--dev") < pos("/dev/dri"));
 		assert!(pos("--tmpfs") < pos("/run/user"));
+	}
+
+	#[test]
+	fn hidden_paths_are_covered_after_every_other_mount() {
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			run_entries: vec![("/run/user".into(), None)],
+			hidden: vec![
+				Hidden::Folder("/run/user/1000/secrets".into()),
+				Hidden::File("/home/alice/.config/moonshine/key.pem".into()),
+			],
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(has(&a, &["--tmpfs", "/run/user/1000/secrets"]));
+		assert!(has(
+			&a,
+			&["--ro-bind", "/dev/null", "/home/alice/.config/moonshine/key.pem"]
+		));
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("/run/user") < pos("/run/user/1000/secrets"));
+		assert!(pos("/run/user/1000/secrets") < pos(INIT_PATH));
+	}
+
+	#[test]
+	fn hidden_paths_that_exist_are_resolved() {
+		let dir = tempfile::tempdir().unwrap();
+		let folder = dir.path().join("folder");
+		let file = dir.path().join("key.pem");
+		let link = dir.path().join("link");
+		std::fs::create_dir(&folder).unwrap();
+		std::fs::write(&file, "secret").unwrap();
+		std::os::unix::fs::symlink(&folder, &link).unwrap();
+		let hidden = hidden_paths(&[
+			folder.clone(),
+			file.clone(),
+			link,
+			dir.path().join("missing"),
+			"relative/path".into(),
+		]);
+		let folder = folder.canonicalize().unwrap();
+		assert_eq!(
+			hidden,
+			vec![
+				Hidden::Folder(folder.clone()),
+				Hidden::File(file.canonicalize().unwrap()),
+				Hidden::Folder(folder),
+			]
+		);
 	}
 
 	#[test]

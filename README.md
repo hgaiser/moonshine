@@ -228,6 +228,13 @@ More device nodes for the applications, if the sandbox hides them:
 devices = ["/dev/uhid"]
 ```
 
+Files and folders that the applications must not see, such as Moonshine's private key and the list of paired clients. In the sandbox, a folder is empty and a file cannot be opened:
+
+```toml
+[sandbox]
+hide = ["~/.config/moonshine", "~/.local/share/moonshine/state.toml"]
+```
+
 Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
 See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
