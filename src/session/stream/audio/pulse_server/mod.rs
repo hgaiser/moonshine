@@ -13,6 +13,7 @@ use pulseaudio::protocol::{self as pulse};
 use super::buffer::PlaybackBuffer;
 use super::microphone::{MICROPHONE_RATE, Microphone};
 use super::record::RecordBuffer;
+use super::tee::AudioTee;
 use super::{AudioChannels, SINK_SAMPLE_RATE, SinkSpec, log};
 use crate::session::manager::SessionShutdownReason;
 
@@ -254,6 +255,8 @@ pub(crate) struct PulseServer {
 	clock: mio_timerfd::TimerFd,
 
 	frame_tx: crossbeam_channel::Sender<AudioFrame>,
+	/// Copies each frame to the guests' encoders.
+	tee: AudioTee,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
 
@@ -290,12 +293,14 @@ fn pop_missing(missing: &mut i64, requested: &mut usize, min_req: usize, in_preb
 }
 
 impl PulseServer {
+	#[allow(clippy::too_many_arguments)]
 	pub fn spawn(
 		listener: std::os::unix::net::UnixListener,
 		sink_channels: AudioChannels,
 		packet_duration_ms: u32,
 		frame_tx: crossbeam_channel::Sender<AudioFrame>,
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
+		tee: AudioTee,
 		microphone: Option<Microphone>,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<(), Error> {
@@ -370,6 +375,7 @@ impl PulseServer {
 			poll,
 			clock,
 			frame_tx,
+			tee,
 			frame_recycle_rx,
 			spare_frame: None,
 			clients: BTreeMap::new(),
@@ -805,6 +811,8 @@ impl PulseServer {
 		}
 
 		frame.capture_ts_ms = capture_ts;
+		// The guests' encoders get a copy first; the owner's gets the frame itself.
+		self.tee.copy(&frame);
 		match self.frame_tx.try_send(frame) {
 			Ok(()) => {},
 			Err(crossbeam_channel::TrySendError::Full(frame)) => {
@@ -886,6 +894,7 @@ mod tests {
 			10,
 			frame_tx,
 			frame_recycle_rx,
+			Default::default(),
 			Some(microphone),
 			stop.clone(),
 		)

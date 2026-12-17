@@ -1093,11 +1093,17 @@ impl Webserver {
 			}
 		}
 
-		match self
+		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
+		// Another device than the owner's, while the owner's streams: it streams beside it.
+		if self
 			.session_manager
-			.stage_resume_keys(SessionKeyData::new(remote_input_key, remote_input_key_id))
+			.join_as_guest(peer_cert_fingerprint.as_deref(), &keys)
 			.await
 		{
+			return resume_response(local_address, self.rtsp_port);
+		}
+
+		match self.session_manager.stage_resume_keys(keys).await {
 			Ok(()) => {},
 			Err(()) => {
 				let message = "Failed to stage resume session keys".to_string();
@@ -1113,23 +1119,7 @@ impl Webserver {
 			.set_session_client(peer_cert_fingerprint, permissions)
 			.await;
 
-		let mut response = "<root status_code=\"200\">".to_string();
-		if let Some(addr) = local_address {
-			response += &format!(
-				"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
-				rtsp_host(addr.ip()),
-				self.rtsp_port
-			);
-		}
-		response += "<resume>1</resume>";
-		response += "</root>";
-
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-
-		response
+		resume_response(local_address, self.rtsp_port)
 	}
 
 	async fn cancel(&self) -> Response<Full<Bytes>> {
@@ -1349,6 +1339,26 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 		},
 		IpAddr::V4(_) => addr,
 	}
+}
+
+/// The answer to a `/resume`: where the client's RTSP handshake goes.
+fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16) -> Response<Full<Bytes>> {
+	let mut response = "<root status_code=\"200\">".to_string();
+	if let Some(addr) = local_address {
+		response += &format!(
+			"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
+			rtsp_host(addr.ip()),
+			rtsp_port
+		);
+	}
+	response += "<resume>1</resume>";
+	response += "</root>";
+
+	let mut response = Response::new(Full::new(Bytes::from(response)));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+	response
 }
 
 /// Format an IP address for use as the host part of an RTSP URL. IPv6 addresses

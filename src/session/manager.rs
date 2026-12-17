@@ -63,6 +63,29 @@ impl StreamMove {
 }
 
 /// A snapshot of the current session.
+/// A device that joins the running game beside the owner's, between its `/resume` and its PLAY.
+struct PendingGuest {
+	/// The device's certificate fingerprint.
+	fingerprint: Option<String>,
+	keys_tx: SessionKeysSender,
+	/// What the device asked for in its ANNOUNCE.
+	contexts: Option<(VideoStreamContext, AudioStreamContext)>,
+	/// A handshake that takes longer than [`GUEST_HANDSHAKE`] is given up.
+	since: std::time::Instant,
+}
+
+/// How long a joining device has for its RTSP handshake.
+const GUEST_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl PendingGuest {
+	fn name(&self) -> String {
+		match &self.fingerprint {
+			Some(fingerprint) => fingerprint.chars().take(8).collect(),
+			None => "without a certificate".to_string(),
+		}
+	}
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionStatus {
 	pub phase: SessionPhase,
@@ -125,6 +148,8 @@ pub enum SessionShutdownReason {
 	InputHandlerStopped,
 	/// Compositor stopped unexpectedly.
 	CompositorStopped,
+	/// A guest's device left; this ends only the guest's streams.
+	GuestLeft,
 }
 
 struct SessionManagerInner {
@@ -190,6 +215,9 @@ struct SessionManagerInner {
 	/// The last move of the stream to another device in this session (Continue here).
 	moved: Option<StreamMove>,
 
+	/// A device that resumed while the owner's device streams, until its RTSP handshake ends.
+	pending_guest: Option<PendingGuest>,
+
 	/// The inputs the session's client may send ([`crate::clients::Permissions`] bits). Every
 	/// session's input handler shares it, so a resume by another device applies its own.
 	input_permissions: Arc<AtomicU32>,
@@ -212,6 +240,19 @@ struct SessionManagerInner {
 }
 
 impl SessionManagerInner {
+	/// The joining guest, while its handshake has time left.
+	fn pending_guest(&mut self) -> Option<&PendingGuest> {
+		if self
+			.pending_guest
+			.as_ref()
+			.is_some_and(|guest| guest.since.elapsed() >= GUEST_HANDSHAKE)
+		{
+			tracing::info!("A joining guest's handshake took too long.");
+			self.pending_guest = None;
+		}
+		self.pending_guest.as_ref()
+	}
+
 	/// Forget the session. Returns the session itself: dropping it stops the application, which
 	/// can take as long as the sandbox's stop timeout, so drop it after the lock is released.
 	#[must_use = "dropping the session can block; drop it after releasing the lock"]
@@ -227,6 +268,7 @@ impl SessionManagerInner {
 		self.audio_start = None;
 		self.session_client = None;
 		self.moved = None;
+		self.pending_guest = None;
 		self.session_started = None;
 		self.stop = ShutdownManager::new();
 		session
@@ -304,6 +346,7 @@ impl SessionManager {
 			audio_start: None,
 			session_client: None,
 			moved: None,
+			pending_guest: None,
 			input_permissions: Arc::new(AtomicU32::new(Permissions::SESSION)),
 			session_started: None,
 			shutdown: shutdown.clone(),
@@ -371,6 +414,25 @@ impl SessionManager {
 			Some(SessionState::Initialized(_)) => {
 				tracing::warn!("SetStreamContext rejected: session not yet launched (Initialized state)");
 				Err(())
+			},
+			Some(SessionState::Active(active))
+				if guard
+					.pending_guest
+					.as_ref()
+					.is_some_and(|guest| guest.since.elapsed() < GUEST_HANDSHAKE) =>
+			{
+				if let Some(mismatch) = active.guest_mismatch(&video_stream_context, &audio_stream_context) {
+					tracing::warn!(
+						"A guest cannot join: the running stream differs from what it asks for: {mismatch}."
+					);
+					guard.pending_guest = None;
+					return Err(());
+				}
+				let guest = guard.pending_guest.as_mut().expect("checked above");
+				guest.keys_tx.send_modify(|keys| keys.ciphers = ciphers);
+				guest.contexts = Some((video_stream_context, audio_stream_context));
+				tracing::debug!("Stream contexts of guest {} received via RTSP ANNOUNCE.", guest.name());
+				Ok(())
 			},
 			Some(SessionState::Active(active)) => {
 				// Client is resuming an already-running session (reconnect). The video,
@@ -615,6 +677,22 @@ impl SessionManager {
 					tracing::warn!("StartSession rejected: session not yet launched");
 					return Err(());
 				},
+				Some(SessionState::Active(active)) if guard.pending_guest.is_some() => {
+					let guest = guard.pending_guest.take().expect("checked above");
+					let name = guest.name();
+					let result = match guest.contexts {
+						Some((video, audio)) if guest.since.elapsed() < GUEST_HANDSHAKE => {
+							let stop = guard.stop.clone();
+							active.start_guest(name, guest.keys_tx.subscribe(), video, audio, &stop)
+						},
+						_ => {
+							tracing::warn!("Guest {name} sent PLAY without a timely ANNOUNCE.");
+							Err(())
+						},
+					};
+					guard.session = Some(SessionState::Active(active));
+					return result;
+				},
 				Some(SessionState::Active(mut active)) => {
 					let result = if let Some(keys_tx) = guard.keys_tx.as_ref() {
 						if let Some(keys) = active.resume.take_announced() {
@@ -858,10 +936,13 @@ impl SessionManager {
 		Ok(())
 	}
 
-	/// The stream IDs of the client that launched or resumed the session last: of one that resumes
-	/// it now, before its keys are in use.
+	/// The stream IDs of the client whose RTSP handshake runs: a joining guest's, or else those of
+	/// the client that launched or resumed the session last, also of one that resumes it now.
 	pub(crate) async fn client_ids(&self) -> Option<crate::session::stream::client_ids::ClientIds> {
-		let guard = self.inner.lock().await;
+		let mut guard = self.inner.lock().await;
+		if let Some(guest) = guard.pending_guest() {
+			return Some(guest.keys_tx.borrow().ids);
+		}
 		if let Some(SessionState::Active(active)) = guard.session.as_ref()
 			&& let Some(keys) = active.resume.pending_keys()
 		{
@@ -870,11 +951,40 @@ impl SessionManager {
 		guard.keys_tx.as_ref().map(|keys| keys.borrow().ids)
 	}
 
+	/// A device resumes the running game. It joins as a guest when the owner's device streams and
+	/// it is another device that the stream did not move to; it then streams beside the owner,
+	/// with `keys`. Returns whether it joins; otherwise the caller resumes it as the owner.
+	pub(crate) async fn join_as_guest(&self, fingerprint: Option<&str>, keys: &SessionKeyData) -> bool {
+		let mut guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return false;
+		};
+		let owner = guard.session_client.as_deref();
+		let moved_here = guard.moved.as_ref().is_some_and(|moved| moved.kept_by(fingerprint));
+		if !active.owner_connected() || fingerprint == owner || moved_here || fingerprint.is_none() {
+			return false;
+		}
+		let (keys_tx, _) = watch::channel(keys.clone());
+		let guest = PendingGuest {
+			fingerprint: fingerprint.map(str::to_string),
+			keys_tx,
+			contexts: None,
+			since: std::time::Instant::now(),
+		};
+		tracing::info!("Device {} joins the running game as a guest.", guest.name());
+		guard.pending_guest = Some(guest);
+		true
+	}
+
 	/// Store keys from `/resume` until RTSP PLAY activates them.
 	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
 	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
 		let inner = &mut *guard;
+		// The owner's handshake follows; a guest's that did not end is given up.
+		if let Some(guest) = inner.pending_guest.take() {
+			tracing::info!("The owner resumes; guest {} does not join.", guest.name());
+		}
 
 		if inner.stop.is_shutdown_triggered() {
 			tracing::warn!("Session is shutting down; rejecting resume.");

@@ -3,7 +3,9 @@
 //! Every client of a session sends its video PINGs to the one video port, and its audio PINGs to
 //! the one audio port. The port's reader gives each PING to the route of the client whose payload
 //! it carries, and that client's sender sends to the address the PING came from. A plain PING,
-//! from a client without IDs, goes to the owner: only the owner can be such a client.
+//! from a client without IDs, goes to the owner: only the owner can be such a client. While a
+//! guest streams, it goes to the owner only from the owner's address, so a guest without IDs
+//! cannot take the owner's stream.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
@@ -81,6 +83,9 @@ impl PingRoutes {
 	/// Give a datagram from `from` to the client it is for.
 	pub(crate) fn route(&self, datagram: &[u8], from: SocketAddr) -> Routed {
 		let routes = self.routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		let guests = routes
+			.iter()
+			.any(|route| !route.owner && route.address.strong_count() > 0);
 		let mut stale = false;
 		for route in routes.iter() {
 			let ids: ClientIds = route.keys_rx.borrow().ids;
@@ -90,7 +95,14 @@ impl PingRoutes {
 			};
 			let ours = match ping {
 				Ping::Ours => true,
-				Ping::Legacy => route.owner,
+				Ping::Legacy => {
+					route.owner
+						&& (!guests
+							|| route
+								.address
+								.upgrade()
+								.is_some_and(|address| *address.borrow() == Some(from)))
+				},
 				Ping::Other => {
 					stale = true;
 					false
@@ -158,10 +170,22 @@ mod tests {
 		let routes = PingRoutes::new(Port::Audio);
 		let guest = routes.add(keys().1, false);
 		assert_eq!(routes.route(b"PING", address(2)), Routed::Unknown);
+		assert_eq!(guest.current(), None);
+		drop(guest);
 		let owner = routes.add(keys().1, true);
 		assert_eq!(routes.route(b"PING", address(1)), Routed::Client);
 		assert_eq!(owner.current(), Some(address(1)));
-		assert_eq!(guest.current(), None);
+	}
+
+	#[test]
+	fn a_plain_ping_beside_a_guest_reaches_the_owner_only_from_its_address() {
+		let routes = PingRoutes::new(Port::Video);
+		let owner = routes.add(keys().1, true);
+		assert_eq!(routes.route(b"PING", address(1)), Routed::Client);
+		let _guest = routes.add(keys().1, false);
+		assert_eq!(routes.route(b"PING", address(2)), Routed::Unknown);
+		assert_eq!(owner.current(), Some(address(1)));
+		assert_eq!(routes.route(b"PING", address(1)), Routed::Client);
 	}
 
 	#[test]
