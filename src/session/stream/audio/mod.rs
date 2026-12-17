@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::client_ids::Ping;
+use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
 
 use self::encoder::AudioEncoder;
@@ -537,14 +537,19 @@ impl AudioStream {
 			tracing::info!("Audio packets go out twice, {distance} packet(s) apart, while the client reports loss.");
 			(Repeater::new(distance), repeats)
 		});
+		// The port gives each client's PINGs to its sender.
+		let socket = Arc::new(self.udp_socket);
+		let routes = PingRoutes::new(Port::Audio);
+		let address = routes.add(keys_rx.clone(), true);
+		spawn_audio_port(socket.clone(), routes, self.stop.clone());
 		spawn_handle_audio_packets(
 			packet_rx,
-			self.udp_socket,
+			socket,
+			address,
 			start.waiter(),
 			self.stop.clone(),
 			sink_rx,
 			repeats,
-			keys_rx.clone(),
 		);
 		if let (Some(socket), Some(microphone)) = (self.microphone_socket, handle.microphone.clone()) {
 			microphone_stream::spawn(
@@ -593,22 +598,47 @@ impl AudioStream {
 }
 
 /// `repeats`: repeat data packets while the client reports loss.
+/// Read the PINGs on the audio port and give each to its client's sender.
+fn spawn_audio_port(socket: Arc<UdpSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
+	tokio::spawn(async move {
+		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
+		let mut buf = [0; 1024];
+		while !stop.is_shutdown_triggered() {
+			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {
+				Ok(Ok(message)) => message,
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to receive message: {e}");
+					break;
+				},
+				Err(_) => break,
+			};
+			match routes.route(&buf[..len], address) {
+				Routed::Client => tracing::trace!("Received audio stream PING message from {address}."),
+				// A client from an earlier connection, which still pings: its stream ended.
+				Routed::Stale => tracing::trace!("Ignoring an audio PING for another client from {address}."),
+				Routed::Unknown => tracing::warn!("Received unknown message on audio stream of length {len}."),
+			}
+		}
+		tracing::debug!("Audio port stopped.");
+	});
+}
+
 fn spawn_handle_audio_packets(
 	mut packet_rx: mpsc::Receiver<Vec<u8>>,
-	socket: UdpSocket,
+	socket: Arc<UdpSocket>,
+	mut address: ClientAddress,
 	mut start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
 	sink: watch::Receiver<AudioSink>,
 	mut repeats: Option<(Repeater, Arc<AtomicBool>)>,
-	keys_rx: SessionKeysReceiver,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop).await {
 			return;
 		}
 
-		let mut buf = [0; 1024];
-		let mut client_address = None;
+		// A PING may have come before the start.
+		let mut client_address = address.current();
 
 		// Trigger session shutdown when the audio packet stream stops.
 		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
@@ -650,26 +680,11 @@ fn spawn_handle_audio_packets(
 					}
 				},
 
-				message = stop.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
+				ping = address.next_ping() => {
+					let Some(ping_address) = ping else {
+						break;
 					};
-
-					let ping = keys_rx.borrow().ids.audio_ping(&buf[..len]);
-					if matches!(ping, Ping::Ours | Ping::Legacy) {
-						tracing::trace!("Received audio stream PING message from {address}.");
-						client_address = Some(address);
-					} else if ping == Ping::Other {
-						// A client from an earlier connection, which still pings: its stream ended.
-						tracing::trace!("Ignoring an audio PING for another client from {address}.");
-					} else {
-						tracing::warn!("Received unknown message on audio stream of length {len}.");
-					}
+					client_address = Some(ping_address);
 				},
 			}
 		}
@@ -768,12 +783,15 @@ mod tests {
 		let stop = ShutdownManager::new();
 		spawn_handle_audio_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Audio).add(
+				watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1,
+				true,
+			),
 			start.waiter(),
 			stop.clone(),
 			watch::channel(AudioSink::GameStream).1,
 			None,
-			watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
