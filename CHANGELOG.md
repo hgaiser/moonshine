@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The sandbox's gamepads work when Moonshine gets no udev events, such as in a container with its own network: the uinput proxy announces the devices that the application creates, and the device task removes deleted nodes from the sandbox with an inotify watch. Without udevd's database (`/run/udev`) too, a node is ready once Moonshine may open it.
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.
