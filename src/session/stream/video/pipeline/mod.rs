@@ -19,9 +19,9 @@ use async_shutdown::ShutdownManager;
 use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use super::frame_hub::FrameHub;
 use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
@@ -657,7 +657,7 @@ async fn run_packet_consumer(
 impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
-		frames: CompositorFrames,
+		frames: FrameHub,
 		gpu: GpuContext,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
@@ -734,7 +734,7 @@ impl VideoPipelineInner {
 	fn run(
 		self,
 		runtime: tokio::runtime::Handle,
-		frames: CompositorFrames,
+		frames: FrameHub,
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
@@ -1048,7 +1048,7 @@ impl VideoPipelineInner {
 	fn run_encoding_loop(
 		&self,
 		runtime: tokio::runtime::Handle,
-		frames: CompositorFrames,
+		frames: FrameHub,
 		context: VideoContext,
 		mut encoder: StreamEncoder,
 		packet_tx: mpsc::Sender<PacketBatch>,
@@ -1065,9 +1065,7 @@ impl VideoPipelineInner {
 		let ctx = &self.context;
 
 		// The compositor is launched before the streams start.
-		let Some(frames) = frames.get() else {
-			return Err("The compositor was not launched".to_string());
-		};
+		let mut frames = frames.subscribe()?;
 
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
 		packetizer.warm_up(ctx.fec_percentage(), ctx.minimum_fec_packets);

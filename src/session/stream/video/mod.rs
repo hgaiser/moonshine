@@ -12,9 +12,11 @@ use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::client_ids::Ping;
 use crate::session::stream::{StartSignal, StartWaiter};
+use frame_hub::FrameHub;
 
 pub(crate) mod client_fec;
 pub(crate) mod congestion;
+mod frame_hub;
 mod gf16;
 mod gso_socket;
 pub(crate) mod link_notice;
@@ -739,7 +741,7 @@ impl VideoStreamHandle {
 
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
-	frames: CompositorFrames,
+	frames: FrameHub,
 	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: StatsSender,
@@ -768,7 +770,7 @@ impl VideoStream {
 
 		Ok(Self {
 			socket,
-			frames,
+			frames: FrameHub::new(frames),
 			gpu,
 			hdr_metadata_tx,
 			stats_tx,
