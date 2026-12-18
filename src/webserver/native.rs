@@ -29,7 +29,9 @@ use super::Webserver;
 use crate::clients::Permissions;
 use crate::config::ApplicationConfig;
 use crate::power::{Action, Power, Tokens};
+use crate::session::guest_list::{self, ActionError};
 use crate::session::manager::{SessionPhase, SessionStatus};
+use crate::session::stream::control::{GuestJoin, GuestPermission};
 
 /// How long a device whose stream moved is told where it went, while the other device streams.
 const MOVED_FOR: Duration = Duration::from_secs(120);
@@ -387,6 +389,11 @@ impl Webserver {
 				),
 			)),
 			(Method::POST, "session/continue-here") => self.native_continue_here(fingerprint, permissions).await,
+			(Method::GET, "session/guests") => self.native_guests(fingerprint, permissions).await,
+			(Method::POST, route) if route.starts_with("session/guests/") => {
+				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
+					.await
+			},
 			(Method::GET, "power") => Ok(self.native_power(fingerprint, permissions).await),
 			(Method::POST, "power/restart") => {
 				self.native_power_action(request, fingerprint, permissions, Action::Restart)
@@ -407,6 +414,10 @@ impl Webserver {
 
 	async fn native_capabilities(&self, permissions: Permissions) -> Response<Full<Bytes>> {
 		let mut features = vec!["library", "session", "session.continue_here"];
+		// Guests have a list to manage only when they join as guests.
+		if self.session_manager.guest_join().await != GuestJoin::Off {
+			features.push("session.guests");
+		}
 		// As for sleep: listed while the setting is on and logind lets Moonshine do it.
 		if self.power.supported(Action::Restart).await {
 			features.push("power.restart");
@@ -439,7 +450,7 @@ impl Webserver {
 	}
 
 	/// A paired device's name, or a stand-in while the user has not named it.
-	fn device_name(&self, fingerprint: &str) -> String {
+	pub(super) fn device_name(&self, fingerprint: &str) -> String {
 		self.client_manager
 			.paired_devices()
 			.ok()
@@ -480,6 +491,65 @@ impl Webserver {
 				SystemTime::now(),
 			),
 		))
+	}
+
+	/// The guests of the running game, for every device that may see the game.
+	async fn native_guests(
+		&self,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		may_see_guests(permissions)?;
+		let view = self
+			.session_manager
+			.guests(fingerprint, |device| self.device_name(device))
+			.await;
+		Ok(json_response(StatusCode::OK, &view))
+	}
+
+	/// The owner's device answers a join or manages a guest; the answer is the list.
+	async fn native_guest_action(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		action: &str,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		may_see_guests(permissions)?;
+		let body = Limited::new(request.into_body(), 1024)
+			.collect()
+			.await
+			.map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", "The request is too large."))?
+			.to_bytes();
+		let action = guest_action(action, &body)?;
+		let expires = self
+			.session_manager
+			.guest_action(fingerprint, action)
+			.await
+			.map_err(|error| match error {
+				ActionError::NoGame => Refusal::new(StatusCode::CONFLICT, "no_session", "No game runs on this PC."),
+				ActionError::NotOwner => Refusal::new(
+					StatusCode::CONFLICT,
+					"not_session_owner",
+					"Only the device that plays manages its guests.",
+				),
+				ActionError::NotFound => Refusal::new(
+					StatusCode::NOT_FOUND,
+					"not_found",
+					"No guest or waiting device has that number.",
+				),
+				ActionError::Invalid(why) => Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", why),
+			})?;
+		// A guest's time ends on its own.
+		if let Some(expires) = expires {
+			let session_manager = self.session_manager.clone();
+			let wait = expires.duration_since(SystemTime::now()).unwrap_or_default();
+			tokio::spawn(async move {
+				tokio::time::sleep(wait).await;
+				session_manager.expire_guests().await;
+			});
+		}
+		self.native_guests(fingerprint, permissions).await
 	}
 
 	async fn native_library(&self, permissions: Permissions) -> Result<Response<Full<Bytes>>, Refusal> {
@@ -600,6 +670,94 @@ impl Webserver {
 		};
 		Ok(json_response(StatusCode::ACCEPTED, &json!({ "action": name })))
 	}
+}
+
+/// Every device that may see the game (view or launch) sees its guests.
+fn may_see_guests(permissions: Permissions) -> Result<(), Refusal> {
+	if permissions.allows(Permissions::VIEW) || permissions.allows(Permissions::LAUNCH) {
+		return Ok(());
+	}
+	Err(Refusal::new(
+		StatusCode::FORBIDDEN,
+		"permission_required",
+		"This device may not see the games of this PC.",
+	))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestApprove {
+	id: u32,
+	#[serde(default)]
+	permission: Option<String>,
+	#[serde(default)]
+	seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestId {
+	id: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestPermissionChange {
+	id: u32,
+	permission: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestKeyboardMouse {
+	#[serde(default)]
+	id: Option<u32>,
+}
+
+/// The guest action `action` (the route after `session/guests/`) with `body`.
+fn guest_action(action: &str, body: &[u8]) -> Result<guest_list::Action, Refusal> {
+	use guest_list::Action;
+	fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Refusal> {
+		serde_json::from_slice(body)
+			.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))
+	}
+	let permission = |text: &str| {
+		GuestPermission::parse(text).ok_or_else(|| {
+			Refusal::new(
+				StatusCode::UNPROCESSABLE_ENTITY,
+				"invalid_value",
+				format!("A guest's permission is view, controller or controller-keyboard-mouse, not {text:?}."),
+			)
+		})
+	};
+	Ok(match action {
+		"approve" => {
+			let approve: GuestApprove = read(body)?;
+			Action::Approve {
+				id: approve.id,
+				permission: approve.permission.as_deref().map(permission).transpose()?,
+				seconds: approve.seconds,
+			}
+		},
+		"deny" => Action::Deny(read::<GuestId>(body)?.id),
+		"kick" => Action::Kick(read::<GuestId>(body)?.id),
+		"revoke" => Action::Revoke(read::<GuestId>(body)?.id),
+		"permission" => {
+			let change: GuestPermissionChange = read(body)?;
+			Action::Permission {
+				id: change.id,
+				permission: permission(&change.permission)?,
+			}
+		},
+		"keyboard-mouse" => Action::KeyboardMouse(read::<GuestKeyboardMouse>(body)?.id),
+		_ => {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"This PC does not offer that.",
+			));
+		},
+	})
 }
 
 #[cfg(test)]
@@ -760,5 +918,55 @@ mod tests {
 	fn a_refusal_carries_its_code() {
 		let response = Refusal::new(StatusCode::CONFLICT, "token_expired", "Confirm again.").response();
 		assert_eq!(response.status(), StatusCode::CONFLICT);
+	}
+
+	#[test]
+	fn guest_actions_read_as_nightjar_writes_them() {
+		use guest_list::Action;
+		let read = |action: &str, body: &str| guest_action(action, body.as_bytes());
+		assert_eq!(
+			read("approve", r#"{"id":4}"#).ok(),
+			Some(Action::Approve {
+				id: 4,
+				permission: None,
+				seconds: None
+			})
+		);
+		assert_eq!(
+			read("approve", r#"{"id":4,"permission":"view","seconds":3600}"#).ok(),
+			Some(Action::Approve {
+				id: 4,
+				permission: Some(GuestPermission::View),
+				seconds: Some(3600)
+			})
+		);
+		assert_eq!(read("deny", r#"{"id":1}"#).ok(), Some(Action::Deny(1)));
+		assert_eq!(read("kick", r#"{"id":1}"#).ok(), Some(Action::Kick(1)));
+		assert_eq!(read("revoke", r#"{"id":1}"#).ok(), Some(Action::Revoke(1)));
+		assert_eq!(
+			read("permission", r#"{"id":2,"permission":"controller-keyboard-mouse"}"#).ok(),
+			Some(Action::Permission {
+				id: 2,
+				permission: GuestPermission::ControllerKeyboardMouse
+			})
+		);
+		assert_eq!(
+			read("keyboard-mouse", r#"{"id":null}"#).ok(),
+			Some(Action::KeyboardMouse(None))
+		);
+		assert_eq!(
+			read("keyboard-mouse", r#"{"id":3}"#).ok(),
+			Some(Action::KeyboardMouse(Some(3)))
+		);
+		let refusal = |action: &str, body: &str| read(action, body).err().map(|refusal| (refusal.status, refusal.code));
+		assert_eq!(
+			refusal("kick", r#"{"id":1,"extra":true}"#),
+			Some((StatusCode::BAD_REQUEST, "invalid_request"))
+		);
+		assert_eq!(
+			refusal("permission", r#"{"id":1,"permission":"keyboard"}"#),
+			Some((StatusCode::UNPROCESSABLE_ENTITY, "invalid_value"))
+		);
+		assert_eq!(refusal("invites", "{}"), Some((StatusCode::NOT_FOUND, "not_found")));
 	}
 }

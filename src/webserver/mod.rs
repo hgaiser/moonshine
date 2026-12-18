@@ -40,6 +40,8 @@ use crate::{
 use self::pairing::handle_pair_request;
 
 use super::session::stream::audio::{AudioChannels, SurroundParams};
+use crate::session::guest_list::{self, Answer, refusal};
+use crate::session::manager::{GUEST_HANDSHAKE, Join};
 
 mod native;
 mod pairing;
@@ -84,6 +86,11 @@ impl Default for WebserverConfig {
 // The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
 const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
 const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
+
+/// How long apart a device that joins the running game tries again while another device's RTSP
+/// handshake runs. A handshake takes well under a second, and is given up after
+/// `GUEST_HANDSHAKE`; the device tries for a second longer than that.
+const JOIN_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[derive(Clone)]
 pub struct Webserver {
@@ -703,6 +710,13 @@ impl Webserver {
 			// with them.
 			response += &format!("<NativeApiVersion>{}</NativeApiVersion>", native::VERSION);
 		}
+		// Why the host ended this device's stream (it removed a guest, or the game ended), as
+		// Rubylight tells it: Nightjar shows it, and does not try to stream again.
+		if let Some(fingerprint) = peer_cert_fingerprint.as_deref().filter(|_| paired == "1")
+			&& let Some(why) = self.session_manager.last_failure(fingerprint).await
+		{
+			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
+		}
 		response += &crate::extensions::serverinfo_fields();
 		response += &format!(
 			"<currentgame>{}</currentgame>",
@@ -1094,17 +1108,12 @@ impl Webserver {
 		}
 
 		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
-		// Another device than the owner's, while the owner's streams: it streams beside it.
-		if self
-			.session_manager
-			.join_as_guest(
-				peer_cert_fingerprint.as_deref(),
-				self.device_permissions(&peer_cert_fingerprint),
-				&keys,
-			)
-			.await
-		{
-			return resume_response(local_address, self.rtsp_port);
+		// Another device than the owner's, while the owner's streams: it joins the game.
+		match self.join(&peer_cert_fingerprint, &keys).await {
+			Join::Joins => return resume_response(local_address, self.rtsp_port),
+			Join::Refused(why) => return xml_error(403, why),
+			Join::Busy => return xml_error(503, "Another device is joining the game. Try again."),
+			Join::NotAGuest | Join::Wait { .. } => {},
 		}
 
 		match self.session_manager.stage_resume_keys(keys).await {
@@ -1147,6 +1156,48 @@ impl Webserver {
 	/// Verify that the connecting client has presented a TLS certificate
 	/// that belongs to a paired client. Returns `None` if authorized,
 	/// or `Some(response)` with a 401 response if not.
+	/// A device that resumes the running game joins it beside the owner, as `guest_join` says.
+	/// Under `ask` this waits for the owner's answer.
+	async fn join(&self, peer_cert_fingerprint: &Option<String>, keys: &SessionKeyData) -> Join {
+		let fingerprint = peer_cert_fingerprint.as_deref();
+		let name = fingerprint
+			.map(|fingerprint| self.device_name(fingerprint))
+			.unwrap_or_default();
+		let permissions = self.device_permissions(peer_cert_fingerprint);
+		// Another device's RTSP handshake goes first; this one tries again until it is done.
+		let join_when_free = || async {
+			let give_up = std::time::Instant::now() + GUEST_HANDSHAKE + std::time::Duration::from_secs(1);
+			loop {
+				let join = self
+					.session_manager
+					.join_as_guest(fingerprint, &name, permissions, keys)
+					.await;
+				if !matches!(join, Join::Busy) || std::time::Instant::now() >= give_up {
+					return join;
+				}
+				tokio::time::sleep(JOIN_RETRY).await;
+			}
+		};
+		let join = join_when_free().await;
+		let Join::Wait { id, answer } = join else {
+			return join;
+		};
+		match tokio::time::timeout(guest_list::ASK_FOR, answer).await {
+			// Let in: the device has a place now, and joins with it.
+			Ok(Ok(Answer::LetIn)) => match join_when_free().await {
+				Join::Wait { .. } => Join::Refused(refusal::NO_ANSWER),
+				join => join,
+			},
+			Ok(Ok(Answer::Refused(why))) => Join::Refused(why),
+			// The device asked again, and the new question replaced this one.
+			Ok(Err(_)) => Join::Refused(refusal::NO_ANSWER),
+			Err(_) => {
+				self.session_manager.give_up_join(id).await;
+				Join::Refused(refusal::NO_ANSWER)
+			},
+		}
+	}
+
 	/// What the device of a certificate may do; everything for one that is not paired.
 	fn device_permissions(&self, peer_cert_fingerprint: &Option<String>) -> Permissions {
 		peer_cert_fingerprint

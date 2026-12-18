@@ -25,6 +25,29 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
+/// What happens when another device joins the running game (`[stream.control] guest_join`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuestJoin {
+	/// It streams beside the owner with its own permissions, without a guest list.
+	#[default]
+	Off,
+	/// It waits for the owner to let it in.
+	Ask,
+	/// It joins as a guest at once.
+	Allow,
+}
+
+impl GuestJoin {
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Off => "off",
+			Self::Ask => "ask",
+			Self::Allow => "allow",
+		}
+	}
+}
+
 /// What a guest may do in the session, besides watching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -51,6 +74,8 @@ impl GuestPermission {
 
 /// What the control stream needs of a guest's streams.
 pub(crate) struct GuestLink {
+	/// The inputs its device permissions allow; its guest permission allows a part of them.
+	pub device_input: u32,
 	/// The guest's keys and IDs.
 	pub keys_rx: SessionKeysReceiver,
 	pub video: VideoStreamHandle,
@@ -58,6 +83,8 @@ pub(crate) struct GuestLink {
 	pub audio_start: StartSignal,
 	/// Ends the guest's streams.
 	pub stop: ShutdownManager<SessionShutdownReason>,
+	/// The guest's number in the guest list.
+	pub id: u32,
 	/// The guest's device, for the log.
 	pub name: String,
 	/// Where the guest's input goes.
@@ -94,6 +121,14 @@ impl GuestLinks {
 		let mut links = self.lock();
 		links.retain(|link| !link.stop.is_shutdown_triggered());
 		links.push(link);
+	}
+
+	/// The guest numbered `id` in the guest list, while its streams run.
+	pub(crate) fn by_id(&self, id: u32) -> Option<Arc<GuestLink>> {
+		self.lock()
+			.iter()
+			.find(|link| !link.stop.is_shutdown_triggered() && link.id == id)
+			.cloned()
 	}
 
 	/// The guest whose connect carries `data`.

@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use crate::session::stream::client_ids::Connect;
-pub use guests::GuestPermission;
 use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
+pub use guests::{GuestJoin, GuestPermission};
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
@@ -75,7 +75,12 @@ pub struct ControlStreamConfig {
 	/// Configuration for gamepad input remapping (e.g. hold-to-Home).
 	pub gamepad: GamepadConfig,
 
-	/// What a device that streams beside the owner may do: `view`, `controller` (its own
+	/// What happens when another paired device joins the game the owner's device streams:
+	/// `off` (it streams beside the owner with its own permissions), `ask` (the owner lets it in
+	/// as a guest) or `allow` (it joins as a guest at once).
+	pub guest_join: GuestJoin,
+
+	/// What a guest may do when the owner chose nothing else: `view`, `controller` (its own
 	/// controllers) or `controller-keyboard-mouse` (also the shared keyboard and the pointer).
 	/// The device's own permissions still apply.
 	pub guest_permission: GuestPermission,
@@ -86,6 +91,7 @@ impl Default for ControlStreamConfig {
 		Self {
 			port: 47999,
 			gamepad: GamepadConfig::default(),
+			guest_join: GuestJoin::default(),
 			guest_permission: GuestPermission::default(),
 		}
 	}
