@@ -594,17 +594,25 @@ impl ActiveSession {
 				drop(delay_session);
 			}
 		});
-		// The guest gets the capture's size: its encoder starts at the size the owner's stream
-		// started with, and follows the frames from there.
+		// The guest streams at its own size, an even one, and its encoder scales the capture to
+		// it. The capture is expected at the size the owner's stream started with.
 		let (running, _) = &self.started_with;
+		let capture = (running.width, running.height);
 		let video = VideoStreamContext {
-			width: running.width,
-			height: running.height,
+			width: guest_dimension(video.width),
+			height: guest_dimension(video.height),
 			..video
 		};
+		if (video.width, video.height) != capture {
+			tracing::info!(
+				"Guest {name} streams at {}x{}, scaled from the capture.",
+				video.width,
+				video.height
+			);
+		}
 		let video = self
 			.video_port
-			.start_client(video, keys_rx.clone(), guest_stop.clone(), ClientRole::Guest)
+			.start_client(video, keys_rx.clone(), guest_stop.clone(), ClientRole::Guest { capture })
 			.map_err(|()| tracing::error!("Failed to start a guest's video"))?;
 		let audio_start = self
 			.audio_port
@@ -624,5 +632,24 @@ impl ActiveSession {
 	/// It fires once the client's first video PING arrives.
 	pub(crate) fn reset_video_stream(&self) {
 		self.video_handle.request_reset();
+	}
+}
+
+/// A guest's width or height as its encoder takes it: even, for 4:2:0, and from 64 to 8192.
+/// An encoder that still cannot take the size fails the guest's stream only.
+fn guest_dimension(asked: u32) -> u32 {
+	(asked & !1).clamp(64, 8192)
+}
+
+#[cfg(test)]
+mod guest_tests {
+	use super::guest_dimension;
+
+	#[test]
+	fn a_guest_size_is_even_and_bounded() {
+		assert_eq!(guest_dimension(1280), 1280);
+		assert_eq!(guest_dimension(1081), 1080);
+		assert_eq!(guest_dimension(0), 64);
+		assert_eq!(guest_dimension(100_000), 8192);
 	}
 }

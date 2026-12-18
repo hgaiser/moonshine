@@ -841,8 +841,9 @@ pub(crate) enum ClientRole {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
 	},
-	/// A guest's, beside the owner's.
-	Guest,
+	/// A guest's, beside the owner's, at the guest's own size: the capture, expected at
+	/// `capture`, is scaled to it.
+	Guest { capture: (u32, u32) },
 }
 
 impl VideoPort {
@@ -858,15 +859,16 @@ impl VideoPort {
 		let config = self.config.clone();
 		let socket = self.socket.clone();
 		let owner = matches!(role, ClientRole::Owner { .. });
-		let (hdr_metadata_tx, stats_tx) = match role {
+		let (hdr_metadata_tx, stats_tx, scale_from) = match role {
 			ClientRole::Owner {
 				hdr_metadata_tx,
 				stats_tx,
-			} => (hdr_metadata_tx, stats_tx),
+			} => (hdr_metadata_tx, stats_tx, None),
 			// A guest's HDR mode and statistics are its own; nothing reads them yet.
-			ClientRole::Guest => (
+			ClientRole::Guest { capture } => (
 				watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr)).0,
 				StatsSender::new(1),
+				Some(capture),
 			),
 		};
 
@@ -956,6 +958,7 @@ impl VideoPort {
 			stats_tx,
 			sink_rx,
 			rate_rx,
+			scale_from,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 

@@ -181,7 +181,7 @@ struct LatencySample {
 ///
 /// `elapsed` is the wall-clock time the batch was collected over, used to
 /// derive throughput (fps, bitrate).
-fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) {
+fn log_latency_summary(client: &str, samples: &[LatencySample], elapsed: std::time::Duration) {
 	let n = samples.len();
 	if n == 0 {
 		return;
@@ -240,6 +240,7 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 	let bitstream_ready_p95_us = (!bitstream_readies.is_empty()).then(|| p95(&bitstream_readies));
 
 	tracing::debug!(
+		client,
 		frames = n,
 		fps = (n as f64 / elapsed_s).round() as u32,
 		bitrate_kbps = ((bytes_total * 8) as f64 / elapsed_s / 1000.0).round() as u64,
@@ -402,6 +403,7 @@ async fn run_packet_consumer(
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
 	sink: watch::Receiver<VideoSink>,
+	client: &'static str,
 ) {
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
@@ -647,7 +649,7 @@ async fn run_packet_consumer(
 
 		// Periodic summary every 5 seconds.
 		if last_summary_time.elapsed() >= std::time::Duration::from_secs(5) && !latency_samples.is_empty() {
-			log_latency_summary(&latency_samples, last_summary_time.elapsed());
+			log_latency_summary(client, &latency_samples, last_summary_time.elapsed());
 			latency_samples.clear();
 			last_summary_time = std::time::Instant::now();
 		}
@@ -673,6 +675,7 @@ impl VideoPipeline {
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
 		rate_rx: mpsc::UnboundedReceiver<StreamChange>,
+		scale_from: Option<(u32, u32)>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
@@ -681,6 +684,7 @@ impl VideoPipeline {
 			config,
 			context,
 			keys_rx,
+			scale_from,
 		};
 
 		// Capture the main (multi-threaded) runtime handle so the OS-threaded
@@ -727,6 +731,10 @@ struct VideoPipelineInner {
 	config: VideoStreamConfig,
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,
+	/// For a stream at its own size (a guest's): the size the frames are expected at. The
+	/// encoder then stays at the stream's size and scales every frame to it. `None` for the
+	/// owner, whose encoder follows the frames' size.
+	scale_from: Option<(u32, u32)>,
 }
 
 impl VideoPipelineInner {
@@ -915,12 +923,28 @@ impl VideoPipelineInner {
 			.gpu
 			.video_context()
 			.map_err(|e| format!("Failed to create video context: {e}"))?;
-		let encoder = self.new_encoder(context.clone(), Shape::of(&self.context))?;
+		let encoder = self.new_encoder(context.clone(), Shape::of(&self.context), self.scale_from)?;
 		Ok((context, encoder))
 	}
 
-	/// An encoder for frames of `shape`, at the launch's bitrate.
-	fn new_encoder(&self, context: VideoContext, shape: Shape) -> Result<StreamEncoder, String> {
+	/// The frames as the encoder sees them: in `format`, holding `color`, and, for a stream
+	/// that scales, of `size`.
+	fn rgb_source(&self, format: RgbFormat, color: ColorSpec, size: Option<(u32, u32)>) -> RgbSource {
+		let rgb = RgbSource::new(format, color);
+		match (self.scale_from, size) {
+			(Some(_), Some((width, height))) => rgb.with_size(width, height),
+			_ => rgb,
+		}
+	}
+
+	/// An encoder for a stream of `shape`, at the launch's bitrate, for frames of
+	/// `source_size` when it scales.
+	fn new_encoder(
+		&self,
+		context: VideoContext,
+		shape: Shape,
+		source_size: Option<(u32, u32)>,
+	) -> Result<StreamEncoder, String> {
 		let ctx = &self.context;
 
 		// Convert our video format to pixelforge's codec.
@@ -928,7 +952,7 @@ impl VideoPipelineInner {
 			VideoFormat::H264 => Codec::H264,
 			VideoFormat::Hevc => Codec::H265,
 			VideoFormat::Av1 => Codec::AV1,
-			VideoFormat::PyroWave => return self.create_pyrowave(context, shape),
+			VideoFormat::PyroWave => return self.create_pyrowave(context, shape, source_size),
 		};
 
 		// Convert pixel format.
@@ -957,7 +981,7 @@ impl VideoPipelineInner {
 		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
 		.with_chroma_format(pixel_format)
 		.with_bit_depth(bit_depth)
-		.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)))
+		.with_source(Source::Rgb(self.rgb_source(RgbFormat::BGRx, source, source_size)))
 		.with_color(color)
 		// The 1-frame VBV below caps every frame either way.
 		.with_rate_control(match self.config.rate_control {
@@ -1010,7 +1034,12 @@ impl VideoPipelineInner {
 
 	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a
 	/// frame's format or colour changes.
-	fn create_pyrowave(&self, context: VideoContext, shape: Shape) -> Result<StreamEncoder, String> {
+	fn create_pyrowave(
+		&self,
+		context: VideoContext,
+		shape: Shape,
+		source_size: Option<(u32, u32)>,
+	) -> Result<StreamEncoder, String> {
 		let ctx = &self.context;
 		if !context.supports_pyrowave() {
 			return Err("This GPU cannot run PyroWave".to_string());
@@ -1028,7 +1057,7 @@ impl VideoPipelineInner {
 			ctx.dynamic_range == VideoDynamicRange::Hdr,
 			ctx.bitrate as u64,
 			shape.fps_millihz.div_ceil(1000),
-			Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)),
+			Source::Rgb(self.rgb_source(RgbFormat::BGRx, source, source_size)),
 			color,
 		);
 		// A native client takes at most as many packets per frame as its FEC blocks hold.
@@ -1108,6 +1137,7 @@ impl VideoPipelineInner {
 				ctx,
 				config,
 				sink,
+				if self.scale_from.is_some() { "guest" } else { "owner" },
 			))
 		};
 
@@ -1451,16 +1481,23 @@ impl VideoPipelineInner {
 					&mut wanted,
 					&mut hdr_fallback,
 				);
-				let resized = (width, height) != (shape.width, shape.height);
-				let reshaped =
-					(width, height) == (wanted.width, wanted.height) && wanted.fps_millihz != shape.fps_millihz;
+				// A stream that scales stays at the size it asked for, and scales each frame to it.
+				let scales = self.scale_from.is_some();
+				let (stream_width, stream_height) = if scales {
+					(wanted.width, wanted.height)
+				} else {
+					(width, height)
+				};
+				let resized = (stream_width, stream_height) != (shape.width, shape.height);
+				let reshaped = (scales || (width, height) == (wanted.width, wanted.height))
+					&& wanted.fps_millihz != shape.fps_millihz;
 				if resized || reshaped {
 					let next = Shape {
-						width,
-						height,
+						width: stream_width,
+						height: stream_height,
 						fps_millihz: wanted.fps_millihz,
 					};
-					let mut next_encoder = self.new_encoder(context.clone(), next)?;
+					let mut next_encoder = self.new_encoder(context.clone(), next, Some((width, height)))?;
 					// Made at the launch's bitrate, the peak; then at the one the stream runs at.
 					if let Some(bitrate) = encoder_bps.filter(|bitrate| *bitrate as usize != ctx.bitrate)
 						&& let Err(e) = next_encoder.set_bitrate(bitrate)
@@ -1502,7 +1539,7 @@ impl VideoPipelineInner {
 				let was_hdr = is_hdr(&encoder);
 				encoder
 					.reconfigure(
-						Source::Rgb(RgbSource::new(frame_input_format, frame_source)),
+						Source::Rgb(self.rgb_source(frame_input_format, frame_source, Some((width, height)))),
 						stream_color,
 					)
 					.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
