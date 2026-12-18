@@ -191,9 +191,43 @@ pub(crate) fn silent(guests: &ConnectedGuests, timeout: Duration) -> Vec<tokio_e
 		.collect()
 }
 
+/// Seconds the session waits for the owner's device while a guest streams, as Rubylight's grace.
+pub(crate) const OWNER_AWAY: u64 = 2 * 60 * 60;
+
+/// Why the session stops for want of clients.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Alone {
+	/// Nobody was there for the stream timeout.
+	NoClient,
+	/// Guests streamed, but the owner's device was away longer than the session waits for it.
+	OwnerAway,
+}
+
+/// Whether the session stops, from how long the owner's device (`owner_quiet`) and the guests
+/// (`guests_quiet`) were quiet. Guests keep the session for the owner up to `owner_away`; the
+/// stream timeout always counts.
+pub(crate) fn alone(
+	owner_quiet: Duration,
+	guests_quiet: Duration,
+	timeout: Duration,
+	owner_away: Duration,
+) -> Option<Alone> {
+	if owner_quiet <= timeout {
+		None
+	} else if guests_quiet > timeout {
+		Some(Alone::NoClient)
+	} else if owner_quiet > owner_away.max(timeout) {
+		Some(Alone::OwnerAway)
+	} else {
+		None
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::GuestPermission;
+	use std::time::Duration;
+
+	use super::{Alone, GuestPermission, alone};
 	use crate::clients::Permissions;
 
 	#[test]
@@ -213,5 +247,25 @@ mod tests {
 		assert_eq!(GuestPermission::default(), GuestPermission::Controller);
 		assert_eq!(GuestPermission::View.input(), 0);
 		assert_eq!(GuestPermission::ControllerKeyboardMouse.input() & Permissions::TOUCH, 0);
+	}
+
+	#[test]
+	fn guests_keep_the_session_for_the_owner_for_a_time() {
+		let s = Duration::from_secs;
+		let (timeout, away) = (s(60), s(7200));
+		// The owner is there.
+		assert_eq!(alone(s(10), Duration::MAX, timeout, away), None);
+		// The owner left and nobody else streams.
+		assert_eq!(alone(s(61), Duration::MAX, timeout, away), Some(Alone::NoClient));
+		// A guest streams: the session waits for the owner.
+		assert_eq!(alone(s(3600), s(0), timeout, away), None);
+		// The last guest left a moment ago: the stream timeout counts from then.
+		assert_eq!(alone(s(3600), s(30), timeout, away), None);
+		assert_eq!(alone(s(3600), s(61), timeout, away), Some(Alone::NoClient));
+		// The owner stayed away too long.
+		assert_eq!(alone(s(7201), s(0), timeout, away), Some(Alone::OwnerAway));
+		// 0: guests do not keep the session.
+		assert_eq!(alone(s(61), s(0), timeout, s(0)), Some(Alone::OwnerAway));
+		assert_eq!(alone(s(59), s(0), timeout, s(0)), None);
 	}
 }
