@@ -216,13 +216,127 @@ impl SinkSpec {
 }
 
 /// Opus multistream configuration for a specific channel layout.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpusStreamConfig {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
 	pub mapping: [u8; 8],
 	pub bitrate: u32,
+}
+
+/// Error returned when parsing a client `surroundParams` query string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurroundParamsError {
+	/// Input was not composed exclusively of ASCII digits or had an invalid length.
+	InvalidFormat,
+	/// Requested channel count is not supported by Moonshine.
+	UnsupportedChannels(AudioChannelError),
+	/// Stream / coupled stream counts violate Opus multistream constraints.
+	InvalidStreamLayout {
+		channels: u8,
+		streams: u8,
+		coupled_streams: u8,
+	},
+	/// A channel mapping digit was out of bounds or left a coded channel unmapped.
+	InvalidMapping,
+}
+
+impl fmt::Display for SurroundParamsError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::InvalidFormat => write!(f, "invalid surroundParams format"),
+			Self::UnsupportedChannels(err) => write!(f, "{err}"),
+			Self::InvalidStreamLayout {
+				channels,
+				streams,
+				coupled_streams,
+			} => write!(
+				f,
+				"invalid Opus stream layout: channels={channels}, streams={streams}, coupled_streams={coupled_streams}"
+			),
+			Self::InvalidMapping => write!(f, "invalid channel mapping in surroundParams"),
+		}
+	}
+}
+
+impl std::error::Error for SurroundParamsError {}
+
+/// Client-requested Opus multistream layout from the `surroundParams` HTTP query parameter.
+///
+/// Format: `<channels><streams><coupled_streams><mapping[0..channels]>`, packed as single ASCII
+/// digits (e.g. `"642014523"` for 5.1 surround with 4 streams, 2 coupled streams, mapping
+/// `[0, 1, 4, 5, 2, 3]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurroundParams {
+	pub channels: AudioChannels,
+	pub streams: u8,
+	pub coupled_streams: u8,
+	pub mapping: [u8; 8],
+}
+
+impl SurroundParams {
+	/// Parse and strictly validate a `surroundParams` query string.
+	pub fn parse(raw: &str) -> Result<Self, SurroundParamsError> {
+		let bytes = raw.as_bytes();
+		if bytes.len() < 3 || !bytes.iter().all(u8::is_ascii_digit) {
+			return Err(SurroundParamsError::InvalidFormat);
+		}
+
+		let channels_raw = bytes[0] - b'0';
+		let channels = AudioChannels::try_from(channels_raw).map_err(SurroundParamsError::UnsupportedChannels)?;
+		let channel_count = channels as usize;
+		if bytes.len() != 3 + channel_count {
+			return Err(SurroundParamsError::InvalidFormat);
+		}
+
+		let streams = bytes[1] - b'0';
+		let coupled_streams = bytes[2] - b'0';
+		let total_coded_channels = streams + coupled_streams;
+		if streams == 0 || coupled_streams > streams || total_coded_channels > channels_raw {
+			return Err(SurroundParamsError::InvalidStreamLayout {
+				channels: channels_raw,
+				streams,
+				coupled_streams,
+			});
+		}
+
+		let mut mapping = [0u8; 8];
+		let mut seen_mask: u16 = 0;
+		for (dst, &byte) in mapping.iter_mut().zip(&bytes[3..]) {
+			let idx = byte - b'0';
+			if idx >= total_coded_channels {
+				return Err(SurroundParamsError::InvalidMapping);
+			}
+			*dst = idx;
+			seen_mask |= 1u16 << idx;
+		}
+
+		let expected_mask = (1u16 << total_coded_channels) - 1;
+		if seen_mask != expected_mask {
+			return Err(SurroundParamsError::InvalidMapping);
+		}
+
+		Ok(Self {
+			channels,
+			streams,
+			coupled_streams,
+			mapping,
+		})
+	}
+
+	/// Parse an optional `surroundParams` query parameter, logging a warning and returning `None`
+	/// if the value is malformed.
+	pub fn parse_optional(raw: Option<&str>) -> Option<Self> {
+		let raw = raw?;
+		match Self::parse(raw) {
+			Ok(params) => Some(params),
+			Err(err) => {
+				tracing::warn!("Ignoring malformed surroundParams '{raw}': {err}");
+				None
+			},
+		}
+	}
 }
 
 /// Pre-defined Opus stream configurations matching Sunshine's behavior.
@@ -321,6 +435,25 @@ impl AudioConfig {
 			high_quality,
 			stream_config,
 		}
+	}
+
+	/// Select the appropriate OpusStreamConfig based on channel count and quality,
+	/// honoring a client-supplied `surroundParams` layout when its channel count matches.
+	pub fn from_channels_with_surround_params(
+		channels: AudioChannels,
+		channel_mask: u32,
+		high_quality: bool,
+		surround_params: Option<SurroundParams>,
+	) -> Self {
+		let mut config = Self::from_channels(channels, channel_mask, high_quality);
+		if let Some(sp) = surround_params
+			&& sp.channels == channels
+		{
+			config.stream_config.streams = sp.streams;
+			config.stream_config.coupled_streams = sp.coupled_streams;
+			config.stream_config.mapping = sp.mapping;
+		}
+		config
 	}
 }
 
@@ -595,5 +728,94 @@ mod tests {
 		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
 			.await
 			.expect("packet handler kept its socket after shutdown");
+	}
+
+	#[test]
+	fn parse_valid_surround_params_51_passthrough() {
+		let parsed = SurroundParams::parse("642014523").expect("should parse webOS 5.1 surroundParams");
+		assert_eq!(parsed.channels, AudioChannels::Surround51);
+		assert_eq!(parsed.streams, 4);
+		assert_eq!(parsed.coupled_streams, 2);
+		assert_eq!(parsed.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
+	}
+
+	#[test]
+	fn parse_valid_surround_params_stereo_and_71() {
+		let stereo = SurroundParams::parse("21101").expect("should parse stereo surroundParams");
+		assert_eq!(stereo.channels, AudioChannels::Stereo);
+		assert_eq!(stereo.streams, 1);
+		assert_eq!(stereo.coupled_streams, 1);
+		assert_eq!(&stereo.mapping[..2], &[0, 1]);
+
+		let surround71 = SurroundParams::parse("85301456723").expect("should parse 7.1 surroundParams");
+		assert_eq!(surround71.channels, AudioChannels::Surround71);
+		assert_eq!(surround71.streams, 5);
+		assert_eq!(surround71.coupled_streams, 3);
+		assert_eq!(surround71.mapping, [0, 1, 4, 5, 6, 7, 2, 3]);
+	}
+
+	#[test]
+	fn parse_rejects_malformed_surround_params() {
+		// Empty or too short
+		assert!(SurroundParams::parse("").is_err());
+		assert!(SurroundParams::parse("64").is_err());
+		assert!(SurroundParams::parse("64201452").is_err());
+		// Too long
+		assert!(SurroundParams::parse("6420145230").is_err());
+		// Non-digit characters
+		assert!(SurroundParams::parse("64201452x").is_err());
+		assert!(SurroundParams::parse("642-14523").is_err());
+		// Unsupported channel count
+		assert!(SurroundParams::parse("4220123").is_err());
+		// Invalid stream / coupled stream counts
+		assert!(SurroundParams::parse("600000000").is_err());
+		assert!(SurroundParams::parse("623012345").is_err()); // coupled > streams
+		assert!(SurroundParams::parse("654012345").is_err()); // streams + coupled > channels
+		// Mapping index out of bounds (>= streams + coupled_streams)
+		assert!(SurroundParams::parse("642014526").is_err());
+		// Unmapped coded channel (duplicate index leaves channel 5 unmapped)
+		assert!(SurroundParams::parse("642014423").is_err());
+		// parse_optional falls back safely to None
+		assert_eq!(SurroundParams::parse_optional(Some("bad")), None);
+		assert_eq!(SurroundParams::parse_optional(None), None);
+	}
+
+	#[test]
+	fn audio_config_honors_surround_params_even_when_high_quality() {
+		let sp = SurroundParams::parse("642014523").unwrap();
+		let config = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, true, Some(sp));
+		assert_eq!(config.channels, AudioChannels::Surround51);
+		assert!(config.high_quality);
+		assert_eq!(config.stream_config.streams, 4);
+		assert_eq!(config.stream_config.coupled_streams, 2);
+		assert_eq!(config.stream_config.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
+
+		// Verify libopus accepts the resulting configuration with CBR and high-quality bitrate.
+		let mut encoder = opus::MSEncoder::new(
+			SINK_SAMPLE_RATE,
+			config.stream_config.streams,
+			config.stream_config.coupled_streams,
+			&config.stream_config.mapping[..config.stream_config.channels as usize],
+			opus::Application::LowDelay,
+		)
+		.expect("libopus should accept 4-stream 2-coupled 5.1 layout");
+		encoder.set_vbr(false).expect("set_vbr(false) should succeed");
+		encoder
+			.set_bitrate(opus::Bitrate::Bits(config.stream_config.bitrate as i32))
+			.expect("set_bitrate should succeed");
+	}
+
+	#[test]
+	fn audio_config_without_surround_params_preserves_default_behavior() {
+		let high_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, true, None);
+		assert_eq!(high_51.stream_config, OPUS_HIGH_SURROUND51);
+
+		let normal_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, false, None);
+		assert_eq!(normal_51.stream_config, OPUS_SURROUND51);
+
+		// Mismatched channel count in surround_params is ignored.
+		let sp = SurroundParams::parse("642014523").unwrap();
+		let stereo = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
+		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
 	}
 }

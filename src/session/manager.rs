@@ -646,6 +646,7 @@ impl SessionManager {
 			keys: SessionKeys::new(key, i64::from_le_bytes(key_id) & 0x7fff_ffff),
 			audio_channels: request.audio_channels,
 			audio_channel_mask: channel_mask(request.audio_channels),
+			surround_params: None,
 			hdr: request.hdr,
 		})
 		.await
