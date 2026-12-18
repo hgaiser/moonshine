@@ -1,4 +1,5 @@
 use crate::sandbox::SandboxConfig;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
@@ -17,12 +18,15 @@ use crate::session::SessionKeysSender;
 use crate::session::SessionState;
 use crate::session::browser::BrowserStream;
 use crate::session::compositor::CompositorConfig;
+use crate::session::guest_list::{self, Admission, Answer, GuestList, ListError, refusal};
 use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::{AudioChannels, AudioConfig};
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::control::ControlStreamConfig;
+use crate::session::stream::control::input::pointer::OWNER;
+use crate::session::stream::control::{GuestJoin, GuestPermission};
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{StatsSender, StreamEvent, StreamInfo};
@@ -64,8 +68,12 @@ impl StreamMove {
 /// A snapshot of the current session.
 /// A device that joins the running game beside the owner's, between its `/resume` and its PLAY.
 struct PendingGuest {
-	/// The device's certificate fingerprint.
-	fingerprint: Option<String>,
+	/// Its number in the guest list.
+	id: u32,
+	/// The device's name.
+	name: String,
+	/// What it may do as a guest; `None` streams with the device's own permissions.
+	permission: Option<GuestPermission>,
 	keys_tx: SessionKeysSender,
 	/// What the device asked for in its ANNOUNCE.
 	contexts: Option<(VideoStreamContext, AudioStreamContext)>,
@@ -76,15 +84,30 @@ struct PendingGuest {
 }
 
 /// How long a joining device has for its RTSP handshake.
-const GUEST_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const GUEST_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl PendingGuest {
 	fn name(&self) -> String {
-		match &self.fingerprint {
-			Some(fingerprint) => fingerprint.chars().take(8).collect(),
-			None => "without a certificate".to_string(),
-		}
+		self.name.clone()
 	}
+}
+
+/// What becomes of a device that resumes the running game.
+#[derive(Debug)]
+pub(crate) enum Join {
+	/// It does not join beside the owner: it resumes the game as its owner.
+	NotAGuest,
+	/// It joins; its RTSP handshake follows.
+	Joins,
+	/// Another device's handshake runs; it asks again soon.
+	Busy,
+	/// It waits for the owner's answer; it asks again when the owner lets it in.
+	Wait {
+		id: u32,
+		answer: tokio::sync::oneshot::Receiver<Answer>,
+	},
+	/// It may not join, and is told this.
+	Refused(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +174,8 @@ pub enum SessionShutdownReason {
 	CompositorStopped,
 	/// A guest's device left; this ends only the guest's streams.
 	GuestLeft,
+	/// The owner removed a guest, or its time ended; this ends only the guest's streams.
+	GuestRemoved,
 }
 
 struct SessionManagerInner {
@@ -224,6 +249,13 @@ struct SessionManagerInner {
 	/// session's input handler shares it, so a resume by another device applies its own.
 	input_permissions: Arc<AtomicU32>,
 
+	/// The guests of the running game.
+	guest_list: GuestList,
+
+	/// Why each device's stream of the game ended, when the host ended it (it was removed, or
+	/// the game ended), for `/serverinfo`; until the device streams again.
+	last_failures: HashMap<String, &'static str>,
+
 	/// When the current session was initialized.
 	session_started: Option<SystemTime>,
 
@@ -268,8 +300,34 @@ impl SessionManagerInner {
 		self.session_client = None;
 		self.moved = None;
 		self.pending_guest = None;
+		// What devices were told about this game is old news now; its guests learn it ended.
+		self.last_failures.clear();
+		for fingerprint in self.guest_list.end_game() {
+			self.last_failures.insert(fingerprint, refusal::GAME_OVER);
+		}
 		self.session_started = None;
 		self.stop = ShutdownManager::new();
+	}
+
+	/// End guest `id`'s streams, if they run, and tell its device `why`.
+	fn end_guest(&mut self, id: u32, fingerprint: String, why: &'static str) {
+		if let Some(SessionState::Active(active)) = self.session.as_ref()
+			&& let Some(link) = active.guest(id)
+		{
+			tracing::info!("Guest {} leaves the game: {why}.", link.name);
+			link.end(SessionShutdownReason::GuestRemoved);
+		}
+		if self.pending_guest.as_ref().is_some_and(|guest| guest.id == id) {
+			self.pending_guest = None;
+		}
+		self.last_failures.insert(fingerprint, why);
+	}
+
+	/// End the places of the guests whose time ended.
+	fn expire_guests(&mut self) {
+		for place in self.guest_list.expire(SystemTime::now()) {
+			self.end_guest(place.id, place.fingerprint, refusal::EXPIRED);
+		}
 	}
 }
 
@@ -346,6 +404,8 @@ impl SessionManager {
 			moved: None,
 			pending_guest: None,
 			input_permissions: Arc::new(AtomicU32::new(Permissions::SESSION)),
+			guest_list: GuestList::default(),
+			last_failures: HashMap::new(),
 			session_started: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
@@ -520,6 +580,9 @@ impl SessionManager {
 			{
 				guard.moved = None;
 			}
+			if let Some(fingerprint) = &fingerprint {
+				guard.last_failures.remove(fingerprint);
+			}
 			guard.session_client = fingerprint;
 			guard
 				.input_permissions
@@ -671,11 +734,25 @@ impl SessionManager {
 					let result = match guest.contexts {
 						Some((video, audio)) if guest.since.elapsed() < GUEST_HANDSHAKE => {
 							let stop = guard.stop.clone();
-							// The device's input, as far as a guest may give it.
-							let permission = guard.control_config.guest_permission;
-							let input = guest.permissions.0 & Permissions::SESSION & permission.input();
-							tracing::info!("Guest {name} joins with the {permission:?} permission.");
-							active.start_guest(name, guest.keys_tx.subscribe(), video, audio, input, &stop)
+							// The device's input, as far as its guest permission goes.
+							let device_input = guest.permissions.0 & Permissions::SESSION;
+							let input = match guest.permission {
+								Some(permission) => {
+									tracing::info!("Guest {name} joins with the {permission:?} permission.");
+									device_input & permission.input()
+								},
+								None => {
+									tracing::info!("Device {name} streams beside the owner with its own permissions.");
+									device_input
+								},
+							};
+							let device = crate::session::GuestDevice {
+								id: guest.id,
+								name,
+								device_input,
+								input,
+							};
+							active.start_guest(device, guest.keys_tx.subscribe(), video, audio, &stop)
 						},
 						_ => {
 							tracing::warn!("Guest {name} sent PLAY without a timely ANNOUNCE.");
@@ -923,35 +1000,208 @@ impl SessionManager {
 		guard.keys_tx.as_ref().map(|keys| keys.borrow().ids)
 	}
 
-	/// A device resumes the running game. It joins as a guest when the owner's device streams and
-	/// it is another device that the stream did not move to; it then streams beside the owner,
-	/// with `keys`. Returns whether it joins; otherwise the caller resumes it as the owner.
+	/// A device resumes the running game. It joins it when it is another device than the owner's,
+	/// and not the one the stream moved to: it then streams beside the owner, with `keys`, as
+	/// `guest_join` says. With `off`, it joins only while the owner's device streams, and takes the
+	/// game over otherwise. `name` is the device's name.
 	pub(crate) async fn join_as_guest(
 		&self,
 		fingerprint: Option<&str>,
+		name: &str,
 		permissions: Permissions,
 		keys: &SessionKeyData,
-	) -> bool {
+	) -> Join {
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
-			return false;
+			return Join::NotAGuest;
 		};
 		let owner = guard.session_client.as_deref();
 		let moved_here = guard.moved.as_ref().is_some_and(|moved| moved.kept_by(fingerprint));
-		if !active.owner_connected() || fingerprint == owner || moved_here || fingerprint.is_none() {
-			return false;
+		let Some(fingerprint) = fingerprint else {
+			return Join::NotAGuest;
+		};
+		// A device the owner refused does not get the game, also while the owner's is away.
+		if guard.control_config.guest_join != GuestJoin::Off
+			&& Some(fingerprint) != owner
+			&& guard.guest_list.is_blocked(fingerprint)
+		{
+			tracing::info!("Device {name} cannot resume the running game: {}.", refusal::REVOKED);
+			return Join::Refused(refusal::REVOKED);
+		}
+		let policy = guard.control_config.guest_join;
+		if Some(fingerprint) == owner || moved_here || owner.is_none() {
+			return Join::NotAGuest;
+		}
+		// With guests, the game stays the owner's while its device is away, as in Rubylight: only
+		// the owner's device resumes it, and another device takes it over only with Continue
+		// here. Without guests, a device takes it over as before.
+		if !active.owner_connected() && policy == GuestJoin::Off {
+			return Join::NotAGuest;
+		}
+		guard.expire_guests();
+		let default = guard.control_config.guest_permission;
+		let admission = guard
+			.guest_list
+			.admit(policy, fingerprint, name, default, SystemTime::now());
+		let (id, permission) = match admission {
+			Admission::Join { id, permission } => (id, permission),
+			Admission::Wait { id, answer } => {
+				tracing::info!("Device {name} asks to join the running game; the owner answers.");
+				return Join::Wait { id, answer };
+			},
+			Admission::Refused(why) => {
+				tracing::info!("Device {name} cannot join the running game: {why}.");
+				return Join::Refused(why);
+			},
+		};
+		// One RTSP handshake at a time: another device's that runs goes first.
+		if guard.pending_guest().is_some_and(|pending| pending.id != id) {
+			tracing::trace!("Device {name} waits for another device's handshake.");
+			return Join::Busy;
 		}
 		let (keys_tx, _) = watch::channel(keys.clone());
-		let guest = PendingGuest {
-			fingerprint: fingerprint.map(str::to_string),
+		guard.last_failures.remove(fingerprint);
+		guard.pending_guest = Some(PendingGuest {
+			id,
+			name: name.to_string(),
+			permission,
 			keys_tx,
 			contexts: None,
 			since: std::time::Instant::now(),
 			permissions,
+		});
+		tracing::info!("Device {name} joins the running game as number {id}.");
+		Join::Joins
+	}
+
+	/// Nobody answered the join of device `id` in time. Whether it still waited.
+	pub(crate) async fn give_up_join(&self, id: u32) -> bool {
+		let gave_up = self.inner.lock().await.guest_list.give_up(id);
+		if gave_up {
+			tracing::info!("Nobody answered the join of device {id}.");
+		}
+		gave_up
+	}
+
+	/// What happens when another device joins the running game.
+	pub(crate) async fn guest_join(&self) -> crate::session::stream::control::GuestJoin {
+		self.inner.lock().await.control_config.guest_join
+	}
+
+	/// End the places of the guests whose time ended.
+	pub(crate) async fn expire_guests(&self) {
+		self.inner.lock().await.expire_guests();
+	}
+
+	/// Why the host ended the stream of device `fingerprint`, if it did (`/serverinfo`).
+	pub(crate) async fn last_failure(&self, fingerprint: &str) -> Option<&'static str> {
+		self.inner.lock().await.last_failures.get(fingerprint).copied()
+	}
+
+	/// The guest list as device `caller` sees it; `name` names a device by its fingerprint.
+	pub(crate) async fn guests(&self, caller: &str, name: impl Fn(&str) -> String) -> guest_list::GuestsView {
+		let mut guard = self.inner.lock().await;
+		guard.expire_guests();
+		let active = match guard.session.as_ref() {
+			Some(SessionState::Active(active)) => Some(active),
+			_ => None,
 		};
-		tracing::info!("Device {} joins the running game as a guest.", guest.name());
-		guard.pending_guest = Some(guest);
-		true
+		let places = guard.guest_list.places();
+		let guests = places
+			.iter()
+			.map(|place| guest_list::GuestView {
+				id: place.id,
+				name: place.name.clone(),
+				permission: place.permission.as_str(),
+				streaming: active.is_some_and(|active| active.guest(place.id).is_some()),
+				since: guest_list::unix_seconds(place.since),
+				expires: place.expires.map(guest_list::unix_seconds),
+			})
+			.collect();
+		let holder = active.map_or(OWNER, |active| active.pointer_holder());
+		guest_list::GuestsView::new(
+			guard.control_config.guest_join,
+			guard.control_config.guest_permission,
+			guard.session.is_some() && guard.session_client.as_deref() == Some(caller),
+			places
+				.iter()
+				.find(|place| place.fingerprint == caller)
+				.map(|place| place.id),
+			guard.session.as_ref().and(guard.session_client.as_deref()).map(name),
+			(holder != OWNER).then_some(holder),
+			guests,
+			guard.guest_list.waiting(),
+		)
+	}
+
+	/// Device `caller` acts on the guest list. Returns when the time of a guest let in ends, if
+	/// it does.
+	pub(crate) async fn guest_action(
+		&self,
+		caller: &str,
+		action: guest_list::Action,
+	) -> Result<Option<SystemTime>, guest_list::ActionError> {
+		use guest_list::{Action, ActionError};
+		let mut guard = self.inner.lock().await;
+		if guard.session.is_none() {
+			return Err(ActionError::NoGame);
+		}
+		if guard.session_client.as_deref() != Some(caller) {
+			return Err(ActionError::NotOwner);
+		}
+		guard.expire_guests();
+		match action {
+			Action::Approve {
+				id,
+				permission,
+				seconds,
+			} => {
+				let permission = permission.unwrap_or(guard.control_config.guest_permission);
+				let place = guard.guest_list.approve(id, permission, seconds, SystemTime::now())?;
+				tracing::info!("The owner lets {} in with the {permission:?} permission.", place.name);
+				return Ok(place.expires);
+			},
+			Action::Deny(id) => {
+				guard.guest_list.deny(id)?;
+				tracing::info!("The owner does not let device {id} in.");
+			},
+			Action::Kick(id) => {
+				let place = guard.guest_list.kick(id)?;
+				guard.end_guest(place.id, place.fingerprint, refusal::KICKED);
+			},
+			Action::Revoke(id) => {
+				let fingerprint = guard.guest_list.revoke(id)?;
+				guard.end_guest(id, fingerprint, refusal::REVOKED);
+			},
+			Action::Permission { id, permission } => {
+				guard.guest_list.set_permission(id, permission)?;
+				tracing::info!("Guest {id} now has the {permission:?} permission.");
+				if let Some(SessionState::Active(active)) = guard.session.as_ref()
+					&& let Some(link) = active.guest(id)
+				{
+					link.input.set_permissions(link.device_input & permission.input());
+				}
+			},
+			Action::KeyboardMouse(id) => {
+				let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+					return Err(ActionError::NoGame);
+				};
+				match id {
+					None => active.give_pointer(OWNER),
+					Some(id) => {
+						guard.guest_list.place(id).ok_or(ListError::NotFound)?;
+						let link = active
+							.guest(id)
+							.ok_or(ListError::Invalid("That guest does not stream now."))?;
+						if link.input.permissions().load(Ordering::Relaxed) & Permissions::MOUSE == 0 {
+							return Err(ListError::Invalid("That guest may not use the keyboard and mouse.").into());
+						}
+						active.give_pointer(id);
+					},
+				}
+			},
+		}
+		Ok(None)
 	}
 
 	/// Update the session keys for the active session.

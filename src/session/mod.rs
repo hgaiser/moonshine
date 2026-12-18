@@ -44,6 +44,7 @@ use self::stream::video::VideoStreamConfig;
 pub mod application;
 pub mod browser;
 pub mod compositor;
+pub(crate) mod guest_list;
 pub mod inhibit;
 pub mod manager;
 pub mod stream;
@@ -568,13 +569,18 @@ impl ActiveSession {
 	/// asks to.
 	pub(crate) fn start_guest(
 		&self,
-		name: String,
+		device: GuestDevice,
 		keys_rx: SessionKeysReceiver,
 		video: VideoStreamContext,
 		audio: AudioStreamContext,
-		input_permissions: u32,
 		session_stop: &ShutdownManager<SessionShutdownReason>,
 	) -> Result<(), ()> {
+		let GuestDevice {
+			id,
+			name,
+			device_input,
+			input: input_permissions,
+		} = device;
 		let guest_stop = ShutdownManager::new();
 		// The guest's streams end with the session, and the session finishes stopping only after
 		// they did: they hold the session's ports and the GPU.
@@ -615,6 +621,7 @@ impl ActiveSession {
 			.controls
 			.input
 			.guest(
+				id,
 				guest_stop.clone(),
 				Arc::new(AtomicU32::new(input_permissions)),
 				(video.width, video.height),
@@ -634,6 +641,8 @@ impl ActiveSession {
 			.start_guest(&audio, keys_rx.clone(), guest_stop.clone())
 			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
 		self.controls.guests.add(Arc::new(GuestLink {
+			id,
+			device_input,
 			keys_rx,
 			video,
 			audio_start,
@@ -644,11 +653,38 @@ impl ActiveSession {
 		Ok(())
 	}
 
+	/// The guest numbered `id` in the guest list, while its streams run.
+	pub(crate) fn guest(&self, id: u32) -> Option<Arc<GuestLink>> {
+		self.controls.guests.by_id(id)
+	}
+
+	/// The client that holds the session's pointer: a guest's number, or the owner's (0).
+	pub(crate) fn pointer_holder(&self) -> u32 {
+		self.controls.input.pointer_holder()
+	}
+
+	/// Give the session's pointer to a guest's number, or to the owner's (0).
+	pub(crate) fn give_pointer(&self, client: u32) {
+		self.controls.input.give_pointer(client);
+	}
+
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.
 	/// It fires once the client's first video PING arrives.
 	pub(crate) fn reset_video_stream(&self) {
 		self.video_handle.request_reset();
 	}
+}
+
+/// A device that joins the running game beside the owner.
+pub(crate) struct GuestDevice {
+	/// Its number in the guest list.
+	pub id: u32,
+	/// Its name, for the log.
+	pub name: String,
+	/// The inputs its device permissions allow ([`crate::clients::Permissions`] bits).
+	pub device_input: u32,
+	/// The inputs it may send now: those, as far as its guest permission goes.
+	pub input: u32,
 }
 
 /// A guest's width or height as its encoder takes it: even, for 4:2:0, and from 64 to 8192.

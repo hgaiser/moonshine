@@ -277,10 +277,11 @@ impl InputHandler {
 
 	/// The input handler of a guest beside the owner of `self`: the same compositor and pointer,
 	/// and its own gamepads, which come after the owner's as the next players and stop with
-	/// `stop`. `permissions` are the inputs the guest may send, without touch and pen. Its
-	/// stream is `stream` in size.
+	/// `stop`. `id` is the guest's number in the guest list. `permissions` are the inputs the
+	/// guest may send, without touch and pen. Its stream is `stream` in size.
 	pub fn guest(
 		&self,
+		id: u32,
 		stop: ShutdownManager<SessionShutdownReason>,
 		permissions: Arc<AtomicU32>,
 		stream: (u32, u32),
@@ -291,10 +292,7 @@ impl InputHandler {
 			self.gamepad_config.clone(),
 			self.device_tag.clone(),
 			permissions,
-			Client::Guest {
-				id: self.pointer.new_guest(),
-				stream,
-			},
+			Client::Guest { id, stream },
 			self.pointer.clone(),
 		)
 	}
@@ -304,7 +302,10 @@ impl InputHandler {
 		let buttons = self.pointer.leave(self.client.id());
 		let keys = std::mem::take(&mut *self.keys_down());
 		if !buttons.is_empty() || !keys.is_empty() {
-			tracing::debug!("A leaving guest lets go of buttons {buttons:?} and keys {keys:?}.");
+			tracing::debug!(
+				"Guest {} lets go of buttons {buttons:?} and keys {keys:?}.",
+				self.client.id()
+			);
 		}
 		for code in buttons {
 			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
@@ -312,6 +313,29 @@ impl InputHandler {
 		for code in keys {
 			self.compositor.send(SeatEvent::Key { code, pressed: false });
 		}
+	}
+
+	/// Change the inputs a guest may send. A guest that may no longer use the keyboard or the
+	/// mouse lets go of what it holds, as if it left.
+	pub fn set_permissions(&self, permissions: u32) {
+		let before = self.permissions.swap(permissions, Ordering::Relaxed);
+		let taken = before & !permissions;
+		if taken & (Permissions::KEYBOARD | Permissions::MOUSE) != 0 {
+			self.leave();
+		}
+	}
+
+	/// Give the session's pointer to client `client` (a guest's number, or the owner's), and let
+	/// go of the buttons of the client that held it.
+	pub fn give_pointer(&self, client: u32) {
+		for code in self.pointer.give(client, Instant::now()) {
+			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+		}
+	}
+
+	/// The client that holds the session's pointer: a guest's number, or the owner's.
+	pub fn pointer_holder(&self) -> u32 {
+		self.pointer.holder()
 	}
 
 	/// The keys a guest pressed and did not let go yet. Empty for the owner.
