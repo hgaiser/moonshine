@@ -84,6 +84,11 @@ pub struct ControlStreamConfig {
 	/// controllers) or `controller-keyboard-mouse` (also the shared keyboard and the pointer).
 	/// The device's own permissions still apply.
 	pub guest_permission: GuestPermission,
+
+	/// Seconds the session waits for the owner's device while a guest streams. When the owner's
+	/// device leaves and no guest streams, the session ends after the stream timeout as before.
+	/// 0 lets the session end after the stream timeout also while guests stream.
+	pub owner_away: u64,
 }
 
 impl Default for ControlStreamConfig {
@@ -93,6 +98,7 @@ impl Default for ControlStreamConfig {
 			gamepad: GamepadConfig::default(),
 			guest_join: GuestJoin::default(),
 			guest_permission: GuestPermission::default(),
+			owner_away: guests::OWNER_AWAY,
 		}
 	}
 }
@@ -449,6 +455,7 @@ impl ControlStream {
 	pub fn start(
 		self,
 		stream_timeout: u64,
+		owner_away: u64,
 		context: ControlStreamContext,
 		video_handle: VideoStreamHandle,
 		audio_trigger: StartSignal,
@@ -466,6 +473,7 @@ impl ControlStream {
 		tokio::spawn(async move {
 			run_control_loop(
 				stream_timeout,
+				owner_away,
 				host,
 				video_handle,
 				audio_trigger,
@@ -700,6 +708,7 @@ fn send_hdr_state(
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
+	owner_away: u64,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
 	audio_trigger: StartSignal,
@@ -717,6 +726,9 @@ async fn run_control_loop(
 
 	keepalive.touch();
 	let timeout = Duration::from_secs(stream_timeout);
+	let owner_away = Duration::from_secs(owner_away);
+	// When a guest was connected last.
+	let mut guest_seen: Option<Instant> = None;
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
 	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
@@ -754,10 +766,24 @@ async fn run_control_loop(
 	let mut guests = ConnectedGuests::new();
 
 	while !stop_session_manager.is_shutdown_triggered() {
-		// Check if the timeout has passed.
-		if keepalive.elapsed() > timeout {
-			tracing::info!("Stopping because no client was connected for {stream_timeout} seconds.");
-			break;
+		// Stop when nobody streams any more, or the owner's device stayed away too long.
+		if !guests.is_empty() {
+			guest_seen = Some(Instant::now());
+		}
+		let guests_quiet = guest_seen.map_or(Duration::MAX, |seen| seen.elapsed());
+		match guests::alone(keepalive.elapsed(), guests_quiet, timeout, owner_away) {
+			Some(guests::Alone::NoClient) => {
+				tracing::info!("Stopping because no client was connected for {stream_timeout} seconds.");
+				break;
+			},
+			Some(guests::Alone::OwnerAway) => {
+				tracing::info!(
+					"Stopping because the owner's device was away for {} seconds while guests streamed.",
+					owner_away.as_secs()
+				);
+				break;
+			},
+			None => {},
 		}
 
 		// A guest that went silent, or whose streams stopped, leaves.

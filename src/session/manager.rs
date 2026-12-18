@@ -821,10 +821,12 @@ impl SessionManager {
 		let mut guard = self.inner.lock().await;
 		let video_config = guard.video_config.clone();
 		let stream_timeout = guard.stream_timeout;
+		let owner_away = guard.control_config.owner_away;
 		match launched
 			.start(
 				video_config,
 				stream_timeout,
+				owner_away,
 				video_stream_context,
 				audio_stream_context,
 				stop,

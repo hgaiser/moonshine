@@ -327,10 +327,12 @@ impl LaunchedSession {
 		&self.context
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn start(
 		self,
 		video_config: VideoStreamConfig,
 		stream_timeout: u64,
+		owner_away: u64,
 		video_ctx: VideoStreamContext,
 		audio_ctx: AudioStreamContext,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -394,6 +396,7 @@ impl LaunchedSession {
 		let control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		control_stream.start(
 			stream_timeout,
+			owner_away,
 			control_ctx,
 			video_handle,
 			audio_trigger,
