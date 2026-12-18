@@ -732,6 +732,7 @@ async fn run_benchmark(
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
+		surround_params: None,
 		hdr: args.hdr,
 	};
 
