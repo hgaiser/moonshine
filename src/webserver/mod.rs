@@ -1095,7 +1095,11 @@ impl Webserver {
 		// Another device than the owner's, while the owner's streams: it streams beside it.
 		if self
 			.session_manager
-			.join_as_guest(peer_cert_fingerprint.as_deref(), &keys)
+			.join_as_guest(
+				peer_cert_fingerprint.as_deref(),
+				self.device_permissions(&peer_cert_fingerprint),
+				&keys,
+			)
 			.await
 		{
 			return resume_response(local_address, self.rtsp_port);

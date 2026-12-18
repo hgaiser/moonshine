@@ -2,8 +2,10 @@
 //!
 //! A guest connects to the session's control port with the connect data of its own IDs. Its
 //! messages are sealed with its own keys, and they drive its own encoder: key frame requests,
-//! reference frame invalidations and acknowledgements, and its start. Its input does not reach
-//! the session yet.
+//! reference frame invalidations and acknowledgements, and its start. Its input goes to the
+//! session as its permission allows: its own gamepads, as the next players, and with
+//! `controller-keyboard-mouse` the shared keyboard and the one pointer (see
+//! [`super::input::pointer`]). Everything else a guest asks for is the owner's to ask.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,11 +13,41 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use super::FeedbackCommand;
+use super::input::InputHandler;
+use crate::clients::Permissions;
 
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
+
+/// What a guest may do in the session, besides watching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuestPermission {
+	/// Watch and listen only.
+	View,
+	/// Its own controllers.
+	#[default]
+	Controller,
+	/// Its own controllers, the shared keyboard, and the pointer when nobody else uses it.
+	ControllerKeyboardMouse,
+}
+
+impl GuestPermission {
+	/// The inputs this lets a guest send ([`Permissions`] bits).
+	pub(crate) fn input(self) -> u32 {
+		match self {
+			Self::View => 0,
+			Self::Controller => Permissions::CONTROLLER,
+			Self::ControllerKeyboardMouse => Permissions::CONTROLLER | Permissions::KEYBOARD | Permissions::MOUSE,
+		}
+	}
+}
 
 /// What the control stream needs of a guest's streams.
 pub(crate) struct GuestLink {
@@ -28,11 +60,14 @@ pub(crate) struct GuestLink {
 	pub stop: ShutdownManager<SessionShutdownReason>,
 	/// The guest's device, for the log.
 	pub name: String,
+	/// Where the guest's input goes.
+	pub input: InputHandler,
 }
 
 impl GuestLink {
-	/// End the guest's streams.
+	/// End the guest's streams, and give the pointer back to the owner.
 	pub(crate) fn end(&self, reason: SessionShutdownReason) {
+		self.input.leave();
 		let _ = self.stop.trigger_shutdown(reason);
 	}
 }
@@ -90,15 +125,21 @@ pub(crate) struct ConnectedGuest {
 	pub last_seen: Instant,
 	/// Whether the guest's streams were started.
 	pub started: bool,
+	/// What its gamepads send back to it (rumble, lights, motion), and where that waits.
+	pub feedback_tx: mpsc::Sender<FeedbackCommand>,
+	pub feedback_rx: mpsc::Receiver<FeedbackCommand>,
 }
 
 impl ConnectedGuest {
 	pub(crate) fn new(link: Arc<GuestLink>) -> Self {
+		let (feedback_tx, feedback_rx) = mpsc::channel(64);
 		Self {
 			link,
 			sequence_number: 0,
 			last_seen: Instant::now(),
 			started: false,
+			feedback_tx,
+			feedback_rx,
 		}
 	}
 }
@@ -113,4 +154,29 @@ pub(crate) fn silent(guests: &ConnectedGuests, timeout: Duration) -> Vec<tokio_e
 		.filter(|(_, guest)| guest.last_seen.elapsed() > timeout || guest.link.stop.is_shutdown_triggered())
 		.map(|(peer, _)| *peer)
 		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::GuestPermission;
+	use crate::clients::Permissions;
+
+	#[test]
+	fn a_guest_permission_reads_as_rubylight_writes_it() {
+		#[derive(serde::Deserialize)]
+		struct Setting {
+			permission: GuestPermission,
+		}
+		let read = |value: &str| toml::from_str::<Setting>(&format!("permission = \"{value}\"")).map(|s| s.permission);
+		assert_eq!(read("view").unwrap(), GuestPermission::View);
+		assert_eq!(read("controller").unwrap(), GuestPermission::Controller);
+		assert_eq!(
+			read("controller-keyboard-mouse").unwrap(),
+			GuestPermission::ControllerKeyboardMouse
+		);
+		assert!(read("keyboard").is_err());
+		assert_eq!(GuestPermission::default(), GuestPermission::Controller);
+		assert_eq!(GuestPermission::View.input(), 0);
+		assert_eq!(GuestPermission::ControllerKeyboardMouse.input() & Permissions::TOUCH, 0);
+	}
 }

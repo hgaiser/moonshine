@@ -71,6 +71,8 @@ struct PendingGuest {
 	contexts: Option<(VideoStreamContext, AudioStreamContext)>,
 	/// A handshake that takes longer than [`GUEST_HANDSHAKE`] is given up.
 	since: std::time::Instant,
+	/// What the device may do.
+	permissions: Permissions,
 }
 
 /// How long a joining device has for its RTSP handshake.
@@ -669,7 +671,11 @@ impl SessionManager {
 					let result = match guest.contexts {
 						Some((video, audio)) if guest.since.elapsed() < GUEST_HANDSHAKE => {
 							let stop = guard.stop.clone();
-							active.start_guest(name, guest.keys_tx.subscribe(), video, audio, &stop)
+							// The device's input, as far as a guest may give it.
+							let permission = guard.control_config.guest_permission;
+							let input = guest.permissions.0 & Permissions::SESSION & permission.input();
+							tracing::info!("Guest {name} joins with the {permission:?} permission.");
+							active.start_guest(name, guest.keys_tx.subscribe(), video, audio, input, &stop)
 						},
 						_ => {
 							tracing::warn!("Guest {name} sent PLAY without a timely ANNOUNCE.");
@@ -920,7 +926,12 @@ impl SessionManager {
 	/// A device resumes the running game. It joins as a guest when the owner's device streams and
 	/// it is another device that the stream did not move to; it then streams beside the owner,
 	/// with `keys`. Returns whether it joins; otherwise the caller resumes it as the owner.
-	pub(crate) async fn join_as_guest(&self, fingerprint: Option<&str>, keys: &SessionKeyData) -> bool {
+	pub(crate) async fn join_as_guest(
+		&self,
+		fingerprint: Option<&str>,
+		permissions: Permissions,
+		keys: &SessionKeyData,
+	) -> bool {
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
 			return false;
@@ -936,6 +947,7 @@ impl SessionManager {
 			keys_tx,
 			contexts: None,
 			since: std::time::Instant::now(),
+			permissions,
 		};
 		tracing::info!("Device {} joins the running game as a guest.", guest.name());
 		guard.pending_guest = Some(guest);

@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use crate::session::stream::client_ids::Connect;
+pub use guests::GuestPermission;
 use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
 
 use self::input::gamepad::GamepadConfig;
@@ -73,6 +74,11 @@ pub struct ControlStreamConfig {
 
 	/// Configuration for gamepad input remapping (e.g. hold-to-Home).
 	pub gamepad: GamepadConfig,
+
+	/// What a device that streams beside the owner may do: `view`, `controller` (its own
+	/// controllers) or `controller-keyboard-mouse` (also the shared keyboard and the pointer).
+	/// The device's own permissions still apply.
+	pub guest_permission: GuestPermission,
 }
 
 impl Default for ControlStreamConfig {
@@ -80,6 +86,7 @@ impl Default for ControlStreamConfig {
 		Self {
 			port: 47999,
 			gamepad: GamepadConfig::default(),
+			guest_permission: GuestPermission::default(),
 		}
 	}
 }
@@ -529,10 +536,12 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 }
 
 /// What a guest's message did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum GuestEvent {
 	/// The guest started its streams.
 	Started,
+	/// The guest's input, for its input handler.
+	Input(Vec<u8>),
 	Other,
 }
 
@@ -576,9 +585,7 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			tracing::info!("Guest {} started its streams.", guest.link.name);
 			return GuestEvent::Started;
 		},
-		ControlMessage::InputData(_) => {
-			tracing::trace!("Ignoring input of guest {}.", guest.link.name);
-		},
+		ControlMessage::InputData(event) => return GuestEvent::Input(event.to_vec()),
 		_ => {},
 	}
 	GuestEvent::Other
@@ -861,6 +868,22 @@ async fn run_control_loop(
 			});
 		}
 
+		// The guests' feedback goes to each guest, with its keys.
+		for (peer_id, guest) in guests.iter_mut() {
+			while let Ok(command) = guest.feedback_rx.try_recv() {
+				let key = guest.link.keys_rx.borrow().clone();
+				send_to_peer(
+					&mut host,
+					*peer_id,
+					&key,
+					guest.sequence_number,
+					&command.as_packet(),
+					"guest feedback",
+				);
+				guest.sequence_number += 1;
+			}
+		}
+
 		// Send the feedback messages that are waiting. Without a client they are dropped.
 		while let Ok(command) = feedback_rx.try_recv() {
 			let Some(peer_id) = connected_peer else {
@@ -948,7 +971,14 @@ async fn run_control_loop(
 				peer_id, ref packet, ..
 			})) => {
 				if let Some(guest) = guests.get_mut(&peer_id) {
-					if guest_message(guest, packet.data()) == GuestEvent::Started && context.hdr {
+					let event = guest_message(guest, packet.data());
+					if let GuestEvent::Input(event) = event {
+						let _ = guest
+							.link
+							.input
+							.handle_raw_input(&event, guest.feedback_tx.clone())
+							.await;
+					} else if event == GuestEvent::Started && context.hdr {
 						// The guest's stream has the session's HDR mode.
 						let state = hdr_metadata_rx.borrow().clone();
 						let key = guest.link.keys_rx.borrow().clone();
