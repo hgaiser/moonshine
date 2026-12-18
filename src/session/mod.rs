@@ -657,6 +657,7 @@ impl ActiveSession {
 		keys_rx: SessionKeysReceiver,
 		video: VideoStreamContext,
 		audio: AudioStreamContext,
+		input_permissions: u32,
 		session_stop: &ShutdownManager<SessionShutdownReason>,
 	) -> Result<(), ()> {
 		let guest_stop = ShutdownManager::new();
@@ -695,6 +696,15 @@ impl ActiveSession {
 				video.height
 			);
 		}
+		let input = self
+			.controls
+			.input
+			.guest(
+				guest_stop.clone(),
+				Arc::new(AtomicU32::new(input_permissions)),
+				(video.width, video.height),
+			)
+			.map_err(|()| tracing::error!("Failed to start a guest's input"))?;
 		let video = self
 			.video_port
 			.start_client(
@@ -714,6 +724,7 @@ impl ActiveSession {
 			audio_start,
 			stop: guest_stop,
 			name,
+			input,
 		}));
 		Ok(())
 	}

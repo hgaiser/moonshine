@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use self::gamepad::ControllerIdentity;
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
+use self::pointer::{Claim, PointerShare};
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PenToolKind, PointerEventKind, Touch};
 use crate::session::compositor::input::{CompositorInput, scroll};
@@ -29,6 +30,7 @@ use crate::session::stream::control::FeedbackCommand;
 pub(crate) mod gamepad;
 mod keyboard;
 mod mouse;
+pub(crate) mod pointer;
 mod remap;
 mod touch;
 pub(crate) mod virtual_pad;
@@ -168,7 +170,48 @@ pub(crate) struct InputHandler {
 	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
 	/// The inputs the session's device may send ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
+	gamepad_config: GamepadConfig,
+	device_tag: String,
+	/// The session's one pointer, which the owner and the guests share.
+	pointer: PointerShare,
+	/// Whose input this handles.
+	client: Client,
+	/// The keys a guest holds, which go when it leaves.
+	keys_down: std::sync::Mutex<Vec<u32>>,
 }
+
+/// Whose input an [`InputHandler`] handles.
+#[derive(Clone, Copy, Debug)]
+enum Client {
+	Owner,
+	/// A guest, with its number in the pointer share and the size of its stream, which shows the
+	/// output between black bars where the shapes differ.
+	Guest {
+		id: u32,
+		stream: (u32, u32),
+	},
+}
+
+impl Client {
+	fn id(self) -> u32 {
+		match self {
+			Self::Owner => pointer::OWNER,
+			Self::Guest { id, .. } => id,
+		}
+	}
+
+	/// The first number of the client's pads among the session's pads: the owner's pads keep
+	/// their own index, and each guest gets 16 numbers of its own.
+	fn pad_base(self) -> u8 {
+		match self {
+			Self::Owner => 0,
+			Self::Guest { id, .. } => ((id - 1) % 15 + 1) as u8 * 16,
+		}
+	}
+}
+
+/// The inputs a guest never sends: its touch and pen would fight the owner's.
+const GUEST_NEVER: u32 = Permissions::TOUCH | Permissions::PEN;
 
 impl InputHandler {
 	pub fn new(
@@ -178,7 +221,30 @@ impl InputHandler {
 		device_tag: String,
 		permissions: Arc<AtomicU32>,
 	) -> Result<Self, ()> {
+		Self::start(
+			compositor,
+			stop_session_manager,
+			gamepad_config,
+			device_tag,
+			permissions,
+			Client::Owner,
+			PointerShare::default(),
+		)
+	}
+
+	/// An input handler for `client`, with its own gamepad thread.
+	fn start(
+		compositor: CompositorInput,
+		stop_session_manager: ShutdownManager<SessionShutdownReason>,
+		gamepad_config: GamepadConfig,
+		device_tag: String,
+		permissions: Arc<AtomicU32>,
+		client: Client,
+		pointer: PointerShare,
+	) -> Result<Self, ()> {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
+		let pad_base = client.pad_base();
+		let (thread_config, thread_tag) = (gamepad_config.clone(), device_tag.clone());
 
 		std::thread::spawn(move || {
 			let rt = tokio::runtime::Builder::new_current_thread()
@@ -190,7 +256,8 @@ impl InputHandler {
 				let local = tokio::task::LocalSet::new();
 				local
 					.run_until(async move {
-						run_gamepad_handler(gamepad_rx, stop_session_manager, gamepad_config, device_tag).await;
+						run_gamepad_handler(gamepad_rx, stop_session_manager, thread_config, thread_tag, pad_base)
+							.await;
 					})
 					.await;
 			});
@@ -200,36 +267,130 @@ impl InputHandler {
 			compositor,
 			gamepad_tx,
 			permissions,
+			gamepad_config,
+			device_tag,
+			pointer,
+			client,
+			keys_down: std::sync::Mutex::new(Vec::new()),
 		})
+	}
+
+	/// The input handler of a guest beside the owner of `self`: the same compositor and pointer,
+	/// and its own gamepads, which come after the owner's as the next players and stop with
+	/// `stop`. `permissions` are the inputs the guest may send, without touch and pen. Its
+	/// stream is `stream` in size.
+	pub fn guest(
+		&self,
+		stop: ShutdownManager<SessionShutdownReason>,
+		permissions: Arc<AtomicU32>,
+		stream: (u32, u32),
+	) -> Result<Self, ()> {
+		Self::start(
+			self.compositor.clone(),
+			stop,
+			self.gamepad_config.clone(),
+			self.device_tag.clone(),
+			permissions,
+			Client::Guest {
+				id: self.pointer.new_guest(),
+				stream,
+			},
+			self.pointer.clone(),
+		)
+	}
+
+	/// The guest leaves: the owner holds the pointer again, and the guest's buttons and keys go.
+	pub fn leave(&self) {
+		let buttons = self.pointer.leave(self.client.id());
+		let keys = std::mem::take(&mut *self.keys_down());
+		if !buttons.is_empty() || !keys.is_empty() {
+			tracing::debug!("A leaving guest lets go of buttons {buttons:?} and keys {keys:?}.");
+		}
+		for code in buttons {
+			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+		}
+		for code in keys {
+			self.compositor.send(SeatEvent::Key { code, pressed: false });
+		}
+	}
+
+	/// The keys a guest pressed and did not let go yet. Empty for the owner.
+	fn keys_down(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+		self.keys_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// Note a guest's key press or release, for [`Self::leave`].
+	fn note_key(&self, code: u32, pressed: bool) {
+		if matches!(self.client, Client::Owner) {
+			return;
+		}
+		let mut keys = self.keys_down();
+		keys.retain(|&down| down != code);
+		if pressed {
+			keys.push(code);
+		}
+	}
+
+	/// Whether this client may use the pointer now; it then holds it.
+	fn claim_pointer(&self) -> bool {
+		match self.pointer.claim(self.client.id(), Instant::now()) {
+			Claim::Granted { release } => {
+				for code in release {
+					self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+				}
+				true
+			},
+			Claim::Refused => false,
+		}
 	}
 
 	async fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let needed = event.permission();
-		if self.permissions.load(Ordering::Relaxed) & needed == 0 {
+		let mut allowed = self.permissions.load(Ordering::Relaxed);
+		if matches!(self.client, Client::Guest { .. }) {
+			allowed &= !GUEST_NEVER;
+		}
+		if allowed & needed == 0 {
 			tracing::trace!("Dropping input the device may not send: {event:?}");
+			return Ok(());
+		}
+		if needed == Permissions::MOUSE && !self.claim_pointer() {
+			tracing::trace!("Dropping pointer input: another client holds the pointer.");
 			return Ok(());
 		}
 		match event {
 			InputEvent::KeyDown(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Pressing key: {key:?} (keycode: {code})");
+					self.note_key(code, true);
 					self.compositor.send(SeatEvent::Key { code, pressed: true });
 				}
 			},
 			InputEvent::KeyUp(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Releasing key: {key:?} (keycode: {code})");
+					self.note_key(code, false);
 					self.compositor.send(SeatEvent::Key { code, pressed: false });
 				}
 			},
 			InputEvent::MouseMoveAbsolute(event) => {
 				tracing::trace!("Absolute mouse movement: {event:?}");
-				self.compositor.send(self.compositor.pointer_motion(
-					event.x,
-					event.y,
-					event.screen_width,
-					event.screen_height,
-				));
+				let motion = match self.client {
+					Client::Owner => {
+						self.compositor
+							.pointer_motion(event.x, event.y, event.screen_width, event.screen_height)
+					},
+					Client::Guest { stream, .. } => {
+						let (x, y) = pointer::guest_point(
+							(f64::from(event.x), f64::from(event.y)),
+							(f64::from(event.screen_width), f64::from(event.screen_height)),
+							stream,
+							self.compositor.size(),
+						);
+						SeatEvent::PointerMotion { x, y }
+					},
+				};
+				self.compositor.send(motion);
 			},
 			InputEvent::MouseMoveRelative(event) => {
 				tracing::trace!("Moving mouse relative: {event:?}");
@@ -241,11 +402,13 @@ impl InputHandler {
 			InputEvent::MouseButtonDown(button) => {
 				tracing::trace!("Pressing mouse button: {button:?}");
 				let code: u32 = button.into();
+				self.pointer.button(self.client.id(), code, true);
 				self.compositor.send(SeatEvent::PointerButton { code, pressed: true });
 			},
 			InputEvent::MouseButtonUp(button) => {
 				tracing::trace!("Releasing mouse button: {button:?}");
 				let code: u32 = button.into();
+				self.pointer.button(self.client.id(), code, false);
 				self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
 			},
 			InputEvent::MouseScrollVertical(event) => {
@@ -279,12 +442,21 @@ impl InputHandler {
 				tracing::trace!("Typing clipboard text.");
 				self.compositor.send(SeatEvent::Text(text));
 			},
-			// Gamepad events: forward to gamepad handler thread.
-			gamepad_event => {
-				self.gamepad_tx
-					.send((gamepad_event, feedback))
-					.await
-					.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
+			// Gamepad events: forward to gamepad handler thread. A guest's wait for no one: its
+			// events are dropped while its handler is busy (making a pad takes a moment), so the
+			// control stream, which the owner's messages share, never waits for it.
+			gamepad_event => match self.client {
+				Client::Owner => {
+					self.gamepad_tx
+						.send((gamepad_event, feedback))
+						.await
+						.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
+				},
+				Client::Guest { id, .. } => {
+					if let Err(e) = self.gamepad_tx.try_send((gamepad_event, feedback)) {
+						tracing::debug!("Dropping a gamepad event of guest {id}: {e}");
+					}
+				},
 			},
 		}
 		Ok(())
@@ -342,8 +514,16 @@ impl GamepadSlot {
 		config: &GamepadConfig,
 		timer_wake: Arc<Notify>,
 		device_tag: &str,
+		pad_base: u8,
 	) -> Result<Self, ()> {
-		let gamepad = Gamepad::new(info, feedback_tx.clone(), device_tag, config).await?;
+		let gamepad = Gamepad::new(
+			info,
+			pad_base.wrapping_add(info.index),
+			feedback_tx.clone(),
+			device_tag,
+			config,
+		)
+		.await?;
 		Ok(Self {
 			gamepad,
 			remap: HoldToHome::new(config),
@@ -425,6 +605,7 @@ async fn run_gamepad_handler(
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
 	device_tag: String,
+	pad_base: u8,
 ) {
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -465,8 +646,15 @@ async fn run_gamepad_handler(
 				};
 
 				if needs_create
-					&& let Ok(new_slot) =
-						GamepadSlot::new(&gamepad, feedback_tx, &gamepad_config, timer_wake.clone(), &device_tag).await
+					&& let Ok(new_slot) = GamepadSlot::new(
+						&gamepad,
+						feedback_tx,
+						&gamepad_config,
+						timer_wake.clone(),
+						&device_tag,
+						pad_base,
+					)
+					.await
 				{
 					let mut gamepads = gamepads.lock().await;
 					gamepads[idx] = Some(new_slot);
@@ -562,6 +750,7 @@ async fn run_gamepad_handler(
 						&gamepad_config,
 						timer_wake.clone(),
 						&device_tag,
+						pad_base,
 					)
 					.await
 					{
@@ -683,6 +872,18 @@ fn pen_event(compositor: &CompositorInput, pen: &Pen) -> SeatEvent {
 #[cfg(test)]
 mod tests {
 	use super::InputEvent;
+
+	#[test]
+	fn each_guest_numbers_its_pads_apart() {
+		use super::Client;
+		assert_eq!(Client::Owner.pad_base(), 0);
+		let first = Client::Guest { id: 1, stream: (1, 1) }.pad_base();
+		let second = Client::Guest { id: 2, stream: (1, 1) }.pad_base();
+		assert_eq!((first, second), (16, 32));
+		// The 16th guest of a session reuses the first one's numbers, never the owner's.
+		assert_eq!(Client::Guest { id: 16, stream: (1, 1) }.pad_base(), 16);
+		assert_eq!(Client::Guest { id: 15, stream: (1, 1) }.pad_base(), 240);
+	}
 
 	#[test]
 	fn parses_utf8_text_event() {

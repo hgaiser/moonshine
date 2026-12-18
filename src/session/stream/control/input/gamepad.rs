@@ -514,17 +514,20 @@ impl TouchLayout {
 
 impl Gamepad {
 	/// `device_tag` becomes the start of the pad's `phys`, so the udev rule and the sandbox's device
-	/// task can recognize the session's pads. The pad's address (its `uniq`) depends only on its
-	/// index, so the pad's identity (Steam's saved settings, SDL's serial) stays the same.
+	/// task can recognize the session's pads. The pad's address (its `uniq`) and the end of its
+	/// `phys` are `number`, its number among the session's pads: the owner's index for the
+	/// owner's pads, so their identity (Steam's saved settings, SDL's serial) stays the same, and a
+	/// number of their own for a guest's, so that no two pads look like one controller.
 	pub async fn new(
 		info: &GamepadInfo,
+		number: u8,
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
 		device_tag: &str,
 		config: &GamepadConfig,
 	) -> Result<Self, ()> {
 		let kind = info.profile(config.motion_profile);
-		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
-		let phys = format!("{device_tag}{}", info.index);
+		let mac = [0x00, 0x11, 0x22, 0x33, number, 0x00];
+		let phys = format!("{device_tag}{number}");
 		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
 		// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
 		let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
