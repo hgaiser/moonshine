@@ -45,6 +45,12 @@ impl Report {
 	/// Parses version u8 (1), reserved u8, frames u16, period u32, lead i32, spread u32, all
 	/// little-endian. A longer body is accepted. A period outside 24 to 500 Hz, no frames, or
 	/// a lead or spread larger than a period is refused.
+	/// Whether `body` is the release: version 1 and every other byte of the report 0. The
+	/// client stops timing frames to its display (it turned the lock off, or uses VRR).
+	pub fn is_release(body: &[u8]) -> bool {
+		body.len() >= 16 && body[0] == 1 && body[1..16].iter().all(|&byte| byte == 0)
+	}
+
 	pub fn parse(body: &[u8]) -> Option<Self> {
 		if body.len() < 16 || body[0] != 1 {
 			return None;
@@ -122,6 +128,18 @@ mod tests {
 		body.extend(lead_ns.to_le_bytes());
 		body.extend(spread_ns.to_le_bytes());
 		body
+	}
+
+	#[test]
+	fn an_empty_report_is_the_release() {
+		let mut body = vec![1];
+		body.extend([0; 15]);
+		assert!(Report::is_release(&body));
+		assert_eq!(Report::parse(&body), None);
+		body[0] = 2;
+		assert!(!Report::is_release(&body));
+		assert!(!Report::is_release(&report(1, 16_666_667, 0, 0)));
+		assert!(!Report::is_release(&[1; 8]));
 	}
 
 	#[test]
