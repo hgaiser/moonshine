@@ -340,6 +340,13 @@ impl Extensions {
 
 	/// A slack report: the apps' frames are timed to the client's display.
 	fn phase(&mut self, body: &[u8]) {
+		if Report::is_release(body) {
+			if self.phase_lock.take().is_some() {
+				tracing::debug!("The client released the phase lock; frames follow the host's clock again.");
+				self.compositor.set_pacing(ferriscope::FramePacing::default());
+			}
+			return;
+		}
 		let Some(report) = Report::parse(body) else {
 			tracing::debug!("Ignoring an invalid phase report of {} bytes.", body.len());
 			return;
