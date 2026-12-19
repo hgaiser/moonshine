@@ -50,6 +50,54 @@ pub struct LaunchExtensions {
 	/// The luminance of the client's display, as the client measured it (`rlHdrPeakNits`,
 	/// `rlHdrMaxFallNits`, `rlHdrMinMillinits`). Apps are told to target it.
 	pub hdr_calibration: Option<HdrCalibration>,
+	/// The client's controllers (`rlControllers`): the host makes their pads before the game
+	/// starts, and each controller takes its pad when it arrives.
+	pub controllers: Vec<PreparedController>,
+}
+
+/// A controller of `rlControllers` (`index:kind:capabilities:buttons`, decimal), as its arrival
+/// (input packet 0x55000004) will describe it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedController {
+	pub index: u8,
+	pub kind: u8,
+	pub capabilities: u16,
+	pub buttons: u32,
+}
+
+impl PreparedController {
+	/// The most controllers a launch prepares, one for each gamepad slot.
+	const MAX: usize = 16;
+
+	/// The controllers of an `rlControllers` value. Entries that do not parse, or name a slot past
+	/// 15 or one already listed, are left out.
+	pub fn parse_list(value: &str) -> Vec<Self> {
+		let mut controllers: Vec<Self> = Vec::new();
+		for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+			let fields: Vec<&str> = entry.split(':').map(str::trim).collect();
+			let [index, kind, capabilities, buttons] = fields[..] else {
+				continue;
+			};
+			let (Ok(index), Ok(kind), Ok(capabilities), Ok(buttons)) = (
+				index.parse::<u8>(),
+				kind.parse::<u8>(),
+				capabilities.parse::<u16>(),
+				buttons.parse::<u32>(),
+			) else {
+				continue;
+			};
+			if usize::from(index) >= Self::MAX || controllers.iter().any(|known| known.index == index) {
+				continue;
+			}
+			controllers.push(Self {
+				index,
+				kind,
+				capabilities,
+				buttons,
+			});
+		}
+		controllers
+	}
 }
 
 impl LaunchExtensions {
@@ -65,6 +113,10 @@ impl LaunchExtensions {
 				.unwrap_or_default(),
 			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 			hdr_calibration: HdrCalibration::from_params(params),
+			controllers: params
+				.remove("rlControllers")
+				.map(|value| PreparedController::parse_list(&value))
+				.unwrap_or_default(),
 		}
 	}
 }
@@ -287,7 +339,8 @@ pub fn serverinfo_fields() -> String {
 		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <BandwidthProbeVersion>{}</BandwidthProbeVersion>\
-		 <PenBarrelRollVersion>1</PenBarrelRollVersion>",
+		 <PenBarrelRollVersion>1</PenBarrelRollVersion>\
+		 <ControllerPreparation>1</ControllerPreparation>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
 		cipher::OFFERED,
@@ -312,6 +365,30 @@ pub fn virtual_display_fields(hdr: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn prepared_controllers_skip_what_does_not_parse() {
+		use super::PreparedController;
+		let list = PreparedController::parse_list("0:1:3:65535, 2:2:255:0,x:1:0:0,16:1:0:0,0:2:0:0,1:1:0");
+		assert_eq!(
+			list,
+			vec![
+				PreparedController {
+					index: 0,
+					kind: 1,
+					capabilities: 3,
+					buttons: 65535
+				},
+				PreparedController {
+					index: 2,
+					kind: 2,
+					capabilities: 255,
+					buttons: 0
+				},
+			]
+		);
+		assert!(PreparedController::parse_list("").is_empty());
+	}
+
 	use super::*;
 
 	#[test]
