@@ -613,6 +613,7 @@ impl RtspServer {
 			fec_choice,
 			acknowledged_references,
 			fec_percent: Default::default(),
+			away: Default::default(),
 			display_luminance,
 		};
 

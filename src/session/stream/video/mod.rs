@@ -559,6 +559,10 @@ pub struct VideoStreamContext {
 	/// The stream's share of video FEC in percent, set when the stream starts.
 	pub fec_percent: Arc<AtomicU8>,
 
+	/// Whether the client is away: its encoder skips the captures until it is back, and then
+	/// starts again with a key frame.
+	pub away: Arc<AtomicBool>,
+
 	/// The client's measured display, which HDR apps were told to target; it gives the HDR
 	/// metadata of content that declares none.
 	pub display_luminance: Option<ferriscope::DisplayLuminance>,
@@ -618,6 +622,8 @@ pub(crate) struct VideoStreamHandle {
 	audio_repeats: Arc<AtomicBool>,
 	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
 	http_bitrate: http_bitrate::HttpBitrate,
+	/// Whether the client is away, so its encoder rests.
+	away: Arc<AtomicBool>,
 }
 
 impl VideoStreamHandle {
@@ -748,7 +754,14 @@ impl VideoStreamHandle {
 		if matches!(sink, VideoSink::GameStream) {
 			self.request_reset();
 		}
+		// Whoever takes the frames now is there.
+		self.away.store(false, Ordering::Relaxed);
 		self.sink.send_replace(sink);
+	}
+
+	/// Let the encoder rest while the client is away, or start it again with a key frame.
+	pub fn set_away(&self, away: bool) {
+		self.away.store(away, Ordering::Relaxed);
 	}
 }
 
@@ -938,6 +951,7 @@ impl VideoPort {
 		};
 
 		let address = self.routes.add(keys_rx.clone(), owner);
+		let away = context.away.clone();
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -989,6 +1003,7 @@ impl VideoPort {
 			rate_config,
 			audio_repeats: Default::default(),
 			http_bitrate: http_bitrate::HttpBitrate::new(),
+			away,
 		})
 	}
 }

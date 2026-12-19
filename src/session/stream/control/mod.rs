@@ -977,6 +977,7 @@ async fn run_control_loop(
 					Connect::Ours | Connect::Legacy => {
 						connected_peer = Some(peer_id);
 						guest_links.set_owner_connected(true);
+						video_handle.set_away(false);
 					},
 					Connect::Other => match guest_links.find(data) {
 						Some(link) => {
@@ -998,6 +999,7 @@ async fn run_control_loop(
 				} else if connected_peer == Some(peer_id) {
 					connected_peer = None;
 					guest_links.set_owner_connected(false);
+					video_handle.set_away(true);
 					extensions.client_left();
 				}
 			},

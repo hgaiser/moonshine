@@ -971,6 +971,7 @@ impl SessionManager {
 			fec_choice: Default::default(),
 			acknowledged_references: false,
 			fec_percent: Default::default(),
+			away: Default::default(),
 			// A browser sends no calibration.
 			display_luminance: None,
 		};
