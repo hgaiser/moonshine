@@ -404,6 +404,8 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "stream/doctor") => self.native_doctor(None, fingerprint, permissions).await,
+			(Method::POST, "stream/doctor/apply") => self.native_doctor(Some(request), fingerprint, permissions).await,
 			(Method::GET, "hub/snapshot") => self.native_hub_snapshot(&request, fingerprint, permissions).await,
 			(Method::PUT | Method::DELETE, route) if route.starts_with("hub/profiles/") => {
 				let id = route["hub/profiles/".len()..].to_string();
@@ -467,6 +469,7 @@ impl Webserver {
 			"session.mic_only",
 			"audio.night_mode",
 			"hub.sync",
+			"stream.doctor_v2",
 		];
 		// Guests have a list to manage only when they join as guests.
 		if self.session_manager.guest_join().await != GuestJoin::Off {
@@ -580,6 +583,193 @@ impl Webserver {
 	/// The guests of the running game, for every device that may see the game.
 	/// `GET audio/party`: the caller's mix and the party's members; `POST audio/party` changes
 	/// the caller's own mix and how it hears each member. View or launch.
+	/// `GET stream/doctor` and `POST stream/doctor/apply`: Stream Doctor 2.0.
+	async fn native_doctor(
+		&self,
+		request: Option<Request<hyper::body::Incoming>>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		use super::doctor::stepdown_target;
+		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not see its stream's health.",
+			));
+		}
+		let apply = match request {
+			Some(request) => Some(read_body::<DoctorApply>(request).await?),
+			None => None,
+		};
+		let role = self.session_manager.stream_role(fingerprint).await;
+		let owner = role == Some(true);
+		let bitrate = match role {
+			Some(_) => self.session_manager.http_bitrate(Some(fingerprint), true).await,
+			None => None,
+		};
+		let current_kbps = || bitrate.as_ref().map_or(0, |bitrate| bitrate.kbps().0);
+		// Why the step-down cannot be applied now, if it cannot.
+		let not_eligible = |current: u32| -> Option<(&'static str, &'static str)> {
+			if !owner {
+				Some((
+					"not_owner",
+					"Only the device that owns the game changes the host's encoder.",
+				))
+			} else if self.doctor.trial().is_some() {
+				Some(("trial_active", "A step-down is in force already."))
+			} else if current == 0 {
+				Some(("bitrate_unknown", "The stream's bitrate is not known yet."))
+			} else if stepdown_target(current).is_none() {
+				Some(("at_minimum", "The bitrate is at its lowest already."))
+			} else {
+				None
+			}
+		};
+		if let Some(apply) = apply {
+			if apply.remedy != "bitrate_stepdown" {
+				return Err(Refusal::new(
+					StatusCode::UNPROCESSABLE_ENTITY,
+					"invalid_value",
+					"Moonshine offers the bitrate step-down only.",
+				));
+			}
+			let Some(bitrate) = &bitrate else {
+				return Err(Refusal::new(
+					StatusCode::CONFLICT,
+					"no_session",
+					"This device does not stream a game.",
+				));
+			};
+			match (apply.action.as_str(), apply.trial_id) {
+				("apply", None) => {
+					let current = current_kbps();
+					if let Some((reason, message)) = not_eligible(current) {
+						return Err(Refusal::new(StatusCode::CONFLICT, reason, message));
+					}
+					let target = stepdown_target(current).unwrap_or(current);
+					let Some(trial) = self.doctor.start_trial(current, target) else {
+						return Err(Refusal::new(
+							StatusCode::CONFLICT,
+							"trial_active",
+							"A step-down is in force already.",
+						));
+					};
+					match bitrate.request(target).await {
+						Some(applied) => self.doctor.set_applied(&trial.id, applied),
+						None => {
+							self.doctor.end_trial(&trial.id);
+							return Err(Refusal::new(StatusCode::CONFLICT, "no_session", "The stream ended."));
+						},
+					}
+				},
+				("undo", Some(id)) => {
+					let trial = self.doctor.trial().filter(|trial| trial.id == id).ok_or_else(|| {
+						Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such step-down is in force.")
+					})?;
+					if !owner {
+						return Err(Refusal::new(
+							StatusCode::CONFLICT,
+							"not_owner",
+							"Only the device that owns the game changes the host's encoder.",
+						));
+					}
+					if current_kbps() != trial.applied_kbps {
+						return Err(Refusal::new(
+							StatusCode::CONFLICT,
+							"undo_unavailable",
+							"The bitrate changed since the step-down: undoing it would overwrite that.",
+						));
+					}
+					bitrate.request(trial.previous_kbps).await;
+					self.doctor.end_trial(&trial.id);
+				},
+				_ => {
+					return Err(Refusal::new(
+						StatusCode::BAD_REQUEST,
+						"invalid_request",
+						"Apply takes no trial; undo names one.",
+					));
+				},
+			}
+		}
+		let current = current_kbps();
+		let (stream, stages) = match owner {
+			true => self.doctor.window(std::time::Instant::now()),
+			false => (None, None),
+		};
+		let encoder = stream.map(|stream| {
+			use crate::session::stream::video::{VideoDynamicRange, VideoFormat};
+			let (backend, codec) = match stream.video_format {
+				VideoFormat::H264 => ("vulkan", "h264"),
+				VideoFormat::Hevc => ("vulkan", "hevc"),
+				VideoFormat::Av1 => ("vulkan", "av1"),
+				VideoFormat::PyroWave => ("pyrowave", "pyrowave"),
+			};
+			json!({
+				"backend": backend,
+				"codec": codec,
+				"hdr": stream.dynamic_range == VideoDynamicRange::Hdr,
+				"width": stream.width,
+				"height": stream.height,
+				"fps": stream.fps,
+				"live_bitrate_kbps": current,
+			})
+		});
+		let encoder = match encoder {
+			Some(mut encoder) => {
+				encoder["fec_percent"] = self.session_manager.fec_percentage().await.into();
+				Some(encoder)
+			},
+			None => None,
+		};
+		let active_trials: Vec<serde_json::Value> = match owner {
+			true => self
+				.doctor
+				.trial()
+				.map(|trial| {
+					json!({
+						"trial_id": trial.id,
+						"remedy": "bitrate_stepdown",
+						"applied_value": trial.applied_kbps,
+						"previous_value": trial.previous_kbps,
+						"can_undo": current == trial.applied_kbps,
+					})
+				})
+				.into_iter()
+				.collect(),
+			false => Vec::new(),
+		};
+		let eligible_remedies: Vec<serde_json::Value> = match role {
+			Some(_) => {
+				let mut remedy = json!({ "id": "bitrate_stepdown", "configurable": true });
+				match not_eligible(current) {
+					Some((reason, message)) => {
+						remedy["configurable"] = false.into();
+						remedy["reason"] = reason.into();
+						remedy["message"] = message.into();
+					},
+					None => remedy["target_kbps"] = stepdown_target(current).into(),
+				}
+				vec![remedy]
+			},
+			None => Vec::new(),
+		};
+		Ok(json_response(
+			StatusCode::OK,
+			&json!({
+				"schema_version": 1,
+				"session_active": role.is_some(),
+				"caller_is_owner": owner,
+				"window_seconds": super::doctor::WINDOW_SECONDS,
+				"encoder": encoder,
+				"host_stages": stages,
+				"active_trials": active_trials,
+				"eligible_remedies": eligible_remedies,
+			}),
+		))
+	}
+
 	/// `GET hub/snapshot`: the caller's and the shared profiles (every device's with
 	/// `?all_devices=1`), the covers' digests and what the PC offers, for a device to sync.
 	async fn native_hub_snapshot(
@@ -1463,6 +1653,16 @@ fn guest_action(action: &str, body: &[u8]) -> Result<guest_list::Action, Refusal
 			));
 		},
 	})
+}
+
+/// `POST stream/doctor/apply`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoctorApply {
+	action: String,
+	remedy: String,
+	#[serde(default)]
+	trial_id: Option<String>,
 }
 
 /// A request header's value, when it is text.
