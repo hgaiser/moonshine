@@ -1341,6 +1341,8 @@ impl Webserver {
 	) -> Response<Full<Bytes>> {
 		let flag = |name: &str| params.get(name).is_some_and(|value| value == "1");
 		let media = GuestMedia::of(flag("input_only"), flag("rlMicOnly"));
+		// The virtual pad it picked for its pads.
+		let gamepad = crate::extensions::gamepad_choice(params.get("rlGamepad").map(String::as_str));
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
 			None => {
@@ -1427,7 +1429,8 @@ impl Webserver {
 
 		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
 		// Another device than the owner's, while the owner's streams: it joins the game.
-		match self.join(&peer_cert_fingerprint, &keys, media).await {
+		let choices = crate::session::manager::GuestChoices { media, gamepad };
+		match self.join(&peer_cert_fingerprint, &keys, choices).await {
 			Join::Joins => return resume_response(local_address, self.rtsp_port, launched),
 			Join::Refused(why) => return xml_error(403, why),
 			Join::Busy => return xml_error(503, "Another device is joining the game. Try again."),
@@ -1474,7 +1477,12 @@ impl Webserver {
 	/// or `Some(response)` with a 401 response if not.
 	/// A device that resumes the running game joins it beside the owner, as `guest_join` says.
 	/// Under `ask` this waits for the owner's answer.
-	async fn join(&self, peer_cert_fingerprint: &Option<String>, keys: &SessionKeyData, media: GuestMedia) -> Join {
+	async fn join(
+		&self,
+		peer_cert_fingerprint: &Option<String>,
+		keys: &SessionKeyData,
+		choices: crate::session::manager::GuestChoices,
+	) -> Join {
 		let fingerprint = peer_cert_fingerprint.as_deref();
 		let name = fingerprint
 			.map(|fingerprint| self.device_name(fingerprint))
@@ -1486,7 +1494,7 @@ impl Webserver {
 			loop {
 				let join = self
 					.session_manager
-					.join_as_guest(fingerprint, &name, permissions, keys, media)
+					.join_as_guest(fingerprint, &name, permissions, keys, choices)
 					.await;
 				if !matches!(join, Join::Busy) || std::time::Instant::now() >= give_up {
 					return join;

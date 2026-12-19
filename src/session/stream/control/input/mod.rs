@@ -300,11 +300,15 @@ impl InputHandler {
 		stop: ShutdownManager<SessionShutdownReason>,
 		permissions: Arc<AtomicU32>,
 		stream: (u32, u32),
+		gamepad: Option<virtual_pad::ProfileKind>,
 	) -> Result<Self, ()> {
 		Self::start(
 			self.compositor.clone(),
 			stop,
-			self.gamepad_config.clone(),
+			GamepadConfig {
+				profile_override: gamepad,
+				..self.gamepad_config.clone()
+			},
 			self.device_tag.clone(),
 			permissions,
 			Client::Guest { id, stream },
@@ -743,7 +747,7 @@ async fn run_gamepad_handler(
 			tracing::debug!("Not preparing a controller of an unknown kind: {controller:?}");
 			continue;
 		};
-		let (relay, feedback_tx) = PreparedPad::relay(info.profile(gamepad_config.motion_profile));
+		let (relay, feedback_tx) = PreparedPad::relay(gamepad_config.profile_for(&info));
 		if let Ok(mut slot) = GamepadSlot::new(
 			&info,
 			feedback_tx,
@@ -784,7 +788,7 @@ async fn run_gamepad_handler(
 					let mut gamepads = gamepads.lock().await;
 					// A pad prepared at launch: the controller takes it when it is the kind it
 					// asks for, and gets a new one otherwise.
-					let profile = gamepad.profile(gamepad_config.motion_profile);
+					let profile = gamepad_config.profile_for(&gamepad);
 					if let Some(slot) = gamepads[idx].as_mut()
 						&& let Some(prepared) = slot.prepared.as_ref()
 					{

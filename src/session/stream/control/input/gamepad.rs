@@ -79,6 +79,19 @@ pub struct GamepadConfig {
 	/// Steam pads a Steam Controller (Moonlight 6.2 and later report a Steam Deck's own controller as
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
 	pub motion_profile: MotionProfile,
+
+	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
+	/// the one each pad's kind gets.
+	#[serde(skip)]
+	pub(crate) profile_override: Option<super::virtual_pad::ProfileKind>,
+}
+
+impl GamepadConfig {
+	/// The virtual pad for `info`: the client's pick, or the one for its kind.
+	pub(super) fn profile_for(&self, info: &GamepadInfo) -> super::virtual_pad::ProfileKind {
+		self.profile_override
+			.unwrap_or_else(|| info.profile(self.motion_profile))
+	}
 }
 
 #[derive(Debug, FromRepr)]
@@ -536,7 +549,7 @@ impl Gamepad {
 		device_tag: &str,
 		config: &GamepadConfig,
 	) -> Result<Self, ()> {
-		let kind = info.profile(config.motion_profile);
+		let kind = config.profile_for(info);
 		let mac = [0x00, 0x11, 0x22, 0x33, number, 0x00];
 		let phys = format!("{device_tag}{number}");
 		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
