@@ -50,8 +50,9 @@ mod bandwidth_probe;
 pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
 
 /// The body of an answer: whole, or the bandwidth probe's stream.
-type ServedBody = http_body_util::Either<Full<Bytes>, bandwidth_probe::Probe>;
+type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<bandwidth_probe::Probe, files::FileBody>>;
 mod clipboard;
+pub mod files;
 mod native;
 mod pairing;
 mod pake;
@@ -119,6 +120,8 @@ pub struct Webserver {
 	/// Sleep PC: the setting and the tokens that wait.
 	power: Power,
 	hardware_metrics: Arc<crate::hardware_metrics::Sampler>,
+	/// File transfer: the setting and the uploads that run.
+	files: Arc<files::FileTransfer>,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -151,6 +154,7 @@ impl Webserver {
 		session_manager: SessionManager,
 		allow_sleep: bool,
 		allow_restart_shutdown: bool,
+		files: files::FilesConfig,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let server = Self {
@@ -167,6 +171,7 @@ impl Webserver {
 			hdr_supported,
 			power: Power::new(allow_sleep, allow_restart_shutdown),
 			hardware_metrics: Arc::default(),
+			files: Arc::new(files::FileTransfer::new(files)),
 			shutdown: shutdown.clone(),
 		};
 
@@ -420,6 +425,11 @@ impl Webserver {
 		self.power.set_allow_restart_shutdown(allow);
 	}
 
+	/// Change the file transfer settings.
+	pub fn set_files(&self, config: files::FilesConfig) {
+		self.files.set_config(config);
+	}
+
 	pub fn set_pairing_enabled(&self, enabled: bool) {
 		// Turning pairing off or on also unlocks PAKE pairing after too many attempts.
 		if self.pairing_enabled.swap(enabled, Ordering::Relaxed) != enabled {
@@ -440,6 +450,30 @@ impl Webserver {
 		if https && request.method() == Method::GET && request.uri().path() == bandwidth_probe::PATH {
 			tracing::debug!("Received GET request for {}.", bandwidth_probe::PATH);
 			return Ok(self.bandwidth_probe(request.uri().query(), &peer_cert_fingerprint));
+		}
+		// File transfer streams files both ways.
+		if https
+			&& let Some(route) = request.uri().path().strip_prefix(native::PREFIX)
+			&& (route == files::LIST_PATH || route == files::CONTENT_PATH)
+		{
+			let route = route.to_string();
+			tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
+			let Some(fingerprint) = peer_cert_fingerprint
+				.as_deref()
+				.filter(|fingerprint| self.client_manager.is_cert_paired(fingerprint).unwrap_or(false))
+			else {
+				let refusal = native::Refusal::new(StatusCode::FORBIDDEN, "not_paired", "This device is not paired.");
+				return Ok(refusal.response().map(http_body_util::Either::Left));
+			};
+			self.client_manager.record_seen(fingerprint);
+			let permissions = self.client_manager.permissions(fingerprint).unwrap_or(Permissions(0));
+			let response = files::serve(&self.files, request, &route, fingerprint, permissions).await;
+			return Ok(response.map(|body| match body {
+				http_body_util::Either::Left(whole) => http_body_util::Either::Left(whole),
+				http_body_util::Either::Right(file) => {
+					http_body_util::Either::Right(http_body_util::Either::Right(file))
+				},
+			}));
 		}
 		let response = self
 			.serve_whole(request, local_address, mac_address, https, peer_cert_fingerprint)
@@ -469,7 +503,7 @@ impl Webserver {
 		response
 			.headers_mut()
 			.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-		response.map(http_body_util::Either::Right)
+		response.map(|probe| http_body_util::Either::Right(http_body_util::Either::Left(probe)))
 	}
 
 	async fn serve_whole(

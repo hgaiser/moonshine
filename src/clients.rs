@@ -139,6 +139,10 @@ impl Permissions {
 	pub const CLIPBOARD_SET: u32 = 1 << 16;
 	/// Read the host's clipboard.
 	pub const CLIPBOARD_READ: u32 = 1 << 17;
+	/// Send files to the transfer folder (`[files] transfer`). Off unless the user turns it on.
+	pub const FILE_UPLOAD: u32 = 1 << 18;
+	/// Take files from the transfer folder. Off unless the user turns it on.
+	pub const FILE_DOWNLOAD: u32 = 1 << 19;
 	/// Run the commands the user named in the config (`crate::server_commands`). Off unless the
 	/// user turns it on.
 	pub const SERVER_COMMAND: u32 = 1 << 20;
@@ -162,7 +166,8 @@ impl Permissions {
 	pub const ALL: Permissions =
 		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);
 	/// Every Apollo permission Moonshine knows, server commands included.
-	pub const APOLLO: Permissions = Permissions(Self::ALL.0 | Self::SERVER_COMMAND);
+	pub const APOLLO: Permissions =
+		Permissions(Self::ALL.0 | Self::SERVER_COMMAND | Self::FILE_UPLOAD | Self::FILE_DOWNLOAD);
 	/// Every permission Moonshine knows, its own included.
 	pub const KNOWN: Permissions = Permissions(Self::APOLLO.0 | Self::APPROVE_PAIRING);
 

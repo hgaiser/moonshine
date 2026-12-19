@@ -303,6 +303,20 @@ Hibernate, restart and shut down use Nightjar's native API. Moonshine serves the
 To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
 To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, hibernate, restart or shut down.
 
+### Send files to and from a client
+
+#### How to
+
+1. Set `transfer = true` under `[files]` in `config.toml`.
+2. On the Clients page, turn on "Send files to this computer" or "Take files from this computer" for the device.
+
+Nightjar then sends files to the transfer folder and takes them from it. The folder is `Moonshine` in your download folder. To use another folder, set `folder` under `[files]`.
+
+#### Details
+
+`max_file_mib` under `[files]` sets the largest file a device can send (4096 MiB by default).
+Moonshine writes an upload to a hidden part file first. It renames the file only when all of it came, and it never replaces a file: a taken name gets a number, for example `photo (2).jpg`.
+
 ### Talk with the other players (Couch Party Audio)
 
 #### How to
