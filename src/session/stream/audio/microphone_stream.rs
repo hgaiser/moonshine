@@ -12,6 +12,11 @@
 //! the first byte and adds the rollover count of the sequence number (u32, little-endian) to the
 //! header. The 16-byte header is the associated data, and the tag follows the ciphertext.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use aes::cipher::{Array, BlockModeDecrypt, KeyIvInit};
 use inout::block_padding::Pkcs7;
 use tokio::net::UdpSocket;
@@ -102,67 +107,253 @@ fn open(payload: &[u8], key: &[u8], key_id: u32, sequence: u16, single_framing: 
 	(length > 0).then(|| opus[..length].to_vec())
 }
 
-/// Takes a client's microphone datagrams on `socket` and gives the Opus packets to `microphone`,
-/// until the session stops.
+/// How long a client holds the microphone after its last packet: another client's packets are
+/// dropped meanwhile, as one microphone plays at a time.
+const HOLD: Duration = Duration::from_secs(1);
+
+/// A client that may send its microphone.
+struct Sender {
+	id: u64,
+	keys_rx: SessionKeysReceiver,
+	single_framing: bool,
+	/// Its name, for the log.
+	name: String,
+}
+
+#[derive(Default)]
+struct Senders {
+	next: u64,
+	senders: Vec<Sender>,
+	/// The client whose microphone plays, and when its last packet came.
+	holder: Option<(u64, Instant)>,
+	/// When each client's packets were dropped last, while another's played.
+	dropped: HashMap<u64, Instant>,
+}
+
+/// The clients whose microphones the session takes, on the one microphone port: the owner's and
+/// the guests'. Each opens its datagrams with its own keys; the port finds the client of a
+/// datagram by its address, or else by the keys that open it.
+#[derive(Clone, Default)]
+pub(crate) struct MicrophoneSenders(Arc<Mutex<Senders>>);
+
+impl MicrophoneSenders {
+	fn lock(&self) -> std::sync::MutexGuard<'_, Senders> {
+		self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// Take the microphone of a client: returns its number, for [`Self::remove`] and
+	/// [`Self::busy`].
+	pub fn add(&self, keys_rx: SessionKeysReceiver, single_framing: bool, name: String) -> u64 {
+		let mut senders = self.lock();
+		let id = senders.next;
+		senders.next += 1;
+		senders.senders.push(Sender {
+			id,
+			keys_rx,
+			single_framing,
+			name,
+		});
+		id
+	}
+
+	/// Stop taking a client's microphone.
+	pub fn remove(&self, id: u64) {
+		let mut senders = self.lock();
+		senders.senders.retain(|sender| sender.id != id);
+		senders.dropped.remove(&id);
+		if senders.holder.is_some_and(|(holder, _)| holder == id) {
+			senders.holder = None;
+		}
+	}
+
+	/// Whether client `id`'s microphone reaches the host while another's plays.
+	pub fn busy(&self, id: u64) -> bool {
+		let senders = self.lock();
+		let now = Instant::now();
+		senders
+			.dropped
+			.get(&id)
+			.is_some_and(|dropped| now.duration_since(*dropped) < HOLD * 2)
+			&& senders
+				.holder
+				.is_some_and(|(holder, at)| holder != id && now.duration_since(at) < HOLD)
+	}
+
+	/// Whether client `id` may play now, and if so it holds the microphone.
+	fn hold(&self, id: u64, now: Instant) -> bool {
+		let mut senders = self.lock();
+		match senders.holder {
+			Some((holder, at)) if holder != id && now.duration_since(at) < HOLD => {
+				senders.dropped.insert(id, now);
+				false
+			},
+			_ => {
+				senders.holder = Some((id, now));
+				senders.dropped.remove(&id);
+				true
+			},
+		}
+	}
+}
+
+/// What the port keeps of a client between its datagrams.
+struct SenderState {
+	address: Option<SocketAddr>,
+	/// The sequence numbers as one counter, past the wrap of the 16 bits on the wire.
+	last: Option<u32>,
+	aead: AeadCache,
+	window: ReplayWindow,
+	received: u64,
+}
+
+impl SenderState {
+	fn new() -> Self {
+		Self {
+			address: None,
+			last: None,
+			aead: AeadCache::new(Aead::microphone),
+			window: ReplayWindow::new(),
+			received: 0,
+		}
+	}
+
+	/// The sequence number and the Opus packet of a datagram, when it is this client's.
+	fn open(
+		&mut self,
+		datagram: &[u8],
+		keys: &crate::session::SessionKeyData,
+		single_framing: bool,
+	) -> Option<(u32, Vec<u8>)> {
+		let key_id = keys.remote_input_key_id as u32;
+		let (sequence, opus) = if keys.ciphers.audio_aead {
+			// A new key starts the client's counter again.
+			if self.aead.update(keys) {
+				self.window = ReplayWindow::new();
+			}
+			let (sequence, counter) = parse_sealed(datagram)?;
+			if !self.window.is_new(counter) {
+				tracing::trace!("Dropping a microphone packet that came before.");
+				return None;
+			}
+			let opus = self
+				.aead
+				.get()
+				.and_then(|aead| open_sealed(datagram, aead, key_id, counter))?;
+			self.window.accept(counter);
+			(sequence, opus)
+		} else {
+			let (sequence, payload) = parse(datagram)?;
+			(
+				sequence,
+				open(payload, &keys.remote_input_key, key_id, sequence, single_framing)?,
+			)
+		};
+		let extended = match self.last {
+			Some(last) => last.wrapping_add(u32::from(sequence.wrapping_sub(last as u16)) as i16 as u32),
+			None => u32::from(sequence),
+		};
+		self.last = Some(extended);
+		Some((extended, opus))
+	}
+}
+
+/// Opens the datagrams of the port's clients, and numbers the packets that play as one stream.
+struct Receiver {
+	senders: MicrophoneSenders,
+	states: HashMap<u64, SenderState>,
+	/// The client that played last, and what its sequence numbers add to make the stream's.
+	playing: Option<(u64, u32)>,
+	/// The stream's last sequence number.
+	out_last: Option<u32>,
+}
+
+impl Receiver {
+	fn new(senders: MicrophoneSenders) -> Self {
+		Self {
+			senders,
+			states: HashMap::new(),
+			playing: None,
+			out_last: None,
+		}
+	}
+
+	/// The packet a datagram from `address` plays, if any.
+	fn receive(&mut self, datagram: &[u8], address: SocketAddr, now: Instant) -> Option<MicrophonePacket> {
+		// The clients, the one at this address first.
+		let candidates: Vec<(u64, crate::session::SessionKeyData, bool, String)> = {
+			let senders = self.senders.lock();
+			self.states
+				.retain(|id, _| senders.senders.iter().any(|sender| sender.id == *id));
+			let mut candidates: Vec<_> = senders
+				.senders
+				.iter()
+				.map(|sender| {
+					(
+						sender.id,
+						sender.keys_rx.borrow().clone(),
+						sender.single_framing,
+						sender.name.clone(),
+					)
+				})
+				.collect();
+			candidates.sort_by_key(|(id, ..)| self.states.get(id).and_then(|state| state.address) != Some(address));
+			candidates
+		};
+		let (id, name, (extended, opus)) = candidates.into_iter().find_map(|(id, keys, single_framing, name)| {
+			let state = self.states.entry(id).or_insert_with(SenderState::new);
+			let opened = state.open(datagram, &keys, single_framing)?;
+			state.address = Some(address);
+			Some((id, name, opened))
+		})?;
+		let state = self.states.get_mut(&id)?;
+		state.received += 1;
+		if state.received == 1 {
+			tracing::info!("Receiving the microphone of {name}.");
+		}
+		if !self.senders.hold(id, now) {
+			tracing::trace!("Dropping the microphone of {name}: another one plays.");
+			return None;
+		}
+		// Another client's microphone continues the stream's numbers.
+		let offset = match self.playing {
+			Some((playing, offset)) if playing == id => offset,
+			_ => {
+				let next = self.out_last.map_or(extended, |last| last.wrapping_add(1));
+				let offset = next.wrapping_sub(extended);
+				if self.playing.is_some() {
+					tracing::info!("The microphone of {name} plays now.");
+				}
+				self.playing = Some((id, offset));
+				offset
+			},
+		};
+		let sequence = extended.wrapping_add(offset);
+		self.out_last = Some(match self.out_last {
+			Some(last) if (sequence.wrapping_sub(last) as i32) < 0 => last,
+			_ => sequence,
+		});
+		Some(MicrophonePacket { sequence, data: opus })
+	}
+}
+
+/// Takes the microphone datagrams of the clients in `senders` on `socket` and gives the Opus
+/// packets to `microphone`, until the session stops.
 pub(crate) fn spawn(
 	socket: UdpSocket,
 	microphone: MicrophoneHandle,
-	keys_rx: SessionKeysReceiver,
-	single_framing: bool,
+	senders: MicrophoneSenders,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	tokio::spawn(async move {
 		let mut buffer = [0u8; MAX_DATAGRAM_SIZE];
-		// The sequence numbers as one counter, past the wrap of the 16 bits on the wire.
-		let mut last: Option<u32> = None;
+		let mut receiver = Receiver::new(senders);
 		let mut received = 0u64;
-		let mut aead = AeadCache::new(Aead::microphone);
-		let mut window = ReplayWindow::new();
-		while let Ok(Ok((length, _address))) = stop.wrap_cancel(socket.recv_from(&mut buffer)).await {
-			let datagram = &buffer[..length];
-			let keys = keys_rx.borrow().clone();
-			let key_id = keys.remote_input_key_id as u32;
-			let (sequence, opus) = if keys.ciphers.audio_aead {
-				// A new key starts the client's counter again.
-				if aead.update(&keys) {
-					window = ReplayWindow::new();
-				}
-				let Some((sequence, counter)) = parse_sealed(datagram) else {
-					continue;
-				};
-				if !window.is_new(counter) {
-					tracing::trace!("Dropping a microphone packet that came before.");
-					continue;
-				}
-				let Some(opus) = aead.get().and_then(|aead| open_sealed(datagram, aead, key_id, counter)) else {
-					tracing::trace!("Dropping a microphone packet that does not authenticate.");
-					continue;
-				};
-				window.accept(counter);
-				(sequence, opus)
-			} else {
-				let Some((sequence, payload)) = parse(datagram) else {
-					continue;
-				};
-				let Some(opus) = open(payload, &keys.remote_input_key, key_id, sequence, single_framing) else {
-					tracing::trace!("Dropping a microphone packet that does not decrypt.");
-					continue;
-				};
-				(sequence, opus)
+		while let Ok(Ok((length, address))) = stop.wrap_cancel(socket.recv_from(&mut buffer)).await {
+			let Some(packet) = receiver.receive(&buffer[..length], address, Instant::now()) else {
+				continue;
 			};
-			let extended = match last {
-				Some(last) => last.wrapping_add(u32::from(sequence.wrapping_sub(last as u16)) as i16 as u32),
-				None => u32::from(sequence),
-			};
-			last = Some(extended);
 			received += 1;
-			if received == 1 {
-				tracing::info!("Receiving the client's microphone.");
-			}
-			microphone.send(MicrophonePacket {
-				sequence: extended,
-				data: opus,
-			});
+			microphone.send(packet);
 		}
 		tracing::debug!("Microphone stream stopped after {received} packets.");
 	});
@@ -264,6 +455,83 @@ mod tests {
 
 	fn datagram_cbc(sequence: u16, opus: &[u8]) -> Vec<u8> {
 		datagram(sequence, opus, true)
+	}
+
+	/// A single-framing CBC datagram under `key` and key id `key_id`.
+	fn datagram_for(key: [u8; 16], key_id: u32, sequence: u16, opus: &[u8]) -> Vec<u8> {
+		let mut iv = [0u8; 16];
+		iv[..4].copy_from_slice(&key_id.wrapping_add(u32::from(sequence)).to_be_bytes());
+		let mut body = opus.to_vec();
+		let length = body.len();
+		body.resize(length + 16, 0);
+		let sealed = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+			.encrypt_padded::<Pkcs7>(&mut body, length)
+			.unwrap()
+			.to_vec();
+		let mut out = vec![0, PACKET_TYPE_OPUS];
+		out.extend_from_slice(&sequence.to_le_bytes());
+		out.extend_from_slice(&1234u32.to_le_bytes());
+		out.extend_from_slice(&MAGIC.to_le_bytes());
+		out.extend_from_slice(&sealed);
+		out
+	}
+
+	fn keys(key: [u8; 16], key_id: i64) -> SessionKeysReceiver {
+		tokio::sync::watch::channel(crate::session::SessionKeyData::new(key.to_vec(), key_id)).1
+	}
+
+	#[test]
+	fn each_client_opens_its_own_and_one_plays_at_a_time() {
+		let senders = MicrophoneSenders::default();
+		let owner = senders.add(keys([1; 16], 10), true, "owner".to_string());
+		let guest = senders.add(keys([2; 16], 20), true, "guest".to_string());
+		let mut receiver = Receiver::new(senders.clone());
+		let (owner_address, guest_address) = ("10.0.0.1:5000".parse().unwrap(), "10.0.0.2:6000".parse().unwrap());
+		let now = Instant::now();
+
+		// The owner plays: its numbers are the stream's.
+		for sequence in 100..103u16 {
+			let packet = receiver.receive(
+				&datagram_for([1; 16], 10, sequence, &[sequence as u8; 30]),
+				owner_address,
+				now,
+			);
+			assert_eq!(
+				packet.map(|p| (p.sequence, p.data[0])),
+				Some((u32::from(sequence), sequence as u8))
+			);
+		}
+		// The guest's microphone reaches the host, but the owner's plays.
+		let dropped = receiver.receive(&datagram_for([2; 16], 20, 7, &[0xEE; 30]), guest_address, now);
+		assert!(dropped.is_none());
+		assert!(senders.busy(guest));
+		assert!(!senders.busy(owner));
+		// A datagram under another key, at the owner's address, is not the owner's.
+		assert!(
+			receiver
+				.receive(&datagram_for([3; 16], 10, 103, &[1; 30]), owner_address, now)
+				.is_none()
+		);
+
+		// Once the owner is quiet, the guest plays, and the stream's numbers go on.
+		let later = now + HOLD;
+		let packet = receiver
+			.receive(&datagram_for([2; 16], 20, 8, &[0xEF; 30]), guest_address, later)
+			.unwrap();
+		assert_eq!((packet.sequence, packet.data[0]), (103, 0xEF));
+		let packet = receiver
+			.receive(&datagram_for([2; 16], 20, 9, &[0xF0; 30]), guest_address, later)
+			.unwrap();
+		assert_eq!(packet.sequence, 104);
+		assert!(!senders.busy(guest));
+
+		// A guest that left is not heard.
+		senders.remove(guest);
+		assert!(
+			receiver
+				.receive(&datagram_for([2; 16], 20, 10, &[1; 30]), guest_address, later + HOLD)
+				.is_none()
+		);
 	}
 
 	#[test]

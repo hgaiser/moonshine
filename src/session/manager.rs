@@ -25,6 +25,7 @@ use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::{AudioChannels, AudioConfig};
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::control::ControlStreamConfig;
+use crate::session::stream::control::guests::GuestMedia;
 use crate::session::stream::control::input::pointer::OWNER;
 use crate::session::stream::control::{GuestJoin, GuestPermission};
 use crate::session::stream::video::VideoStreamConfig;
@@ -81,6 +82,10 @@ struct PendingGuest {
 	since: std::time::Instant,
 	/// What the device may do.
 	permissions: Permissions,
+	/// What it streams.
+	media: GuestMedia,
+	/// The certificate fingerprint of the device.
+	fingerprint: String,
 }
 
 /// How long a joining device has for its RTSP handshake.
@@ -735,7 +740,11 @@ impl SessionManager {
 						Some((video, audio)) if guest.since.elapsed() < GUEST_HANDSHAKE => {
 							let stop = guard.stop.clone();
 							// The device's input, as far as its guest permission goes.
-							let device_input = guest.permissions.0 & Permissions::SESSION;
+							// A microphone alone sends no input.
+							let device_input = match guest.media {
+								GuestMedia::MicOnly => 0,
+								_ => guest.permissions.0 & Permissions::SESSION,
+							};
 							let input = match guest.permission {
 								Some(permission) => {
 									tracing::info!("Guest {name} joins with the {permission:?} permission.");
@@ -751,6 +760,8 @@ impl SessionManager {
 								name,
 								device_input,
 								input,
+								media: guest.media,
+								fingerprint: guest.fingerprint.clone(),
 							};
 							active.start_guest(device, guest.keys_tx.subscribe(), video, audio, &stop)
 						},
@@ -1013,6 +1024,7 @@ impl SessionManager {
 		name: &str,
 		permissions: Permissions,
 		keys: &SessionKeyData,
+		media: GuestMedia,
 	) -> Join {
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
@@ -1072,6 +1084,8 @@ impl SessionManager {
 			contexts: None,
 			since: std::time::Instant::now(),
 			permissions,
+			media,
+			fingerprint: fingerprint.to_string(),
 		});
 		tracing::info!("Device {name} joins the running game as number {id}.");
 		Join::Joins
@@ -1087,6 +1101,20 @@ impl SessionManager {
 	}
 
 	/// What happens when another device joins the running game.
+	/// Whether the microphone of the device of `fingerprint` reaches the host while another
+	/// device's plays.
+	pub(crate) async fn microphone_busy(&self, fingerprint: &str) -> bool {
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return false;
+		};
+		if guard.session_client.as_deref() == Some(fingerprint) {
+			return active.microphone_busy(Some(crate::session::OWNER_MICROPHONE));
+		}
+		let microphone = active.guest_of(fingerprint).and_then(|link| link.microphone);
+		active.microphone_busy(microphone)
+	}
+
 	/// The names of the server commands, in order.
 	pub(crate) async fn server_commands(&self) -> Vec<String> {
 		self.inner
