@@ -69,6 +69,7 @@ mod encoder;
 mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
+mod night;
 pub(crate) mod pcm;
 mod pulse_server;
 mod record;
@@ -578,6 +579,8 @@ pub(crate) struct AudioStream {
 	microphone: bool,
 	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
 	microphone_socket: Option<UdpSocket>,
+	/// The owner's stream starts with night mode on (`audioNightMode`).
+	pub night_mode: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -630,6 +633,7 @@ impl AudioStream {
 			udp_socket,
 			microphone: config.microphone,
 			microphone_socket,
+			night_mode: false,
 			stop,
 		})
 	}
@@ -691,7 +695,11 @@ impl AudioStream {
 			},
 			_ => None,
 		};
+		// Night mode: the owner's switch, from its launch.
+		let nights = NightSwitches::default();
+		let owner_night = nights.add(OWNER_SLOT, self.night_mode);
 		let port = AudioPort {
+			nights,
 			socket: socket.clone(),
 			routes,
 			tee: AudioTee::default(),
@@ -739,6 +747,7 @@ impl AudioStream {
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
+			encoder::ClientMix { night: owner_night },
 		)?;
 
 		Ok((start, handle, port))
@@ -755,6 +764,32 @@ pub(crate) struct AudioPort {
 	owner_context: AudioStreamContext,
 	/// The clients whose microphones the session takes, when it takes any.
 	microphones: Option<microphone_stream::MicrophoneSenders>,
+	/// Each stream's night mode, by its slot.
+	nights: NightSwitches,
+}
+
+/// The owner's slot. Guests are numbered from 1.
+pub(crate) const OWNER_SLOT: u32 = 0x8000_0000;
+
+/// The night mode switches of a session's streams, by their slot: [`OWNER_SLOT`], or the guest's number.
+#[derive(Clone, Default)]
+pub(crate) struct NightSwitches(Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<AtomicBool>>>>);
+
+impl NightSwitches {
+	fn add(&self, slot: u32, on: bool) -> Arc<AtomicBool> {
+		let switch = Arc::new(AtomicBool::new(on));
+		self.0.lock().unwrap().insert(slot, switch.clone());
+		switch
+	}
+
+	fn remove(&self, slot: u32) {
+		self.0.lock().unwrap().remove(&slot);
+	}
+
+	/// The switch of the stream in `slot`, while it streams.
+	pub fn get(&self, slot: u32) -> Option<Arc<AtomicBool>> {
+		self.0.lock().unwrap().get(&slot).cloned()
+	}
 }
 
 impl AudioPort {
@@ -778,6 +813,11 @@ impl AudioPort {
 		Some(id)
 	}
 
+	/// The streams' night mode switches.
+	pub fn nights(&self) -> NightSwitches {
+		self.nights.clone()
+	}
+
 	/// Whether microphone `id` reaches the host while another plays.
 	pub fn microphone_busy(&self, id: u64) -> bool {
 		self.microphones.as_ref().is_some_and(|senders| senders.busy(id))
@@ -790,6 +830,7 @@ impl AudioPort {
 		&self,
 		context: &AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
+		slot: u32,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<StartSignal, ()> {
 		let owner = &self.owner_context;
@@ -806,6 +847,12 @@ impl AudioPort {
 			None,
 		);
 		let (frame_rx, frame_recycle_tx) = self.tee.add();
+		let night = self.nights.add(slot, false);
+		let (nights, ended) = (self.nights.clone(), stop.clone());
+		tokio::spawn(async move {
+			ended.wait_shutdown_triggered().await;
+			nights.remove(slot);
+		});
 		AudioEncoder::spawn(
 			SINK_SAMPLE_RATE,
 			owner.packet_duration_ms,
@@ -819,6 +866,7 @@ impl AudioPort {
 			packet_tx,
 			stop,
 			start.waiter(),
+			encoder::ClientMix { night },
 		)?;
 		Ok(start)
 	}

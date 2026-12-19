@@ -219,7 +219,8 @@ impl InitializedSession {
 			..CompositorContext::from(&context)
 		};
 		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
-		let audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
+		let mut audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
+		audio.night_mode = context.extensions.night_mode;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -739,7 +740,7 @@ impl ActiveSession {
 			.map_err(|()| tracing::error!("Failed to start a guest's video"))?;
 		let audio_start = self
 			.audio_port
-			.start_guest(&audio, keys_rx.clone(), guest_stop.clone())
+			.start_guest(&audio, keys_rx.clone(), id, guest_stop.clone())
 			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
 		let microphone = self
 			.audio_port
@@ -773,6 +774,11 @@ impl ActiveSession {
 	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
 	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
 		self.controls.video.http_bitrate().clone()
+	}
+
+	/// The night mode switches of the session's streams.
+	pub(crate) fn nights(&self) -> crate::session::stream::audio::NightSwitches {
+		self.audio_port.nights()
 	}
 
 	/// The game's Quick Suspend.

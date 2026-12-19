@@ -13,6 +13,25 @@ use crate::session::stream::StartWaiter;
 use crate::session::stream::cipher::{Aead, AeadCache, TAG_SIZE, stream_nonce};
 
 use crate::session::stream::audio::OpusStreamConfig;
+use crate::session::stream::audio::night::NightMode;
+
+/// What a client's sound gets before it is encoded: night mode and headphone surround.
+pub(crate) struct ClientMix {
+	/// Night mode is on for this client.
+	pub night: Arc<AtomicBool>,
+}
+
+/// A client's mix, with the stream's channels.
+struct Processing {
+	night: NightMode,
+	channels: usize,
+}
+
+impl Processing {
+	fn apply(&mut self, buf: &mut [f32]) {
+		self.night.process(buf, self.channels);
+	}
+}
 use crate::session::stream::audio::pcm::{AudioCodec, PcmPacketizer};
 use crate::session::stream::audio::pulse_server::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
 
@@ -109,6 +128,7 @@ impl PayloadSource {
 		frame_rx: &crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: &crossbeam_channel::Sender<AudioFrame>,
 		out: &mut [u8],
+		processing: &mut Processing,
 	) -> Option<usize> {
 		loop {
 			if let Self::Pcm(packetizer) = self
@@ -116,13 +136,14 @@ impl PayloadSource {
 			{
 				return Some(size);
 			}
-			let frame = match frame_rx.recv() {
+			let mut frame = match frame_rx.recv() {
 				Ok(frame) => frame,
 				Err(_) => {
 					tracing::debug!("PulseServer channel closed.");
 					return None;
 				},
 			};
+			processing.apply(&mut frame.buf);
 			let encoded = match self {
 				Self::Opus(encoder) => match encoder.encode_float(&frame.buf, out) {
 					Ok(encoded_size) => Some(encoded_size),
@@ -168,8 +189,13 @@ impl AudioEncoder {
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
+		mix: ClientMix,
 	) -> Result<(), ()> {
 		tracing::debug!("Starting audio encoder.");
+		let processing = Processing {
+			night: NightMode::new(mix.night),
+			channels: stream_config.channels as usize,
+		};
 		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
 			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
 		let rtp_clock = AudioRtpClock::for_codec(codec, packet_duration_ms, stream_config.channels);
@@ -192,6 +218,7 @@ impl AudioEncoder {
 				packet_tx,
 				stop,
 				start,
+				processing,
 			);
 		}
 		tracing::debug!(
@@ -231,6 +258,7 @@ impl AudioEncoder {
 			packet_tx,
 			stop,
 			start,
+			processing,
 		)
 	}
 
@@ -247,8 +275,9 @@ impl AudioEncoder {
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
+		processing: Processing,
 	) -> Result<(), ()> {
-		let inner = AudioEncoderInner {};
+		let inner = AudioEncoderInner { processing };
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
 			.spawn(move || {
@@ -295,12 +324,15 @@ fn seal_audio(aead: &Aead, key_id: u32, header: &[u8; 12], opus: &[u8]) -> Optio
 	Some(payload)
 }
 
-struct AudioEncoderInner {}
+struct AudioEncoderInner {
+	/// The client's mix.
+	processing: Processing,
+}
 
 impl AudioEncoderInner {
 	#[allow(clippy::too_many_arguments)]
 	fn run(
-		self,
+		mut self,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		mut rtp_clock: AudioRtpClock,
@@ -379,7 +411,12 @@ impl AudioEncoderInner {
 			};
 
 			// Timestamp advances only after a packet has been successfully encoded.
-			let Some(encoded_size) = source.next(&frame_rx, &frame_recycle_tx, &mut encoded_audio[..limit]) else {
+			let Some(encoded_size) = source.next(
+				&frame_rx,
+				&frame_recycle_tx,
+				&mut encoded_audio[..limit],
+				&mut self.processing,
+			) else {
 				break;
 			};
 
@@ -618,7 +655,11 @@ mod tests {
 		drop(frame_tx);
 		let mut out = [0u8; 1400];
 		let mut sizes = Vec::new();
-		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out) {
+		let mut processing = Processing {
+			night: NightMode::new(Arc::new(AtomicBool::new(false))),
+			channels: 2,
+		};
+		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out, &mut processing) {
 			assert!(
 				out[..size]
 					.as_chunks::<2>()

@@ -43,6 +43,8 @@ pub struct LaunchExtensions {
 	/// The virtual pad for every pad of the client (`rlGamepad`); `None` for the pad each kind
 	/// gets.
 	pub(crate) gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
+	/// The stream starts with night mode on (`audioNightMode`).
+	pub night_mode: bool,
 	/// The share of video FEC (`rlFecPercentage`: `host`, `auto` or a percentage), with the
 	/// client's loss reports for `auto` (control message 0x5539).
 	pub fec: FecChoice,
@@ -110,6 +112,9 @@ impl LaunchExtensions {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
 			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
 			gamepad: gamepad_choice(params.remove("rlGamepad").as_deref()),
+			night_mode: params
+				.remove("audioNightMode")
+				.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
 			launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
 			fec: params
 				.remove("rlFecPercentage")
@@ -426,6 +431,10 @@ mod tests {
 		let launch =
 			super::LaunchExtensions::from_params(&mut [("rlGamepad".to_string(), "vhf_switch".to_string())].into());
 		assert_eq!(launch.gamepad, Some(ProfileKind::SwitchPro));
+		assert!(!launch.night_mode);
+		let launch =
+			super::LaunchExtensions::from_params(&mut [("audioNightMode".to_string(), "1".to_string())].into());
+		assert!(launch.night_mode);
 	}
 
 	#[test]

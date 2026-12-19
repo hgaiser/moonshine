@@ -1220,6 +1220,21 @@ impl SessionManager {
 		}))
 	}
 
+	/// The night mode switch of the stream of device `caller`, while it streams the running game.
+	pub(crate) async fn night_mode(&self, caller: &str) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+		use crate::session::stream::audio::OWNER_SLOT;
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return None;
+		};
+		let slot = if guard.session_client.as_deref() == Some(caller) {
+			OWNER_SLOT
+		} else {
+			active.guest_of(caller)?.id
+		};
+		active.nights().get(slot)
+	}
+
 	/// Whether the setting of Quick Suspend is on.
 	pub(crate) async fn quick_suspend_on(&self) -> bool {
 		self.inner.lock().await.control_config.quick_suspend
