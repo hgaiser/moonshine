@@ -86,8 +86,21 @@ struct PendingGuest {
 	media: GuestMedia,
 	/// It takes Couch Party Audio's control messages.
 	party_audio: bool,
+	/// The virtual pad it picked for its pads.
+	gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The certificate fingerprint of the device.
 	fingerprint: String,
+}
+
+/// What a joining device asked for at its `/resume`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GuestChoices {
+	/// What it streams.
+	pub media: GuestMedia,
+	/// It takes Couch Party Audio's control messages.
+	pub party_audio: bool,
+	/// The virtual pad for its pads.
+	pub gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 }
 
 /// How long a joining device has for its RTSP handshake.
@@ -766,6 +779,7 @@ impl SessionManager {
 								input,
 								media: guest.media,
 								party_audio: guest.party_audio,
+								gamepad: guest.gamepad,
 								fingerprint: guest.fingerprint.clone(),
 							};
 							active.start_guest(device, guest.keys_tx.subscribe(), video, audio, &stop)
@@ -1053,9 +1067,13 @@ impl SessionManager {
 		name: &str,
 		permissions: Permissions,
 		keys: &SessionKeyData,
-		media: GuestMedia,
-		party_audio: bool,
+		choices: GuestChoices,
 	) -> Join {
+		let GuestChoices {
+			media,
+			party_audio,
+			gamepad,
+		} = choices;
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
 			return Join::NotAGuest;
@@ -1116,6 +1134,7 @@ impl SessionManager {
 			permissions,
 			media,
 			party_audio,
+			gamepad,
 			fingerprint: fingerprint.to_string(),
 		});
 		tracing::info!("Device {name} joins the running game as number {id}.");

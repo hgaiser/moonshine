@@ -43,6 +43,9 @@ pub struct LaunchExtensions {
 	/// Couch Party Audio's control messages (`rlPartyAudio=1`, control message 0x554C), while
 	/// `[stream.audio] party_audio` is on.
 	pub party_audio: bool,
+	/// The virtual pad for every pad of the client (`rlGamepad`); `None` for the pad each kind
+	/// gets.
+	pub(crate) gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The share of video FEC (`rlFecPercentage`: `host`, `auto` or a percentage), with the
 	/// client's loss reports for `auto` (control message 0x5539).
 	pub fec: FecChoice,
@@ -110,6 +113,7 @@ impl LaunchExtensions {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
 			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
 			party_audio: params.remove("rlPartyAudio").is_some_and(|value| value == "1"),
+			gamepad: gamepad_choice(params.remove("rlGamepad").as_deref()),
 			launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
 			fec: params
 				.remove("rlFecPercentage")
@@ -231,6 +235,23 @@ fn clamp(value: u32, range: std::ops::RangeInclusive<u16>) -> u16 {
 	value.clamp(u32::from(*range.start()), u32::from(*range.end())) as u16
 }
 
+/// The virtual pad of an `rlGamepad` value: Rubylight's profiles, as the closest pad Moonshine
+/// makes. `None` for `auto` and values the host does not know: each pad gets the pad for its
+/// kind.
+pub(crate) fn gamepad_choice(
+	value: Option<&str>,
+) -> Option<crate::session::stream::control::input::virtual_pad::ProfileKind> {
+	use crate::session::stream::control::input::virtual_pad::ProfileKind;
+	match value?.trim().to_ascii_lowercase().as_str() {
+		"vhf_xbox" | "vhf_xbox_one" | "vigem_x360" => Some(ProfileKind::XboxOne),
+		"vhf_ds4" | "vigem_ds4" => Some(ProfileKind::DualShock4),
+		"vhf_ds5" | "usbip_ds5" => Some(ProfileKind::DualSense),
+		"vhf_switch" | "usbip_switch2" => Some(ProfileKind::SwitchPro),
+		"vhf_steam" => Some(ProfileKind::SteamController),
+		_ => None,
+	}
+}
+
 /// What the host's settings offer each client, beside what its launch asked for.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostOffers {
@@ -345,6 +366,7 @@ pub fn serverinfo_fields() -> String {
 	format!(
 		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
 		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
+		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <AudioLayouts>15</AudioLayouts>\
 		 <AudioCodecs>{}</AudioCodecs>\
 		 <AudioHiResPcmVersion>{}</AudioHiResPcmVersion>\
@@ -394,6 +416,29 @@ mod tests {
 		quick_suspend: false,
 		party_audio: false,
 	};
+
+	#[test]
+	fn gamepad_choices_are_rubylights_profiles() {
+		use crate::session::stream::control::input::virtual_pad::ProfileKind;
+		assert_eq!(super::gamepad_choice(Some(" VHF_DS4 ")), Some(ProfileKind::DualShock4));
+		assert_eq!(super::gamepad_choice(Some("usbip_ds5")), Some(ProfileKind::DualSense));
+		assert_eq!(super::gamepad_choice(Some("vigem_x360")), Some(ProfileKind::XboxOne));
+		assert_eq!(
+			super::gamepad_choice(Some("usbip_switch2")),
+			Some(ProfileKind::SwitchPro)
+		);
+		assert_eq!(
+			super::gamepad_choice(Some("vhf_steam")),
+			Some(ProfileKind::SteamController)
+		);
+		for ignored in ["auto", "", "ds4", "xbox"] {
+			assert_eq!(super::gamepad_choice(Some(ignored)), None);
+		}
+		assert_eq!(super::gamepad_choice(None), None);
+		let launch =
+			super::LaunchExtensions::from_params(&mut [("rlGamepad".to_string(), "vhf_switch".to_string())].into());
+		assert_eq!(launch.gamepad, Some(ProfileKind::SwitchPro));
+	}
 
 	#[test]
 	fn prepared_controllers_skip_what_does_not_parse() {

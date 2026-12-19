@@ -227,6 +227,9 @@ impl InitializedSession {
 		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
 		// them.
 		let device_tag = crate::sandbox::device_tag(&session_name);
+		// The virtual pad the client picked for its pads, at launch.
+		let mut control_config = control_config;
+		control_config.gamepad.profile_override = context.extensions.gamepad;
 		let control_stream = ControlStream::new(
 			control_config,
 			address,
@@ -597,6 +600,7 @@ impl ActiveSession {
 			input: input_permissions,
 			media,
 			party_audio,
+			gamepad,
 			fingerprint,
 		} = device;
 		let guest_stop = ShutdownManager::new();
@@ -643,6 +647,7 @@ impl ActiveSession {
 				guest_stop.clone(),
 				Arc::new(AtomicU32::new(input_permissions)),
 				(video.width, video.height),
+				gamepad,
 			)
 			.map_err(|()| tracing::error!("Failed to start a guest's input"))?;
 		let video = self
@@ -766,6 +771,8 @@ pub(crate) struct GuestDevice {
 	pub media: crate::session::stream::control::guests::GuestMedia,
 	/// It takes Couch Party Audio's control messages.
 	pub party_audio: bool,
+	/// The virtual pad it picked for its pads.
+	pub gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The certificate fingerprint of its device.
 	pub fingerprint: String,
 }
