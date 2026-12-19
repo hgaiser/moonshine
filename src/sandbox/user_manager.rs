@@ -141,6 +141,11 @@ impl SandboxCgroup {
 		&self.cgroup
 	}
 
+	/// The cgroup's directory.
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+
 	/// The fd of `cgroup.procs`, for bwrap's `pre_exec`.
 	pub fn procs_fd(&self) -> i32 {
 		self.procs.as_raw_fd()

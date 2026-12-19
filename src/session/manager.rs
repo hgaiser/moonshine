@@ -755,6 +755,8 @@ impl SessionManager {
 									device_input
 								},
 							};
+							// A paused game shows a guest nothing, and a guest keeps it from pausing.
+							active.quick_suspend().resume(&format!("Guest {name}'s arrival"));
 							let device = crate::session::GuestDevice {
 								id: guest.id,
 								name,
@@ -836,6 +838,29 @@ impl SessionManager {
 	}
 
 	/// Stop the session and return to Uninitialized state.
+	/// A guest's quit: the guest of device `caller` leaves, and the game, which another device
+	/// started, runs on. `false` when the caller did not join the game as a guest.
+	pub(crate) async fn leave_as_guest(&self, caller: &str) -> bool {
+		let guard = self.inner.lock().await;
+		if guard.session_client.as_deref() == Some(caller) {
+			return false;
+		}
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return false;
+		};
+		if !active.joined_as_guest(caller) {
+			return false;
+		}
+		match active.guest_of(caller) {
+			Some(guest) => {
+				tracing::info!("Guest {} quits; the game runs on for its owner.", guest.name);
+				guest.end(SessionShutdownReason::GuestLeft);
+			},
+			None => tracing::info!("A guest that left asks to quit; the game runs on for its owner."),
+		}
+		true
+	}
+
 	pub async fn stop_session(&self) -> Result<(), ()> {
 		let (stop, shutdown) = {
 			let mut guard = self.inner.lock().await;
@@ -1126,6 +1151,30 @@ impl SessionManager {
 			.iter()
 			.map(|command| command.name.clone())
 			.collect()
+	}
+
+	/// The running game's Quick Suspend for device `caller`: `Err` while the setting is off,
+	/// `Ok(None)` without a running game.
+	pub(crate) async fn quick_suspend(&self, caller: &str) -> Result<Option<SuspendHandle>, ()> {
+		let guard = self.inner.lock().await;
+		if !guard.control_config.quick_suspend {
+			return Err(());
+		}
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return Ok(None);
+		};
+		Ok(Some(SuspendHandle {
+			quick_suspend: active.quick_suspend(),
+			owner: guard.session_client.as_deref() == Some(caller),
+			guests: active.guests_streaming(),
+			app_title: active.context().application.title.clone(),
+			owner_device: guard.session_client.clone(),
+		}))
+	}
+
+	/// Whether the setting of Quick Suspend is on.
+	pub(crate) async fn quick_suspend_on(&self) -> bool {
+		self.inner.lock().await.control_config.quick_suspend
 	}
 
 	pub(crate) async fn guest_join(&self) -> crate::session::stream::control::GuestJoin {
@@ -1419,6 +1468,18 @@ pub struct BrowserStreamRequest {
 	pub yuv444: bool,
 	/// The audio channels for a new session.
 	pub audio_channels: crate::session::stream::audio::AudioChannels,
+}
+
+/// The running game's Quick Suspend, as a device sees it.
+pub(crate) struct SuspendHandle {
+	pub quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
+	/// Whether the device plays the game.
+	pub owner: bool,
+	/// Whether guests stream.
+	pub guests: bool,
+	pub app_title: String,
+	/// The fingerprint of the device that plays.
+	pub owner_device: Option<String>,
 }
 
 #[cfg(test)]

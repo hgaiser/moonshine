@@ -102,6 +102,8 @@ pub(crate) struct SandboxedApplication {
 	uinput_proxy: Option<UinputProxy>,
 	/// The sandbox's cgroup, when it has a user manager. Removed after the sandbox stopped.
 	_cgroup: Option<SandboxCgroup>,
+	/// Pauses the sandbox's processes (Quick Suspend).
+	suspender: super::Suspender,
 	/// Dropped after the sandbox stopped (fields drop after `drop`).
 	_post_commands: PostCommands,
 }
@@ -351,13 +353,20 @@ impl SandboxedApplication {
 			});
 		}
 
+		let cgroup = user_manager.map(|(cgroup, _)| cgroup);
+		let suspender = super::Suspender::new(
+			cgroup.as_ref().map(|cgroup| cgroup.path().to_path_buf()),
+			init_pid,
+			vec![helper.id() as i32],
+		);
 		let application = Self {
 			init,
 			stopping,
 			devices,
 			helper: Some(helper),
 			uinput_proxy,
-			_cgroup: user_manager.map(|(cgroup, _)| cgroup),
+			_cgroup: cgroup,
+			suspender,
 			_post_commands: post_commands,
 		};
 
@@ -384,9 +393,20 @@ impl SandboxedApplication {
 	}
 }
 
+impl SandboxedApplication {
+	/// What pauses the sandbox's processes.
+	pub fn suspender(&self) -> super::Suspender {
+		self.suspender.clone()
+	}
+}
+
 impl Drop for SandboxedApplication {
 	fn drop(&mut self) {
 		self.stopping.store(true, Ordering::SeqCst);
+		// Paused processes would not stop on SIGTERM.
+		if let Err(e) = self.suspender.resume() {
+			tracing::debug!("Failed to let the sandbox's processes go on before it stops: {e}");
+		}
 		if !wait_for_exit(&self.init, Duration::ZERO) {
 			let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::TERM);
 			if !wait_for_exit(&self.init, STOP_WAIT) {

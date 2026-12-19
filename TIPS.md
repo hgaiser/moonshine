@@ -303,6 +303,19 @@ Hibernate, restart and shut down use Nightjar's native API. Moonshine serves the
 To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
 To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, hibernate, restart or shut down.
 
+### Pause the game from a client
+
+#### How to
+
+Set `quick_suspend = true` under `[stream.control]` in `config.toml`. Nightjar then shows "Quick Suspend" for the running game.
+The device that plays the game can pause it and resume it. Any paired device with the launch permission can resume it.
+
+#### Details
+
+A paused game keeps its memory but uses no CPU or GPU time. The stream goes on and shows the still picture.
+With the sandbox's own user manager, Moonshine freezes the sandbox's cgroup (`cgroup.freeze`). Without it, Moonshine stops each process of the sandbox with `SIGSTOP` and starts it again with `SIGCONT`.
+Moonshine refuses a pause while a guest streams. A guest that joins a paused game resumes it. When the session ends, Moonshine resumes the game before it stops it.
+
 ### Run commands on the host from a client
 
 #### How to

@@ -214,6 +214,13 @@ impl Application {
 	}
 }
 
+impl Application {
+	/// What pauses the application's processes (Quick Suspend).
+	pub fn suspender(&self) -> crate::sandbox::Suspender {
+		self._sandbox.suspender()
+	}
+}
+
 impl Drop for Application {
 	fn drop(&mut self) {
 		tracing::info!("Application '{}' is exiting.", self.config.title);

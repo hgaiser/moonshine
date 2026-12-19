@@ -94,6 +94,11 @@ pub struct ControlStreamConfig {
 	/// The commands a device with the permission may run (`[[stream.control.command]]`).
 	#[serde(rename = "command", skip_serializing_if = "Vec::is_empty")]
 	pub commands: Vec<crate::server_commands::ServerCommand>,
+
+	/// Let the device that plays pause the game's processes and resume them (Nightjar's Quick
+	/// Suspend), and a device with the launch permission resume them. A paused game keeps its
+	/// memory but uses no CPU or GPU time.
+	pub quick_suspend: bool,
 }
 
 impl Default for ControlStreamConfig {
@@ -105,6 +110,7 @@ impl Default for ControlStreamConfig {
 			guest_permission: GuestPermission::default(),
 			owner_away: guests::OWNER_AWAY,
 			commands: Vec::new(),
+			quick_suspend: false,
 		}
 	}
 }
@@ -405,6 +411,8 @@ pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: Arc<InputHandler>,
 	commands: Vec<crate::server_commands::ServerCommand>,
+	/// Whether the device that plays may pause the game.
+	quick_suspend: bool,
 	host: Host,
 }
 
@@ -452,6 +460,7 @@ impl ControlStream {
 			input_handler,
 			host,
 			commands: config.commands,
+			quick_suspend: config.quick_suspend,
 		})
 	}
 
@@ -473,13 +482,16 @@ impl ControlStream {
 		keepalive: KeepAlive,
 		kick: Arc<AtomicBool>,
 		guest_links: GuestLinks,
+		quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
 	) {
 		let Self {
 			stop: stop_session_manager,
 			input_handler,
 			host,
 			commands,
+			quick_suspend: quick_suspend_on,
 		} = self;
+		let quick_suspend = quick_suspend_on.then_some(quick_suspend);
 
 		tokio::spawn(async move {
 			run_control_loop(
@@ -496,6 +508,7 @@ impl ControlStream {
 				kick,
 				guest_links,
 				commands,
+				quick_suspend,
 			)
 			.await;
 		});
@@ -740,7 +753,10 @@ async fn run_control_loop(
 	kick: Arc<AtomicBool>,
 	guest_links: GuestLinks,
 	commands: Vec<crate::server_commands::ServerCommand>,
+	quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
 ) {
+	// Pauses of the game another device caused, for this device.
+	let mut suspend_changes = quick_suspend.as_ref().map(|quick_suspend| quick_suspend.changes());
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -931,6 +947,17 @@ async fn run_control_loop(
 			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
 				kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
 				body,
+			});
+		}
+
+		// A pause or resume from another device (the native API).
+		if let (Some(quick_suspend), Some(changes)) = (quick_suspend.as_ref(), suspend_changes.as_mut())
+			&& changes.has_changed().unwrap_or(false)
+		{
+			changes.borrow_and_update();
+			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+				kind: crate::session::quick_suspend::MESSAGE,
+				body: quick_suspend.status().encode(0),
 			});
 		}
 
@@ -1135,6 +1162,29 @@ async fn run_control_loop(
 						body,
 					} if context.capture_timing => {
 						clock_reply = capture_timing::clock_reply(body, std::time::Instant::now());
+					},
+					ControlMessage::Extension {
+						kind: crate::session::quick_suspend::MESSAGE,
+						body,
+					} if quick_suspend.is_some() => {
+						use crate::session::quick_suspend::{Op, Reason, Request, Status};
+						let quick_suspend = quick_suspend.as_ref().expect("checked");
+						if let Some(request) = Request::parse(body) {
+							let status = match request.op {
+								Op::Query => quick_suspend.status(),
+								Op::Suspend if !guests.is_empty() => Status::refused(Reason::GuestsActive),
+								Op::Suspend => quick_suspend.suspend(None),
+								Op::Resume => quick_suspend.resume("The device that plays"),
+							};
+							// Its own change is answered here, not sent again.
+							if let Some(changes) = suspend_changes.as_mut() {
+								changes.borrow_and_update();
+							}
+							let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+								kind: crate::session::quick_suspend::MESSAGE,
+								body: status.encode(request.id),
+							});
+						}
 					},
 					ControlMessage::Extension { kind, body } => {
 						extensions.handle(kind, body);
