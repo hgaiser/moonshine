@@ -37,10 +37,10 @@ pub const CONTENT_PATH: &str = "files/content";
 /// The bytes a download reads at a time.
 const CHUNK: usize = 64 * 1024;
 /// What the name of a part file starts and ends with.
-const PART_PREFIX: &str = ".";
-const PART_SUFFIX: &str = ".moonshine-part";
+pub(super) const PART_PREFIX: &str = ".";
+pub(super) const PART_SUFFIX: &str = ".moonshine-part";
 /// The longest name, in bytes, as Linux file systems take it.
-const MAX_NAME: usize = 255;
+pub(super) const MAX_NAME: usize = 255;
 
 /// File transfer (`[files]`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,7 +86,7 @@ impl FilesConfig {
 		})
 	}
 
-	fn max_bytes(&self) -> u64 {
+	pub(super) fn max_bytes(&self) -> u64 {
 		self.max_file_mib.saturating_mul(1024 * 1024)
 	}
 }
@@ -233,7 +233,7 @@ fn ensure_folder(config: &FilesConfig) -> Result<PathBuf, Refusal> {
 }
 
 /// What the user may still write to the volume of `path`.
-fn free_bytes(path: &Path) -> u64 {
+pub(super) fn free_bytes(path: &Path) -> u64 {
 	rustix::fs::statvfs(path).map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 

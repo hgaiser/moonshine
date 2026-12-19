@@ -387,6 +387,13 @@ Nightjar then shows the folders, and lets the device browse them and move files.
 A device cannot leave a shared folder: Moonshine refuses `..` and links that point out of the folder.
 An upload goes into an existing directory, and never replaces a file: a taken name gets a number.
 
+#### Mount a shared folder as a drive (WebDAV)
+
+Moonshine also serves each shared folder over WebDAV, at `https://<PC>:47984/api/native/v1/folders/<id>/dav/`.
+A WebDAV client must give the device's paired certificate.
+Over WebDAV, a write replaces a file of the same name, and a device with a write grant can also make directories, copy, move and remove.
+Moonshine does not lock files. Clients that need locks (such as the macOS Finder) mount the folder read-only.
+
 ### Talk with the other players (Couch Party Audio)
 
 #### How to

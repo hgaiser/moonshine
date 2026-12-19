@@ -8,6 +8,7 @@
 //! - `GET folders/{id}/content?path=`: a file's bytes.
 //! - `PUT folders/{id}/content?path=`: an upload into an existing directory, as `POST files`
 //!   takes and answers it. Needs a `write` grant.
+//! - `folders/{id}/dav/`: the folder over WebDAV, to mount it (see [`super::dav`]).
 //!
 //! A device has a grant for a folder that lists it (by name or fingerprint) or lists no device,
 //! while it has the permission to take files (and for `write`, to send them too, on a folder
@@ -122,6 +123,12 @@ pub(super) async fn serve(
 	let Some((folder, write)) = grants.into_iter().find(|(folder, _)| folder.id() == id) else {
 		return files::whole(not_found().response());
 	};
+	if let Some(rest) = action
+		.strip_prefix("dav")
+		.filter(|rest| rest.is_empty() || rest.starts_with('/'))
+	{
+		return super::dav::serve(&config, folder, write, request, rest).await;
+	}
 	let path = files::query_value(request.uri().query(), "path").unwrap_or_default();
 	let result = match (request.method().clone(), action) {
 		(hyper::Method::GET, "entries") => resolve(folder, &path).and_then(|dir| entries(&dir, &path)),
@@ -167,7 +174,7 @@ fn names(path: &str) -> Option<Vec<&str>> {
 }
 
 /// Where `path` of `folder` is on this computer: in the folder, after links.
-fn resolve(folder: &SharedFolderConfig, path: &str) -> Result<PathBuf, Refusal> {
+pub(super) fn resolve(folder: &SharedFolderConfig, path: &str) -> Result<PathBuf, Refusal> {
 	let names = names(path).ok_or_else(files::invalid_name)?;
 	let root = folder.path.canonicalize().map_err(|e| {
 		tracing::warn!("Failed to open the shared folder {}: {e}", folder.path.display());

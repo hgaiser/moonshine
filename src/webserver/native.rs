@@ -558,6 +558,7 @@ impl Webserver {
 		let file_config = self.files.config();
 		if !file_config.shared_folders.is_empty() {
 			features.push("folders");
+			features.push("folders.mount");
 		}
 		let shared_folders =
 			!super::folders::granted(&file_config, fingerprint, &self.device_name(fingerprint), permissions).is_empty();

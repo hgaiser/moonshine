@@ -52,6 +52,7 @@ pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
 /// The body of an answer: whole, or the bandwidth probe's stream.
 type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<bandwidth_probe::Probe, files::FileBody>>;
 mod clipboard;
+mod dav;
 mod doctor;
 pub mod files;
 mod folders;
