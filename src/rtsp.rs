@@ -195,6 +195,8 @@ impl RtspServer {
 			"a=x-ss-general.encryptionSupported:{}\n",
 			self.encryption_flags_supported()
 		));
+		// Pen packets may carry the barrel roll (0x5500000B).
+		result.push_str("a=x-ss-general.penBarrelRoll:1\n");
 		result.push_str("sprop-parameter-sets=AAAAAU\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
 		result.push_str("a=rtpmap:98 AV1/90000\n");

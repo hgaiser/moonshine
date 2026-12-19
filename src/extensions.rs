@@ -286,7 +286,8 @@ pub fn serverinfo_fields() -> String {
 		 <PairingPakeVersion>{}</PairingPakeVersion>\
 		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
-		 <BandwidthProbeVersion>{}</BandwidthProbeVersion>",
+		 <BandwidthProbeVersion>{}</BandwidthProbeVersion>\
+		 <PenBarrelRollVersion>1</PenBarrelRollVersion>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
 		cipher::OFFERED,
