@@ -402,6 +402,10 @@ impl Webserver {
 				self.native_power_action(request, fingerprint, permissions, Action::ShutDown)
 					.await
 			},
+			(Method::POST, "power/hibernate") => {
+				self.native_power_action(request, fingerprint, permissions, Action::Hibernate)
+					.await
+			},
 			_ => Err(Refusal::new(
 				StatusCode::NOT_FOUND,
 				"not_found",
@@ -424,6 +428,9 @@ impl Webserver {
 		}
 		if self.power.supported(Action::ShutDown).await {
 			features.push("power.shutdown");
+		}
+		if self.power.supported(Action::Hibernate).await {
+			features.push("power.hibernate");
 		}
 		let may_power = Power::allowed(permissions);
 		let restart_shutdown = may_power && features.iter().any(|feature| feature.starts_with("power."));
@@ -579,6 +586,7 @@ impl Webserver {
 		} else if !self.power.supported(action).await {
 			Some(match action {
 				Action::Restart => "This PC cannot restart from a client.".to_string(),
+				Action::Hibernate => "This PC cannot hibernate from a client.".to_string(),
 				_ => "This PC cannot shut down from a client.".to_string(),
 			})
 		} else {
@@ -593,17 +601,15 @@ impl Webserver {
 	async fn native_power(&self, fingerprint: &str, permissions: Permissions) -> Response<Full<Bytes>> {
 		let restart = self.power_availability(permissions, Action::Restart).await;
 		let shutdown = self.power_availability(permissions, Action::ShutDown).await;
-		let token = (restart.available || shutdown.available)
+		let hibernate = self.power_availability(permissions, Action::Hibernate).await;
+		let token = (restart.available || shutdown.available || hibernate.available)
 			.then(|| self.power.issue(fingerprint, Tokens::RestartShutDown, Instant::now()));
 		json_response(
 			StatusCode::OK,
 			&PowerOffer {
 				restart,
 				shutdown,
-				hibernate: Availability {
-					available: false,
-					reason: Some("This PC does not hibernate from a client.".to_string()),
-				},
+				hibernate,
 				token,
 				token_lifetime_s: crate::power::TOKEN_LIFETIME.as_secs(),
 				wake_from_off: false,
@@ -639,7 +645,10 @@ impl Webserver {
 			return Err(Refusal::new(
 				StatusCode::NOT_FOUND,
 				"not_found",
-				"Restart and shut down are off on this PC.",
+				match action {
+					Action::Hibernate => "Sleep is off on this PC.",
+					_ => "Restart and shut down are off on this PC.",
+				},
 			));
 		}
 		let availability = self.power_availability(permissions, action).await;
@@ -666,6 +675,7 @@ impl Webserver {
 		crate::power::act_soon(action);
 		let name = match action {
 			Action::Restart => "restart",
+			Action::Hibernate => "hibernate",
 			_ => "shutdown",
 		};
 		Ok(json_response(StatusCode::ACCEPTED, &json!({ "action": name })))
