@@ -30,7 +30,8 @@
 //!
 //! Restart and shut down use the same tokens, checks and logind calls (`Reboot`, `PowerOff`)
 //! through Nightjar's native API (`crate::webserver::native`), under their own setting,
-//! `allow_restart_shutdown`.
+//! `allow_restart_shutdown`. Hibernate (`Hibernate`) goes through the native API too, under
+//! `allow_sleep`.
 //!
 //! With `MOONSHINE_POWER_DRY_RUN` set, the host reports that it can do every action and logs it
 //! instead, for tests.
@@ -77,6 +78,7 @@ pub enum Action {
 	Sleep,
 	Restart,
 	ShutDown,
+	Hibernate,
 }
 
 impl Action {
@@ -86,6 +88,7 @@ impl Action {
 			Action::Sleep => "CanSuspend",
 			Action::Restart => "CanReboot",
 			Action::ShutDown => "CanPowerOff",
+			Action::Hibernate => "CanHibernate",
 		}
 	}
 
@@ -95,13 +98,14 @@ impl Action {
 			Action::Sleep => "Suspend",
 			Action::Restart => "Reboot",
 			Action::ShutDown => "PowerOff",
+			Action::Hibernate => "Hibernate",
 		}
 	}
 
 	/// The kind of inhibitor that blocks it.
 	fn inhibitor(self) -> &'static str {
 		match self {
-			Action::Sleep => "sleep",
+			Action::Sleep | Action::Hibernate => "sleep",
 			Action::Restart | Action::ShutDown => "shutdown",
 		}
 	}
@@ -112,6 +116,7 @@ impl Action {
 			Action::Sleep => "put the host to sleep",
 			Action::Restart => "restart the host",
 			Action::ShutDown => "shut the host down",
+			Action::Hibernate => "hibernate the host",
 		}
 	}
 }
@@ -162,7 +167,8 @@ impl Power {
 	/// Whether the setting of `action` is on.
 	pub fn allow(&self, action: Action) -> bool {
 		match action {
-			Action::Sleep => &self.allow_sleep,
+			// Hibernate is a sleep, as in Rubylight: the same setting.
+			Action::Sleep | Action::Hibernate => &self.allow_sleep,
 			Action::Restart | Action::ShutDown => &self.allow_restart_shutdown,
 		}
 		.load(Ordering::Relaxed)
