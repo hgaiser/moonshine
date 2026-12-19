@@ -227,6 +227,16 @@ fn clamp(value: u32, range: std::ops::RangeInclusive<u16>) -> u16 {
 	value.clamp(u32::from(*range.start()), u32::from(*range.end())) as u16
 }
 
+/// What the host's settings offer each client, beside what its launch asked for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostOffers {
+	/// The host lowers the bitrate for the network, and tells the client that asks with link
+	/// notices.
+	pub adaptive_bitrate: bool,
+	/// Quick Suspend (`[stream.control] quick_suspend`).
+	pub quick_suspend: bool,
+}
+
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
 const CONTROL_IDS: &[u16] = &[
 	RECONFIGURE_MESSAGE,
@@ -244,12 +254,12 @@ const CONTROL_IDS: &[u16] = &[
 /// The control message types the host accepts for a session launched with `launch`.
 /// `adaptive_bitrate`: the host lowers the bitrate for the network, and tells the client that
 /// asks with link notices.
-pub fn control_ids(launch: &LaunchExtensions, adaptive_bitrate: bool, quick_suspend: bool) -> Vec<u16> {
+pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	let mut ids = CONTROL_IDS.to_vec();
-	if quick_suspend {
+	if offers.quick_suspend {
 		ids.push(crate::session::quick_suspend::MESSAGE);
 	}
-	if adaptive_bitrate {
+	if offers.adaptive_bitrate {
 		ids.push(LINK_NOTICE_MESSAGE);
 	}
 	// Listed only for a launch that asked: the client then knows the host answers each request.
@@ -266,7 +276,7 @@ pub fn control_ids(launch: &LaunchExtensions, adaptive_bitrate: bool, quick_susp
 }
 
 /// The extension lines of the DESCRIBE answer, each ending in a newline.
-pub fn describe_lines(launch: &LaunchExtensions, adaptive_bitrate: bool, quick_suspend: bool) -> String {
+pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String {
 	// Client roaming, wire format version 1.
 	let mut lines = String::from("a=x-rl-roaming:1\n");
 	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
@@ -284,7 +294,7 @@ pub fn describe_lines(launch: &LaunchExtensions, adaptive_bitrate: bool, quick_s
 	// PCM format also tells the client that the host repeats audio packets when it asks for them.
 	lines.push_str(&format!("a=x-rl-audio.codecs:{}\n", pcm::OFFERED_CODECS));
 	lines.push_str(&format!("a=x-rl-audio.pcmFormats:{}\n", pcm::OFFERED_PCM_FORMAT));
-	let ids = control_ids(launch, adaptive_bitrate, quick_suspend);
+	let ids = control_ids(launch, offers);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
 		lines.push_str(&format!("a=x-rl-control:{}\n", ids.join(",")));
@@ -368,6 +378,11 @@ pub fn virtual_display_fields(hdr: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+	const ADAPTIVE: super::HostOffers = super::HostOffers {
+		adaptive_bitrate: true,
+		quick_suspend: false,
+	};
+
 	#[test]
 	fn prepared_controllers_skip_what_does_not_parse() {
 		use super::PreparedController;
@@ -406,10 +421,10 @@ mod tests {
 	#[test]
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
-			describe_lines(&LaunchExtensions::default(), true, false),
+			describe_lines(&LaunchExtensions::default(), &ADAPTIVE),
 			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538\n"
 		);
-		assert!(!describe_lines(&LaunchExtensions::default(), false, false).contains("0x5538"));
+		assert!(!describe_lines(&LaunchExtensions::default(), &super::HostOffers::default()).contains("0x5538"));
 	}
 
 	#[test]
@@ -418,7 +433,7 @@ mod tests {
 		let launch = LaunchExtensions::from_params(&mut params);
 		assert!(params.is_empty());
 		assert_eq!(
-			describe_lines(&launch, true, false),
+			describe_lines(&launch, &ADAPTIVE),
 			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538,0x553C\n"
 		);
 	}
@@ -465,7 +480,7 @@ mod tests {
 	#[test]
 	fn all_session_ciphers_are_offered() {
 		assert!(serverinfo_fields().contains("<SessionCiphers>7</SessionCiphers>"));
-		assert!(describe_lines(&LaunchExtensions::default(), true, false).contains("a=x-rl-cipher:7\n"));
+		assert!(describe_lines(&LaunchExtensions::default(), &ADAPTIVE).contains("a=x-rl-cipher:7\n"));
 	}
 
 	/// The calibration of a launch with these parameters, checking they are all taken out.
