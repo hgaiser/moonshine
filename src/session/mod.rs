@@ -239,6 +239,7 @@ impl InitializedSession {
 			device_tag,
 			input_permissions,
 			stop.clone(),
+			context.extensions.controllers.clone(),
 		)?;
 
 		Ok(Self {

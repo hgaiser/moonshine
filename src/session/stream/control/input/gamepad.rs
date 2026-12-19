@@ -211,6 +211,17 @@ impl GamepadInfo {
 		})
 	}
 
+	/// The arrival a prepared controller (`rlControllers`) announced; `None` for an unknown kind.
+	pub fn prepared(controller: &crate::extensions::PreparedController) -> Option<Self> {
+		Some(Self {
+			index: controller.index,
+			kind: GamepadKind::from_repr(controller.kind)?,
+			capabilities: controller.capabilities,
+			_supported_buttons: controller.buttons,
+			identity: None,
+		})
+	}
+
 	pub fn default_for_index(index: u8) -> Self {
 		Self {
 			index,
@@ -226,7 +237,7 @@ impl GamepadInfo {
 	}
 
 	/// The virtual pad for this pad.
-	fn profile(&self, motion_profile: MotionProfile) -> ProfileKind {
+	pub(super) fn profile(&self, motion_profile: MotionProfile) -> ProfileKind {
 		if let Some(profile) = self.identity.and_then(|identity| identity.profile()) {
 			return profile;
 		}

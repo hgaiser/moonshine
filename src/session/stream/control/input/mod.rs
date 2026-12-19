@@ -8,6 +8,7 @@ use strum_macros::FromRepr;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 use self::gamepad::ControllerIdentity;
 use self::gamepad::Gamepad;
@@ -222,6 +223,7 @@ impl InputHandler {
 		gamepad_config: GamepadConfig,
 		device_tag: String,
 		permissions: Arc<AtomicU32>,
+		prepared: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
 		Self::start(
 			compositor,
@@ -231,10 +233,13 @@ impl InputHandler {
 			permissions,
 			Client::Owner,
 			PointerShare::default(),
+			prepared,
 		)
 	}
 
-	/// An input handler for `client`, with its own gamepad thread.
+	/// An input handler for `client`, with its own gamepad thread, which makes the pads of the
+	/// `prepared` controllers at once.
+	#[allow(clippy::too_many_arguments)]
 	fn start(
 		compositor: CompositorInput,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
@@ -243,6 +248,7 @@ impl InputHandler {
 		permissions: Arc<AtomicU32>,
 		client: Client,
 		pointer: PointerShare,
+		prepared: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 		let pad_base = client.pad_base();
@@ -258,8 +264,15 @@ impl InputHandler {
 				let local = tokio::task::LocalSet::new();
 				local
 					.run_until(async move {
-						run_gamepad_handler(gamepad_rx, stop_session_manager, thread_config, thread_tag, pad_base)
-							.await;
+						run_gamepad_handler(
+							gamepad_rx,
+							stop_session_manager,
+							thread_config,
+							thread_tag,
+							pad_base,
+							prepared,
+						)
+						.await;
 					})
 					.await;
 			});
@@ -296,6 +309,7 @@ impl InputHandler {
 			permissions,
 			Client::Guest { id, stream },
 			self.pointer.clone(),
+			Vec::new(),
 		)
 	}
 
@@ -531,6 +545,70 @@ struct GamepadSlot {
 	/// Instant at which the hold-to-Home rumble pulse should be turned off,
 	/// or `None` if no pulse is active.
 	home_rumble_off_at: Option<Instant>,
+
+	/// A pad made at launch for a prepared controller, until the client's controller takes it.
+	prepared: Option<PreparedPad>,
+}
+
+/// A pad made before its controller arrived: its feedback waits for the client.
+struct PreparedPad {
+	/// The pad's kind; an arrival that asks for another kind gets a new pad.
+	profile: virtual_pad::ProfileKind,
+	/// Where the pad's feedback goes once the controller arrives.
+	client: watch::Sender<Option<mpsc::Sender<FeedbackCommand>>>,
+}
+
+impl PreparedPad {
+	/// A relay for the feedback of a pad whose client is not there yet: it keeps the requests for
+	/// motion events and drops the rest (rumble for nobody), and passes everything on once the
+	/// client is there.
+	fn relay(profile: virtual_pad::ProfileKind) -> (Self, mpsc::Sender<FeedbackCommand>) {
+		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
+		let (client, mut client_rx) = watch::channel::<Option<mpsc::Sender<FeedbackCommand>>>(None);
+		tokio::task::spawn_local(async move {
+			let mut waiting = Vec::new();
+			loop {
+				tokio::select! {
+					command = feedback_rx.recv() => {
+						let Some(command) = command else { return };
+						let target = client_rx.borrow().clone();
+						match target {
+							Some(target) => {
+								let _ = target.send(command).await;
+							},
+							None => {
+								if matches!(command, FeedbackCommand::EnableMotionEvent(_)) {
+									waiting.push(command);
+								}
+							},
+						}
+					},
+					changed = client_rx.changed() => {
+						if changed.is_err() {
+							// The pad was given to its controller or dropped; pass on what is left.
+							let target = client_rx.borrow().clone();
+							if let Some(target) = target {
+								for command in waiting.drain(..) {
+									let _ = target.send(command).await;
+								}
+								while let Some(command) = feedback_rx.recv().await {
+									let _ = target.send(command).await;
+								}
+							}
+							return;
+						}
+						let target = client_rx.borrow_and_update().clone();
+						if let Some(target) = target {
+							for command in waiting.drain(..) {
+								let _ = target.send(command).await;
+							}
+						}
+					},
+				}
+			}
+		});
+		(Self { profile, client }, feedback_tx)
+	}
 }
 
 impl GamepadSlot {
@@ -559,7 +637,19 @@ impl GamepadSlot {
 			home_rumble_intensity: config.home_button.rumble_intensity,
 			home_rumble_duration: Duration::from_millis(config.home_button.rumble_duration_ms),
 			home_rumble_off_at: None,
+			prepared: None,
 		})
+	}
+
+	/// Give a prepared pad to its client: its feedback goes to `feedback_tx` from now on.
+	fn take(&mut self, feedback_tx: &mpsc::Sender<FeedbackCommand>) {
+		if let Some(prepared) = self.prepared.take() {
+			tracing::info!(
+				index = self.index,
+				"The client's controller takes the pad prepared at launch."
+			);
+			prepared.client.send_replace(Some(feedback_tx.clone()));
+		}
 	}
 
 	/// Apply button flags through the remap layer. Returns any transition.
@@ -632,6 +722,7 @@ async fn run_gamepad_handler(
 	gamepad_config: GamepadConfig,
 	device_tag: String,
 	pad_base: u8,
+	prepared: Vec<crate::extensions::PreparedController>,
 ) {
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -645,6 +736,29 @@ async fn run_gamepad_handler(
 	let gamepads_timer = gamepads.clone();
 	let timer_wake_for_timer = timer_wake.clone();
 	tokio::task::spawn_local(run_timer_task(gamepads_timer, timer_wake_for_timer));
+
+	// The client's controllers get their pads now, before the game looks for them.
+	for controller in &prepared {
+		let Some(info) = GamepadInfo::prepared(controller) else {
+			tracing::debug!("Not preparing a controller of an unknown kind: {controller:?}");
+			continue;
+		};
+		let (relay, feedback_tx) = PreparedPad::relay(info.profile(gamepad_config.motion_profile));
+		if let Ok(mut slot) = GamepadSlot::new(
+			&info,
+			feedback_tx,
+			&gamepad_config,
+			timer_wake.clone(),
+			&device_tag,
+			pad_base,
+		)
+		.await
+		{
+			tracing::info!(index = info.index, "Prepared a pad for a controller of the launch.");
+			slot.prepared = Some(relay);
+			gamepads.lock().await[usize::from(info.index)] = Some(slot);
+		}
+	}
 
 	while let Ok(Some((command, feedback_tx))) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
 		match command {
@@ -667,7 +781,23 @@ async fn run_gamepad_handler(
 				}
 
 				let needs_create = {
-					let gamepads = gamepads.lock().await;
+					let mut gamepads = gamepads.lock().await;
+					// A pad prepared at launch: the controller takes it when it is the kind it
+					// asks for, and gets a new one otherwise.
+					let profile = gamepad.profile(gamepad_config.motion_profile);
+					if let Some(slot) = gamepads[idx].as_mut()
+						&& let Some(prepared) = slot.prepared.as_ref()
+					{
+						if prepared.profile == profile {
+							slot.take(&feedback_tx);
+						} else {
+							tracing::info!(
+								index = idx,
+								"The controller is not the kind prepared at launch; replacing its pad."
+							);
+							gamepads[idx] = None;
+						}
+					}
 					gamepads[idx].is_none()
 				};
 
@@ -788,6 +918,8 @@ async fn run_gamepad_handler(
 				let mut gamepads = gamepads.lock().await;
 				match gamepads[idx].as_mut() {
 					Some(slot) => {
+						// A prepared pad used before its arrival is the client's all the same.
+						slot.take(&feedback_tx);
 						let now = Instant::now();
 						slot.apply_buttons(gamepad_update.button_flags(), now);
 						slot.gamepad.apply_update(&gamepad_update);

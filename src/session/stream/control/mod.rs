@@ -416,6 +416,7 @@ impl ControlStream {
 		device_tag: String,
 		input_permissions: Arc<std::sync::atomic::AtomicU32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
+		prepared_controllers: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
 		let input_handler = Arc::new(InputHandler::new(
 			compositor_input,
@@ -423,6 +424,7 @@ impl ControlStream {
 			config.gamepad.clone(),
 			device_tag,
 			input_permissions,
+			prepared_controllers,
 		)?);
 
 		let socket_address = SocketAddr::new(
