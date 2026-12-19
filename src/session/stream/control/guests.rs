@@ -119,6 +119,8 @@ pub(crate) struct GuestLink {
 	pub microphone: Option<u64>,
 	/// The certificate fingerprint of the guest's device.
 	pub fingerprint: String,
+	/// It takes Couch Party Audio's control messages.
+	pub party_audio: bool,
 }
 
 impl GuestLink {

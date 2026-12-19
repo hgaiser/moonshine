@@ -400,6 +400,8 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "audio/party") => self.native_party_audio(None, fingerprint, permissions).await,
+			(Method::POST, "audio/party") => self.native_party_audio(Some(request), fingerprint, permissions).await,
 			(Method::GET, "session/suspend") => self.native_quick_suspend(None, fingerprint, permissions).await,
 			(Method::POST, "session/suspend") => {
 				self.native_quick_suspend(Some((request, true)), fingerprint, permissions)
@@ -457,6 +459,10 @@ impl Webserver {
 		}
 		if self.power.supported(Action::Hibernate).await {
 			features.push("power.hibernate");
+		}
+		// Couch Party Audio: while its setting is on.
+		if self.session_manager.party_audio_on().await {
+			features.push("audio.party");
 		}
 		// Quick Suspend: while its setting is on.
 		if self.session_manager.quick_suspend_on().await {
@@ -536,6 +542,125 @@ impl Webserver {
 	}
 
 	/// The guests of the running game, for every device that may see the game.
+	/// `GET audio/party`: the caller's mix and the party's members; `POST audio/party` changes
+	/// the caller's own mix and how it hears each member. View or launch.
+	async fn native_party_audio(
+		&self,
+		request: Option<Request<hyper::body::Incoming>>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		use crate::session::stream::audio::party::{self, Command, OWNER_SLOT};
+		may_see_guests(permissions)?;
+		let write = match request {
+			Some(request) => Some(read_body::<PartyAudioWrite>(request).await?),
+			None => None,
+		};
+		let handle = self
+			.session_manager
+			.party(fingerprint)
+			.await
+			.map_err(|()| Refusal::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that."))?;
+		let names = |device: Option<&str>| match device.or(handle.owner_device.as_deref()) {
+			Some(device) => self.device_name(device),
+			None => UNNAMED.to_string(),
+		};
+		let Some(party) = handle.party else {
+			if write.is_some() {
+				return Err(Refusal::new(StatusCode::CONFLICT, "no_session", "No game runs."));
+			}
+			return Ok(json_response(
+				StatusCode::OK,
+				&party::Party::default().json(None, names),
+			));
+		};
+		if let Some(write) = write {
+			let Some(slot) = handle.slot else {
+				return Err(Refusal::new(
+					StatusCode::CONFLICT,
+					"no_session",
+					"This device does not stream the game.",
+				));
+			};
+			let invalid = |message: &str| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message);
+			match write.host_output_mode.as_deref() {
+				None | Some("remote_only") => {},
+				Some("couch_mirror") if slot != OWNER_SLOT => {
+					return Err(Refusal::new(
+						StatusCode::CONFLICT,
+						"not_session_owner",
+						"Only the device hosting this session can change PC speaker output.",
+					));
+				},
+				Some("couch_mirror") => {
+					return Err(Refusal::new(
+						StatusCode::CONFLICT,
+						"endpoint_unavailable",
+						"Moonshine does not play the stream on the PC's speakers.",
+					));
+				},
+				Some(_) => return Err(invalid("Unknown host output mode.")),
+			}
+			// Check everything before changing anything.
+			let mut commands = Vec::new();
+			if let Some(own) = write.own_mix {
+				let mut mix = party.own_mix(slot).unwrap_or_default();
+				if let Some(pct) = own.game_volume_pct {
+					if pct > 100 {
+						return Err(invalid("The game volume goes up to 100."));
+					}
+					mix.game = party::pct_to_gain(pct);
+				}
+				if let Some(pct) = own.voice_volume_pct {
+					if pct > 200 {
+						return Err(invalid("The voice volume goes up to 200."));
+					}
+					mix.voice = party::pct_to_gain(pct);
+				}
+				if let Some(ducking) = own.ducking.as_deref() {
+					let depth = party::ducking_depth(ducking).ok_or_else(|| invalid("Unknown ducking."))?;
+					mix.ducking = depth.is_some();
+					mix.duck = depth.unwrap_or(32_768);
+				}
+				if let Some(muted) = own.muted {
+					mix.muted = muted;
+				}
+				commands.push(Command::OwnMix(mix));
+			}
+			for update in write.slot_updates {
+				if update.slot_id == slot {
+					return Err(invalid("A device does not hear itself."));
+				}
+				let mut mix = party
+					.slot_mix(slot, update.slot_id)
+					.ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such member."))?;
+				if let Some(muted) = update.muted_for_me {
+					mix.muted = muted;
+				}
+				if let Some(pct) = update.volume_pct {
+					if pct > 200 {
+						return Err(invalid("The volume goes up to 200."));
+					}
+					mix.gain = party::pct_to_gain(pct);
+				}
+				if let Some(pan) = update.pan {
+					if !(-100..=100).contains(&pan) {
+						return Err(invalid("The pan goes from -100 to 100."));
+					}
+					mix.pan = party::pct_to_pan(pan);
+				}
+				commands.push(Command::Slot {
+					slot: update.slot_id,
+					mix,
+				});
+			}
+			for command in commands {
+				party.apply(slot, command);
+			}
+		}
+		Ok(json_response(StatusCode::OK, &party.json(handle.slot, names)))
+	}
+
 	/// `GET session/suspend` (view or launch), and `POST session/suspend` (`suspend`) or
 	/// `session/resume` (launch). A refusal is an answer: `state` `refused`, with its reason.
 	async fn native_quick_suspend(
@@ -922,6 +1047,36 @@ async fn read_body<T: serde::de::DeserializeOwned>(request: Request<hyper::body:
 		.to_bytes();
 	serde_json::from_slice(&body)
 		.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))
+}
+
+/// `POST audio/party`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartyAudioWrite {
+	#[serde(default)]
+	own_mix: Option<OwnMixWrite>,
+	#[serde(default)]
+	slot_updates: Vec<SlotUpdate>,
+	#[serde(default)]
+	host_output_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnMixWrite {
+	game_volume_pct: Option<u16>,
+	voice_volume_pct: Option<u16>,
+	ducking: Option<String>,
+	muted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotUpdate {
+	slot_id: u32,
+	muted_for_me: Option<bool>,
+	volume_pct: Option<u16>,
+	pan: Option<i16>,
 }
 
 /// The body of an action that takes nothing.

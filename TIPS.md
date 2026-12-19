@@ -303,6 +303,18 @@ Hibernate, restart and shut down use Nightjar's native API. Moonshine serves the
 To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
 To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, hibernate, restart or shut down.
 
+### Talk with the other players (Couch Party Audio)
+
+#### How to
+
+Set `party_audio = true` under `[stream.audio]` in `config.toml`. The devices that play the game (the owner and the guests) then hear each other's microphones.
+In Nightjar, each device sets its own mix: the game volume, the voice volume, the ducking of the game while somebody speaks, and the volume, pan and mute of each other player.
+
+#### Details
+
+Moonshine mixes the voices into each device's own audio stream. A device never hears its own voice.
+Moonshine does not play the party on the PC's speakers.
+
 ### Pause the game from a client
 
 #### How to

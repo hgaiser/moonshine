@@ -260,6 +260,8 @@ impl SenderState {
 /// Opens the datagrams of the port's clients, and numbers the packets that play as one stream.
 struct Receiver {
 	senders: MicrophoneSenders,
+	/// The party, which hears every microphone.
+	party: Option<super::party::Party>,
 	states: HashMap<u64, SenderState>,
 	/// The client that played last, and what its sequence numbers add to make the stream's.
 	playing: Option<(u64, u32)>,
@@ -268,9 +270,10 @@ struct Receiver {
 }
 
 impl Receiver {
-	fn new(senders: MicrophoneSenders) -> Self {
+	fn new(senders: MicrophoneSenders, party: Option<super::party::Party>) -> Self {
 		Self {
 			senders,
+			party,
 			states: HashMap::new(),
 			playing: None,
 			out_last: None,
@@ -310,6 +313,9 @@ impl Receiver {
 		if state.received == 1 {
 			tracing::info!("Receiving the microphone of {name}.");
 		}
+		if let Some(party) = &self.party {
+			party.voice(id, extended, &opus);
+		}
 		if !self.senders.hold(id, now) {
 			tracing::trace!("Dropping the microphone of {name}: another one plays.");
 			return None;
@@ -342,11 +348,12 @@ pub(crate) fn spawn(
 	socket: UdpSocket,
 	microphone: MicrophoneHandle,
 	senders: MicrophoneSenders,
+	party: Option<super::party::Party>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
 	tokio::spawn(async move {
 		let mut buffer = [0u8; MAX_DATAGRAM_SIZE];
-		let mut receiver = Receiver::new(senders);
+		let mut receiver = Receiver::new(senders, party);
 		let mut received = 0u64;
 		while let Ok(Ok((length, address))) = stop.wrap_cancel(socket.recv_from(&mut buffer)).await {
 			let Some(packet) = receiver.receive(&buffer[..length], address, Instant::now()) else {
@@ -485,7 +492,7 @@ mod tests {
 		let senders = MicrophoneSenders::default();
 		let owner = senders.add(keys([1; 16], 10), true, "owner".to_string());
 		let guest = senders.add(keys([2; 16], 20), true, "guest".to_string());
-		let mut receiver = Receiver::new(senders.clone());
+		let mut receiver = Receiver::new(senders.clone(), None);
 		let (owner_address, guest_address) = ("10.0.0.1:5000".parse().unwrap(), "10.0.0.2:6000".parse().unwrap());
 		let now = Instant::now();
 

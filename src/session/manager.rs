@@ -84,6 +84,8 @@ struct PendingGuest {
 	permissions: Permissions,
 	/// What it streams.
 	media: GuestMedia,
+	/// It takes Couch Party Audio's control messages.
+	party_audio: bool,
 	/// The certificate fingerprint of the device.
 	fingerprint: String,
 }
@@ -763,6 +765,7 @@ impl SessionManager {
 								device_input,
 								input,
 								media: guest.media,
+								party_audio: guest.party_audio,
 								fingerprint: guest.fingerprint.clone(),
 							};
 							active.start_guest(device, guest.keys_tx.subscribe(), video, audio, &stop)
@@ -1051,6 +1054,7 @@ impl SessionManager {
 		permissions: Permissions,
 		keys: &SessionKeyData,
 		media: GuestMedia,
+		party_audio: bool,
 	) -> Join {
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
@@ -1111,6 +1115,7 @@ impl SessionManager {
 			since: std::time::Instant::now(),
 			permissions,
 			media,
+			party_audio,
 			fingerprint: fingerprint.to_string(),
 		});
 		tracing::info!("Device {name} joins the running game as number {id}.");
@@ -1170,6 +1175,37 @@ impl SessionManager {
 			app_title: active.context().application.title.clone(),
 			owner_device: guard.session_client.clone(),
 		}))
+	}
+
+	/// The session's Couch Party Audio for device `caller`: `Err` while the setting is off;
+	/// without a running game, or for a device that is not in the party, no slot.
+	pub(crate) async fn party(&self, caller: &str) -> Result<PartyHandle, ()> {
+		use crate::session::stream::audio::party::OWNER_SLOT;
+		let guard = self.inner.lock().await;
+		if !guard.audio_config.party_audio {
+			return Err(());
+		}
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return Ok(PartyHandle::default());
+		};
+		let Some(party) = active.party() else {
+			return Ok(PartyHandle::default());
+		};
+		let slot = if guard.session_client.as_deref() == Some(caller) {
+			Some(OWNER_SLOT)
+		} else {
+			active.guest_of(caller).map(|guest| guest.id)
+		};
+		Ok(PartyHandle {
+			party: Some(party),
+			slot,
+			owner_device: guard.session_client.clone(),
+		})
+	}
+
+	/// Whether the setting of Couch Party Audio is on.
+	pub(crate) async fn party_audio_on(&self) -> bool {
+		self.inner.lock().await.audio_config.party_audio
 	}
 
 	/// Whether the setting of Quick Suspend is on.
@@ -1479,6 +1515,17 @@ pub(crate) struct SuspendHandle {
 	pub guests: bool,
 	pub app_title: String,
 	/// The fingerprint of the device that plays.
+	pub owner_device: Option<String>,
+}
+
+/// The session's Couch Party Audio, as a device sees it.
+#[derive(Default)]
+pub(crate) struct PartyHandle {
+	/// The party, while a game runs.
+	pub party: Option<crate::session::stream::audio::party::Party>,
+	/// The device's slot, when it is in the party.
+	pub slot: Option<u32>,
+	/// The fingerprint of the owner's device.
 	pub owner_device: Option<String>,
 }
 

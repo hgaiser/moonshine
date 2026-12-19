@@ -249,8 +249,11 @@ impl RtspServer {
 
 		result.push_str(&crate::extensions::describe_lines(
 			extensions,
-			self.video_config.adaptive_bitrate,
-			self.control_config.quick_suspend,
+			&crate::extensions::HostOffers {
+				adaptive_bitrate: self.video_config.adaptive_bitrate,
+				quick_suspend: self.control_config.quick_suspend,
+				party_audio: self.audio_config.party_audio,
+			},
 		));
 
 		result

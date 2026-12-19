@@ -402,6 +402,12 @@ impl LaunchedSession {
 			controls.kick_gamestream.clone(),
 			controls.guests.clone(),
 			controls.quick_suspend.clone(),
+			audio_port
+				.party()
+				.map(|party| crate::session::stream::control::PartyLink {
+					party,
+					owner_takes_state: context.extensions.party_audio,
+				}),
 		);
 
 		let sleep_inhibitor = if inhibit_sleep {
@@ -590,6 +596,7 @@ impl ActiveSession {
 			device_input,
 			input: input_permissions,
 			media,
+			party_audio,
 			fingerprint,
 		} = device;
 		let guest_stop = ShutdownManager::new();
@@ -649,11 +656,20 @@ impl ActiveSession {
 			.map_err(|()| tracing::error!("Failed to start a guest's video"))?;
 		let audio_start = self
 			.audio_port
-			.start_guest(&audio, keys_rx.clone(), guest_stop.clone())
+			.start_guest(&audio, keys_rx.clone(), id, guest_stop.clone())
 			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
 		let microphone = self
 			.audio_port
-			.add_guest_microphone(&audio, keys_rx.clone(), &name, &guest_stop);
+			.add_guest_microphone(&audio, keys_rx.clone(), &name, id, &guest_stop);
+		// A device that streams the game or its microphone is in the party.
+		if media != crate::session::stream::control::guests::GuestMedia::InputOnly {
+			self.audio_port.join_party(
+				id,
+				fingerprint.clone(),
+				media == crate::session::stream::control::guests::GuestMedia::Full,
+				&guest_stop,
+			);
+		}
 		self.controls.guests.add(Arc::new(GuestLink {
 			id,
 			device_input,
@@ -665,6 +681,7 @@ impl ActiveSession {
 			input,
 			media,
 			microphone,
+			party_audio,
 			fingerprint,
 		}));
 		Ok(())
@@ -683,6 +700,11 @@ impl ActiveSession {
 	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
 	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
 		self.controls.video.http_bitrate().clone()
+	}
+
+	/// The session's Couch Party Audio, while `party_audio` is on.
+	pub(crate) fn party(&self) -> Option<crate::session::stream::audio::party::Party> {
+		self.audio_port.party()
 	}
 
 	/// The game's Quick Suspend.
@@ -742,6 +764,8 @@ pub(crate) struct GuestDevice {
 	pub input: u32,
 	/// What it streams.
 	pub media: crate::session::stream::control::guests::GuestMedia,
+	/// It takes Couch Party Audio's control messages.
+	pub party_audio: bool,
 	/// The certificate fingerprint of its device.
 	pub fingerprint: String,
 }

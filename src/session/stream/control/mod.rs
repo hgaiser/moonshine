@@ -24,6 +24,7 @@ use crate::session::compositor::{
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
+use crate::session::stream::audio::party;
 use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
 
@@ -64,6 +65,13 @@ impl KeepAlive {
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.elapsed()
 	}
+}
+
+/// The session's Couch Party Audio, for the control stream.
+pub(crate) struct PartyLink {
+	pub party: party::Party,
+	/// The owner's device takes the party's state (`rlPartyAudio=1` at launch).
+	pub owner_takes_state: bool,
 }
 
 /// Configuration for the control stream.
@@ -483,6 +491,7 @@ impl ControlStream {
 		kick: Arc<AtomicBool>,
 		guest_links: GuestLinks,
 		quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
+		party: Option<PartyLink>,
 	) {
 		let Self {
 			stop: stop_session_manager,
@@ -509,6 +518,7 @@ impl ControlStream {
 				guest_links,
 				commands,
 				quick_suspend,
+				party,
 			)
 			.await;
 		});
@@ -585,7 +595,7 @@ enum GuestEvent {
 }
 
 /// Handle a message of a guest: the parts that drive its own streams.
-fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
+fn guest_message(guest: &mut ConnectedGuest, data: &[u8], party: Option<&party::Party>) -> GuestEvent {
 	let Ok(mut message) = ControlMessage::from_bytes(data) else {
 		return GuestEvent::Other;
 	};
@@ -619,6 +629,16 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 		ControlMessage::LtrFrameAck { frame } => video.acknowledge_reference_frame(frame),
 		ControlMessage::StartB if !guest.started => {
 			guest.started = true;
+			// Its party state, when it takes it.
+			if let Some(body) = party
+				.filter(|_| guest.link.party_audio)
+				.and_then(|party| party.state_frame(guest.link.id))
+			{
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: party::MESSAGE,
+					body,
+				});
+			}
 			// A device without picture and sound only pings their ports.
 			if guest.link.media == guests::GuestMedia::Full {
 				video.trigger();
@@ -630,6 +650,22 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			return GuestEvent::Started;
 		},
 		ControlMessage::InputData(event) => return GuestEvent::Input(event.to_vec()),
+		ControlMessage::Extension {
+			kind: party::MESSAGE,
+			body,
+		} => {
+			// A change goes to every member, this one too; a command without one is answered here.
+			if let Some(party) = party
+				&& let Some(command) = party::Command::parse(body)
+				&& !party.apply(guest.link.id, command)
+				&& let Some(body) = party.state_frame(guest.link.id)
+			{
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: party::MESSAGE,
+					body,
+				});
+			}
+		},
 		ControlMessage::Extension { kind, body } => {
 			guest.rate.handle(kind, body);
 		},
@@ -754,7 +790,10 @@ async fn run_control_loop(
 	guest_links: GuestLinks,
 	commands: Vec<crate::server_commands::ServerCommand>,
 	quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
+	party: Option<PartyLink>,
 ) {
+	// Couch Party Audio: the state goes to the clients that take it, when it changes.
+	let mut party_changes = party.as_ref().map(|link| link.party.changes());
 	// Pauses of the game another device caused, for this device.
 	let mut suspend_changes = quick_suspend.as_ref().map(|quick_suspend| quick_suspend.changes());
 	// Trigger session shutdown when the control stream stops.
@@ -961,6 +1000,30 @@ async fn run_control_loop(
 			});
 		}
 
+		// A change of the party: its state goes to each client that takes it.
+		if let (Some(link), Some(changes)) = (party.as_ref(), party_changes.as_mut())
+			&& changes.has_changed().unwrap_or(false)
+		{
+			changes.borrow_and_update();
+			if link.owner_takes_state
+				&& connected_peer.is_some()
+				&& let Some(body) = link.party.state_frame(party::OWNER_SLOT)
+			{
+				let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: party::MESSAGE,
+					body,
+				});
+			}
+			for guest in guests.values().filter(|guest| guest.started && guest.link.party_audio) {
+				if let Some(body) = link.party.state_frame(guest.link.id) {
+					let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+						kind: party::MESSAGE,
+						body,
+					});
+				}
+			}
+		}
+
 		// The guests' feedback goes to each guest, with its keys.
 		for (peer_id, guest) in guests.iter_mut() {
 			guest.rate.poll_http();
@@ -1012,6 +1075,14 @@ async fn run_control_loop(
 						connected_peer = Some(peer_id);
 						guest_links.set_owner_connected(true);
 						video_handle.set_away(false);
+						if let Some(link) = party.as_ref().filter(|link| link.owner_takes_state)
+							&& let Some(body) = link.party.state_frame(party::OWNER_SLOT)
+						{
+							let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+								kind: party::MESSAGE,
+								body,
+							});
+						}
 					},
 					Connect::Other => match guest_links.find(data) {
 						Some(link) => {
@@ -1067,7 +1138,7 @@ async fn run_control_loop(
 				peer_id, ref packet, ..
 			})) => {
 				if let Some(guest) = guests.get_mut(&peer_id) {
-					let event = guest_message(guest, packet.data());
+					let event = guest_message(guest, packet.data(), party.as_ref().map(|link| &link.party));
 					if let GuestEvent::Input(event) = event {
 						let _ = guest
 							.link
@@ -1183,6 +1254,22 @@ async fn run_control_loop(
 							let _ = feedback_tx.try_send(FeedbackCommand::Extension {
 								kind: crate::session::quick_suspend::MESSAGE,
 								body: status.encode(request.id),
+							});
+						}
+					},
+					ControlMessage::Extension {
+						kind: party::MESSAGE,
+						body,
+					} if party.is_some() => {
+						let link = party.as_ref().expect("checked");
+						// A change goes to every member; a command without one is answered here.
+						if let Some(command) = party::Command::parse(body)
+							&& !link.party.apply(party::OWNER_SLOT, command)
+							&& let Some(body) = link.party.state_frame(party::OWNER_SLOT)
+						{
+							let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+								kind: party::MESSAGE,
+								body,
 							});
 						}
 					},

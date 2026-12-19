@@ -69,6 +69,7 @@ mod encoder;
 mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
+pub(crate) mod party;
 pub(crate) mod pcm;
 mod pulse_server;
 mod record;
@@ -88,6 +89,11 @@ pub struct AudioStreamConfig {
 
 	/// Port on which a Moonlight-protocol client (such as Nightjar) sends its microphone.
 	pub microphone_port: u16,
+
+	/// Couch Party Audio: each device that streams the game (the owner's and the guests') also
+	/// hears the other devices' microphones, and sets its own mix of the game and their voices
+	/// in Nightjar.
+	pub party_audio: bool,
 }
 
 impl Default for AudioStreamConfig {
@@ -96,6 +102,7 @@ impl Default for AudioStreamConfig {
 			port: 48000,
 			microphone: true,
 			microphone_port: 48001,
+			party_audio: false,
 		}
 	}
 }
@@ -445,6 +452,7 @@ pub(crate) struct AudioStream {
 	microphone: bool,
 	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
 	microphone_socket: Option<UdpSocket>,
+	party_audio: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -497,6 +505,7 @@ impl AudioStream {
 			udp_socket,
 			microphone: config.microphone,
 			microphone_socket,
+			party_audio: config.party_audio,
 			stop,
 		})
 	}
@@ -544,16 +553,24 @@ impl AudioStream {
 		let routes = PingRoutes::new(Port::Audio);
 		let address = routes.add(keys_rx.clone(), true);
 		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
+		// The party: the owner is a member while the session runs.
+		let party = self.party_audio.then(party::Party::default);
+		let owner_membership = party
+			.as_ref()
+			.map(|party| Arc::new(party.join(party::OWNER_SLOT, None, true)));
 		// The microphones: the owner's, and the guests' as they join.
 		let microphones = match (self.microphone_socket, handle.microphone.clone()) {
 			(Some(socket), Some(microphone)) => {
 				let senders = microphone_stream::MicrophoneSenders::default();
-				senders.add(
+				let owner = senders.add(
 					keys_rx.clone(),
 					context.microphone_single_framing,
 					"the client".to_string(),
 				);
-				microphone_stream::spawn(socket, microphone, senders.clone(), self.stop.clone());
+				if let Some(party) = &party {
+					party.attach_microphone(owner, party::OWNER_SLOT);
+				}
+				microphone_stream::spawn(socket, microphone, senders.clone(), party.clone(), self.stop.clone());
 				Some(senders)
 			},
 			_ => None,
@@ -564,6 +581,8 @@ impl AudioStream {
 			tee: AudioTee::default(),
 			owner_context: context.clone(),
 			microphones,
+			party: party.clone(),
+			_owner_membership: owner_membership,
 		};
 		spawn_handle_audio_packets(
 			packet_rx,
@@ -606,6 +625,10 @@ impl AudioStream {
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
+			party.map(|party| party::Listener {
+				party,
+				slot: party::OWNER_SLOT,
+			}),
 		)?;
 
 		Ok((start, handle, port))
@@ -622,6 +645,10 @@ pub(crate) struct AudioPort {
 	owner_context: AudioStreamContext,
 	/// The clients whose microphones the session takes, when it takes any.
 	microphones: Option<microphone_stream::MicrophoneSenders>,
+	/// The party, while `party_audio` is on.
+	party: Option<party::Party>,
+	/// The owner is a member of the party while the session runs.
+	_owner_membership: Option<Arc<party::Membership>>,
 }
 
 impl AudioPort {
@@ -632,10 +659,14 @@ impl AudioPort {
 		context: &AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
 		name: &str,
+		slot: u32,
 		stop: &ShutdownManager<SessionShutdownReason>,
 	) -> Option<u64> {
 		let senders = self.microphones.clone()?;
 		let id = senders.add(keys_rx, context.microphone_single_framing, format!("guest {name}"));
+		if let Some(party) = &self.party {
+			party.attach_microphone(id, slot);
+		}
 		let stop = stop.clone();
 		let removed = senders.clone();
 		tokio::spawn(async move {
@@ -643,6 +674,30 @@ impl AudioPort {
 			removed.remove(id);
 		});
 		Some(id)
+	}
+
+	/// The party, while `party_audio` is on.
+	pub fn party(&self) -> Option<party::Party> {
+		self.party.clone()
+	}
+
+	/// A guest joins the party until `stop`. `listens`: it streams the game's sound.
+	pub fn join_party(
+		&self,
+		slot: u32,
+		fingerprint: String,
+		listens: bool,
+		stop: &ShutdownManager<SessionShutdownReason>,
+	) {
+		let Some(party) = &self.party else {
+			return;
+		};
+		let membership = party.join(slot, Some(fingerprint), listens);
+		let stop = stop.clone();
+		tokio::spawn(async move {
+			stop.wait_shutdown_triggered().await;
+			drop(membership);
+		});
 	}
 
 	/// Whether microphone `id` reaches the host while another plays.
@@ -657,6 +712,7 @@ impl AudioPort {
 		&self,
 		context: &AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
+		slot: u32,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<StartSignal, ()> {
 		let owner = &self.owner_context;
@@ -686,6 +742,7 @@ impl AudioPort {
 			packet_tx,
 			stop,
 			start.waiter(),
+			self.party.clone().map(|party| party::Listener { party, slot }),
 		)?;
 		Ok(start)
 	}
