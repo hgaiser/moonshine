@@ -1041,8 +1041,12 @@ async fn run_control_loop(
 							.handle_raw_input(&event, guest.feedback_tx.clone())
 							.await;
 					} else if event == GuestEvent::Started && context.hdr {
-						// The guest's stream has the session's HDR mode.
-						let state = hdr_metadata_rx.borrow().clone();
+						// The guest's stream has the session's HDR mode, and the metadata its
+						// encoder found.
+						let state = match guest.hdr_mode.as_mut() {
+							Some(hdr_mode) => hdr_mode.borrow_and_update().clone(),
+							None => hdr_metadata_rx.borrow().clone(),
+						};
 						let key = guest.link.keys_rx.borrow().clone();
 						send_hdr_state(
 							&mut host,
@@ -1193,6 +1197,28 @@ async fn run_control_loop(
 				&mut sequence_number,
 				"metadata update",
 			);
+		}
+		// And from the guests' pipelines, once their streams started.
+		if context.hdr {
+			for (peer_id, guest) in guests.iter_mut() {
+				let Some(hdr_mode) = guest.hdr_mode.as_mut() else {
+					continue;
+				};
+				if !guest.started || !hdr_mode.has_changed().unwrap_or(false) {
+					continue;
+				}
+				let state = hdr_mode.borrow_and_update().clone();
+				let key = guest.link.keys_rx.borrow().clone();
+				send_hdr_state(
+					&mut host,
+					*peer_id,
+					&state,
+					extensions.hdr_fallback(),
+					&key,
+					&mut guest.sequence_number,
+					"guest metadata update",
+				);
+			}
 		}
 	}
 
