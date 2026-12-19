@@ -110,6 +110,7 @@ pub struct Webserver {
 	hdr_supported: bool,
 	/// Sleep PC: the setting and the tokens that wait.
 	power: Power,
+	hardware_metrics: Arc<crate::hardware_metrics::Sampler>,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -146,6 +147,7 @@ impl Webserver {
 			supported_codecs,
 			hdr_supported,
 			power: Power::new(allow_sleep, allow_restart_shutdown),
+			hardware_metrics: Arc::default(),
 			shutdown: shutdown.clone(),
 		};
 
@@ -508,6 +510,26 @@ impl Webserver {
 						return Ok(resp);
 					}
 					self.resume(params, local_address, peer_cert_fingerprint).await
+				},
+				(&Method::GET, "/api/hardware-metrics") => {
+					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					if let Some(resp) =
+						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
+					{
+						return Ok(resp);
+					}
+					let sampler = self.hardware_metrics.clone();
+					let sample = tokio::task::spawn_blocking(move || sampler.sample())
+						.await
+						.unwrap_or_default();
+					let mut response = Response::new(Full::new(Bytes::from(sample.to_string())));
+					response.headers_mut().insert(
+						hyper::header::CONTENT_TYPE,
+						HeaderValue::from_static("application/json"),
+					);
+					response
 				},
 				(&Method::GET, "/bitrate") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {

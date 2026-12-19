@@ -2443,6 +2443,7 @@ dependencies = [
  "image",
  "inout 0.2.2",
  "libc",
+ "libloading",
  "mdns-sd",
  "mio 1.2.2",
  "mio-timerfd",

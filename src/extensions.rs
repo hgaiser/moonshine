@@ -284,12 +284,14 @@ pub fn serverinfo_fields() -> String {
 		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <PairingPakeVersion>{}</PairingPakeVersion>\
-		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>",
+		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>\
+		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
 		cipher::OFFERED,
 		crate::pake::PAKE_VERSION,
-		crate::session::stream::video::keep_awake::VERSION
+		crate::session::stream::video::keep_awake::VERSION,
+		crate::hardware_metrics::VERSION
 	)
 }
 
