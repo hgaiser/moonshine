@@ -122,6 +122,17 @@ pub struct Webserver {
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
+/// The answer to `/cancel`.
+fn cancelled() -> Response<Full<Bytes>> {
+	let mut response = Response::new(Full::new(Bytes::from(
+		"<root status_code=\"200\"><cancel>1</cancel></root>",
+	)));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+	response
+}
+
 impl Webserver {
 	#[allow(clippy::result_unit_err)]
 	#[allow(clippy::too_many_arguments)]
@@ -620,6 +631,14 @@ impl Webserver {
 					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
 						return Ok(resp);
 					}
+					// As in Rubylight, only the device that started the game quits it: a guest's
+					// quit ends its own streams, and Nightjar tells it that another device started
+					// the game.
+					if let Some(fingerprint) = peer_cert_fingerprint.as_deref()
+						&& self.session_manager.leave_as_guest(fingerprint).await
+					{
+						return Ok(cancelled());
+					}
 					self.cancel().await
 				},
 				(method, uri) => {
@@ -864,6 +883,12 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
+		if self.session_manager.quick_suspend_on().await {
+			response += &format!(
+				"<QuickSuspendVersion>{}</QuickSuspendVersion>",
+				crate::session::quick_suspend::VERSION
+			);
+		}
 		// The running stream's bitrate (0 without one), for a client that changes it with /bitrate:
 		// the caller's own when it streams as a guest, else the owner's.
 		let caller = peer_cert_fingerprint.as_deref().filter(|_| paired == "1");
@@ -1398,15 +1423,7 @@ impl Webserver {
 			return bad_request(message);
 		}
 
-		let mut response = "<root status_code=\"200\">".to_string();
-		response += "<cancel>1</cancel>";
-		response += "</root>";
-
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-		response
+		cancelled()
 	}
 
 	/// Verify that the connecting client has presented a TLS certificate

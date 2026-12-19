@@ -229,6 +229,7 @@ impl RtspServer {
 		result.push_str(&crate::extensions::describe_lines(
 			extensions,
 			self.video_config.adaptive_bitrate,
+			self.control_config.quick_suspend,
 		));
 
 		result

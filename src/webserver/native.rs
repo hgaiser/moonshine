@@ -401,6 +401,15 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "session/suspend") => self.native_quick_suspend(None, fingerprint, permissions).await,
+			(Method::POST, "session/suspend") => {
+				self.native_quick_suspend(Some((request, true)), fingerprint, permissions)
+					.await
+			},
+			(Method::POST, "session/resume") => {
+				self.native_quick_suspend(Some((request, false)), fingerprint, permissions)
+					.await
+			},
 			(Method::GET, "pairing/requests") => self.native_pairing_requests(permissions),
 			(Method::POST, "pairing/approve") => self.native_pairing_approve(request, permissions).await,
 			(Method::POST, "pairing/deny") => self.native_pairing_deny(request, permissions).await,
@@ -449,6 +458,10 @@ impl Webserver {
 		}
 		if self.power.supported(Action::Hibernate).await {
 			features.push("power.hibernate");
+		}
+		// Quick Suspend: while its setting is on.
+		if self.session_manager.quick_suspend_on().await {
+			features.push("session.quick_suspend");
 		}
 		// Approve new devices: while pairing is on, for devices the user let do it.
 		if self.pairing_enabled() {
@@ -524,6 +537,62 @@ impl Webserver {
 	}
 
 	/// The guests of the running game, for every device that may see the game.
+	/// `GET session/suspend` (view or launch), and `POST session/suspend` (`suspend`) or
+	/// `session/resume` (launch). A refusal is an answer: `state` `refused`, with its reason.
+	async fn native_quick_suspend(
+		&self,
+		action: Option<(Request<hyper::body::Incoming>, bool)>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		use crate::session::quick_suspend::{Reason, Status};
+		let needed = if action.is_some() {
+			Permissions::LAUNCH
+		} else {
+			Permissions::VIEW | Permissions::LAUNCH
+		};
+		if !permissions.allows(needed) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not do that.",
+			));
+		}
+		let action = match action {
+			Some((request, suspend)) => {
+				// `{}`: a field is refused.
+				let EmptyBody {} = read_body(request).await?;
+				Some(suspend)
+			},
+			None => None,
+		};
+		let handle = self
+			.session_manager
+			.quick_suspend(fingerprint)
+			.await
+			.map_err(|()| Refusal::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that."))?;
+		let Some(handle) = handle else {
+			let status = match action {
+				Some(_) => Status::refused(Reason::NoSession),
+				None => Status::unavailable(Reason::NoSession),
+			};
+			return Ok(json_response(StatusCode::OK, &status.json(None)));
+		};
+		let name = self.device_name(fingerprint);
+		let mut status = match action {
+			None => handle.quick_suspend.status(),
+			Some(true) if !handle.owner => Status::refused(Reason::NotOwner),
+			Some(true) if handle.guests => Status::refused(Reason::GuestsActive),
+			Some(true) => handle.quick_suspend.suspend(Some(&name)),
+			Some(false) => handle.quick_suspend.resume(&name),
+		};
+		// Paused from the stream: by the device that plays.
+		if status.state == crate::session::quick_suspend::State::Suspended && status.by.is_none() {
+			status.by = handle.owner_device.as_deref().map(|device| self.device_name(device));
+		}
+		Ok(json_response(StatusCode::OK, &status.json(Some(&handle.app_title))))
+	}
+
 	async fn native_guests(
 		&self,
 		fingerprint: &str,
@@ -855,6 +924,11 @@ async fn read_body<T: serde::de::DeserializeOwned>(request: Request<hyper::body:
 	serde_json::from_slice(&body)
 		.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))
 }
+
+/// The body of an action that takes nothing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyBody {}
 
 /// Every device that may see the game (view or launch) sees its guests.
 fn may_see_guests(permissions: Permissions) -> Result<(), Refusal> {

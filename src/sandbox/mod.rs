@@ -28,11 +28,13 @@ mod hostdev;
 mod init;
 mod launcher;
 pub mod profiles;
+mod suspend;
 mod uinput_proxy;
 mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
+pub(crate) use suspend::Suspender;
 
 /// The name suffix of the sandbox's pads. The udev rule (`72-moonshine-isolation.rules`) matches
 /// the input nodes by this name or by the HID device's `phys`: the HID drivers leave `phys` empty

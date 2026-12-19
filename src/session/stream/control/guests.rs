@@ -136,6 +136,8 @@ pub(crate) struct GuestLinks {
 	/// Whether the owner's device is connected to the control stream. Another device that resumes
 	/// then joins as a guest; otherwise it takes the session over.
 	owner_connected: Arc<AtomicBool>,
+	/// The fingerprints of the devices that joined the game as guests.
+	joined: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl GuestLinks {
@@ -148,6 +150,10 @@ impl GuestLinks {
 	}
 
 	pub(crate) fn add(&self, link: Arc<GuestLink>) {
+		self.joined
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.insert(link.fingerprint.clone());
 		let mut links = self.lock();
 		links.retain(|link| !link.stop.is_shutdown_triggered());
 		links.push(link);
@@ -160,6 +166,19 @@ impl GuestLinks {
 			.iter()
 			.find(|link| !link.stop.is_shutdown_triggered() && link.fingerprint == fingerprint)
 			.cloned()
+	}
+
+	/// Whether a device joined the game as a guest, whether or not its streams still run.
+	pub(crate) fn joined(&self, fingerprint: &str) -> bool {
+		self.joined
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.contains(fingerprint)
+	}
+
+	/// Whether a guest's streams run.
+	pub(crate) fn any(&self) -> bool {
+		self.lock().iter().any(|link| !link.stop.is_shutdown_triggered())
 	}
 
 	pub(crate) fn by_id(&self, id: u32) -> Option<Arc<GuestLink>> {

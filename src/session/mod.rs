@@ -49,6 +49,7 @@ pub mod compositor;
 pub(crate) mod guest_list;
 pub mod inhibit;
 pub mod manager;
+pub(crate) mod quick_suspend;
 pub mod stream;
 
 /// Timeout in seconds for the HTTP launch endpoint to wait for the session to launch.
@@ -391,6 +392,7 @@ impl LaunchedSession {
 			keepalive: KeepAlive::new(),
 			kick_gamestream: Arc::new(AtomicBool::new(false)),
 			guests: GuestLinks::default(),
+			quick_suspend: Arc::new(quick_suspend::QuickSuspend::new(application.suspender())),
 		};
 
 		// Start control stream — receives both handles.
@@ -405,6 +407,7 @@ impl LaunchedSession {
 			controls.keepalive.clone(),
 			controls.kick_gamestream.clone(),
 			controls.guests.clone(),
+			controls.quick_suspend.clone(),
 		);
 
 		let sleep_inhibitor = if inhibit_sleep {
@@ -448,6 +451,8 @@ pub(crate) struct SessionControls {
 	pub kick_gamestream: Arc<AtomicBool>,
 	/// The guests whose streams run beside the owner's.
 	pub guests: GuestLinks,
+	/// Pauses the game's processes.
+	pub quick_suspend: Arc<quick_suspend::QuickSuspend>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -763,6 +768,21 @@ impl ActiveSession {
 	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
 	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
 		self.controls.video.http_bitrate().clone()
+	}
+
+	/// The game's Quick Suspend.
+	pub(crate) fn quick_suspend(&self) -> Arc<quick_suspend::QuickSuspend> {
+		self.controls.quick_suspend.clone()
+	}
+
+	/// Whether a device joined the game as a guest.
+	pub(crate) fn joined_as_guest(&self, fingerprint: &str) -> bool {
+		self.controls.guests.joined(fingerprint)
+	}
+
+	/// Whether a guest's streams run.
+	pub(crate) fn guests_streaming(&self) -> bool {
+		self.controls.guests.any()
 	}
 
 	/// The guest of a device, while its streams run.
