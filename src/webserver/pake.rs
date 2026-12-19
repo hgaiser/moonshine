@@ -35,6 +35,9 @@ const MAX_UNIQUE_ID_LEN: usize = 64;
 #[derive(Deserialize)]
 struct StartRequest {
 	unique_id: String,
+	/// The name the device chose for itself.
+	#[serde(default)]
+	name: String,
 	client_msg_hex: String,
 	/// With a one-time PIN: the client's salt (hex) and its answer (see `crate::one_time_pin`).
 	#[serde(default)]
@@ -117,6 +120,7 @@ pub(super) async fn start(
 		tracing::warn!("PAKE pairing: the client sent no certificate.");
 		return status(StatusCode::BAD_REQUEST, "A client certificate is needed.");
 	};
+	let address = request.extensions().get::<super::PeerAddress>().map(|peer| peer.0.ip());
 	let Some(body) = read_json::<StartRequest>(request).await else {
 		tracing::warn!("PAKE pairing: malformed start request.");
 		return status(StatusCode::BAD_REQUEST, "Malformed request.");
@@ -161,7 +165,8 @@ pub(super) async fn start(
 	};
 
 	let unique_id = body.unique_id;
-	let notify = match client_manager.start_pake_request(&unique_id, &client) {
+	let name: String = body.name.chars().filter(|c| !c.is_control()).take(64).collect();
+	let notify = match client_manager.start_pake_request(&unique_id, &client, name, address) {
 		Ok(notify) => notify,
 		Err(PakeRequestError::InProgress) => {
 			tracing::warn!("PAKE pairing: a pairing request from {unique_id} already waits for its PIN.");

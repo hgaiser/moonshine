@@ -6,7 +6,7 @@ import { act } from "./api.js";
 const editing = new Set();
 const showingPermissions = new Set();
 
-// Apollo's permission bits, which Nightjar reads from /serverinfo.
+// Apollo's permission bits, which Nightjar reads from /serverinfo, and Moonshine's own (1 << 30).
 const PERMISSIONS = [
   ["Watch and resume the stream", 1 << 25],
   ["Start and stop applications", 1 << 26],
@@ -18,6 +18,7 @@ const PERMISSIONS = [
   ["Controllers", 1 << 8],
   ["Send its clipboard to this computer", 1 << 16],
   ["Read the clipboard of this computer", 1 << 17],
+  ["Approve other devices that ask to pair", 1 << 30],
 ];
 
 function permissionsPanel(c) {
@@ -53,12 +54,12 @@ export function renderPair() {
   else body = p.requests.map((r, n) => `
     <div class="req pair" data-req="${esc(r.id)}">
       <div style="display:grid;gap:12px">
-        <div class="pair-req"><span class="pill info">Waiting</span><span>A device asked to pair ${rel(r.since)}.</span></div>
+        <div class="pair-req"><span class="pill info">Waiting</span><span>${r.name ? `<strong>${esc(r.name)}</strong>` : "A device"}${r.address ? ` at ${esc(r.address)}` : ""} asked to pair ${rel(r.since)}.</span></div>
         <form class="pin" autocomplete="off">
           ${[0, 1, 2, 3].map(i => `<input inputmode="numeric" maxlength="1" aria-label="PIN digit ${i + 1}" id="pin-${n}-${i}">`).join("")}
         </form>
       </div>
-      <div class="pair-actions"><button class="btn primary" disabled data-pinok>Pair device</button></div>
+      <div class="pair-actions"><button class="btn primary" disabled data-pinok>Pair device</button><button class="btn" data-deny>Deny</button></div>
     </div>`).join("");
   el.innerHTML = `<div class="panel-head"><h2>Pair a new device</h2>${toggle}</div>${body}${p.enabled ? oneTimePin(p.one_time) : ""}`;
   $("#allow-pair").onchange = e => act("set_pairing", { enabled: e.target.checked });
@@ -70,6 +71,7 @@ export function renderPair() {
   $$(".req", el).forEach(req => {
     const ins = $$(".pin input", req), ok = $("[data-pinok]", req);
     const val = () => ins.map(i => i.value).join("");
+    $("[data-deny]", req).onclick = () => act("deny_pairing", { id: req.dataset.req });
     const submit = async () => { ok.disabled = true; const r = await act("submit_pin", { id: req.dataset.req, pin: val() }); if (!r.ok) ok.disabled = false; };
     ins.forEach((inp, i) => {
       inp.oninput = () => { inp.value = inp.value.replace(/\D/g, "").slice(-1); if (inp.value && ins[i + 1]) ins[i + 1].focus(); ok.disabled = val().length !== 4; };

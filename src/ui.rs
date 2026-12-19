@@ -1632,6 +1632,8 @@ impl Backend for UiBackend {
 					.map(|request| PairingRequestInfo {
 						id: request.id,
 						since: unix(request.since),
+						name: request.name,
+						address: request.address.map(|address| address.to_string()).unwrap_or_default(),
 					})
 					.collect(),
 				one_time: one_time_pin_info(&self.client_manager, &self.webserver),
@@ -1683,6 +1685,12 @@ impl Backend for UiBackend {
 					"This pairing request is no longer waiting. Start pairing again in Moonlight.".to_string()
 				})?;
 				Ok("PIN sent. Moonlight finishes pairing. If the PIN was wrong, Moonlight shows an error.".to_string())
+			},
+			Action::DenyPairing { id } => {
+				if !self.client_manager.deny_pairing(&id) {
+					return Err("This pairing request is no longer waiting.".to_string());
+				}
+				Ok("Pairing request denied. The device is not paired.".to_string())
 			},
 			Action::CreateOneTimePin => {
 				if !self.webserver.pairing_enabled() {

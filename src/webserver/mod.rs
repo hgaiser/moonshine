@@ -187,6 +187,7 @@ impl Webserver {
 									.await
 									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
 								tracing::trace!("Accepted connection from {address}.");
+								let peer = PeerAddress(unmap_v4_mapped(address));
 
 								let address = connection.local_addr().ok().map(unmap_v4_mapped);
 								let mac_address = if let Some(address) = address {
@@ -206,7 +207,8 @@ impl Webserver {
 												let _ = hyper::server::conn::http1::Builder::new()
 													.serve_connection(
 														io,
-														service_fn(|request| {
+														service_fn(|mut request: Request<hyper::body::Incoming>| {
+															request.extensions_mut().insert(peer);
 															server.serve(
 																request,
 																address,
@@ -273,6 +275,7 @@ impl Webserver {
 									.await
 									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
 								tracing::trace!("Accepted TLS connection from {address}.");
+								let peer = PeerAddress(unmap_v4_mapped(address));
 
 								// Handshake in the connection's own task, so one stalled client can't block the listener.
 								tokio::spawn({
@@ -316,7 +319,8 @@ impl Webserver {
 												let _ = hyper::server::conn::http1::Builder::new()
 													.serve_connection(
 														io,
-														service_fn(|request| {
+														service_fn(|mut request: Request<hyper::body::Incoming>| {
+															request.extensions_mut().insert(peer);
 															server.serve(
 																request,
 																address,
@@ -755,7 +759,7 @@ impl Webserver {
 			.filter(|_| paired == "1")
 			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
 		{
-			response += &format!("<Permission>{}</Permission>", permissions.0);
+			response += &format!("<Permission>{}</Permission>", permissions.apollo().0);
 			// Sleep PC, for the paired device: only HTTPS carries these, as the client expects.
 			response += &format!(
 				"<PowerActionVersion>{}</PowerActionVersion><SleepSupported>{}</SleepSupported><SleepAllowed>{}</SleepAllowed>",
@@ -1518,6 +1522,10 @@ fn bind_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
 /// Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) back to plain IPv4.
 /// Connections arriving over IPv4 on a dual-stack socket report such an address;
 /// normalizing keeps MAC lookups and session URLs using the real IPv4 address.
+/// The address a request came from, in the request's extensions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddress(pub SocketAddr);
+
 fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 	match addr.ip() {
 		IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

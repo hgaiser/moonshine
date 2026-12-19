@@ -108,7 +108,7 @@ pub async fn handle_pair_request(
 }
 
 async fn get_server_cert(
-	_request: Request<hyper::body::Incoming>,
+	request: Request<hyper::body::Incoming>,
 	mut params: HashMap<String, String>,
 	local_address: Option<SocketAddr>,
 	server_pem_str: &str,
@@ -181,6 +181,14 @@ async fn get_server_cert(
 			client_hash: None,
 			since: std::time::SystemTime::now(),
 			kind: crate::clients::PairingKind::Legacy,
+			name: params
+				.remove("devicename")
+				.unwrap_or_default()
+				.chars()
+				.filter(|c| !c.is_control())
+				.take(64)
+				.collect(),
+			address: request.extensions().get::<super::PeerAddress>().map(|peer| peer.0.ip()),
 		};
 		let notify = pending_client.pin_notify.clone();
 
@@ -212,6 +220,12 @@ async fn get_server_cert(
 			tracing::info!("Shutdown triggered, aborting pairing.");
 			return bad_request("Server is shutting down.".to_string());
 		},
+	}
+
+	// A denied request wakes without a key.
+	if !client_manager.has_key(&unique_id) {
+		tracing::info!("Pairing of {unique_id} ended without a PIN.");
+		return not_paired_xml_response();
 	}
 
 	paired_xml_response(format!("<plaincert>{}</plaincert>", hex::encode(server_pem_str)))

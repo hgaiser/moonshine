@@ -101,6 +101,7 @@ struct NativePermissions {
 	host_control: bool,
 	restart_shutdown: bool,
 	sleep: bool,
+	pairing_approve: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -393,6 +394,9 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "pairing/requests") => self.native_pairing_requests(permissions),
+			(Method::POST, "pairing/approve") => self.native_pairing_approve(request, permissions).await,
+			(Method::POST, "pairing/deny") => self.native_pairing_deny(request, permissions).await,
 			(Method::GET, "power") => Ok(self.native_power(fingerprint, permissions).await),
 			(Method::POST, "power/restart") => {
 				self.native_power_action(request, fingerprint, permissions, Action::Restart)
@@ -432,6 +436,10 @@ impl Webserver {
 		if self.power.supported(Action::Hibernate).await {
 			features.push("power.hibernate");
 		}
+		// Approve new devices: while pairing is on, for devices the user let do it.
+		if self.pairing_enabled() {
+			features.push("pairing.approve");
+		}
 		let may_power = Power::allowed(permissions);
 		let restart_shutdown = may_power && features.iter().any(|feature| feature.starts_with("power."));
 		json_response(
@@ -451,6 +459,7 @@ impl Webserver {
 					host_control: false,
 					restart_shutdown,
 					sleep: may_power,
+					pairing_approve: permissions.allows(Permissions::APPROVE_PAIRING),
 				},
 			},
 		)
@@ -464,7 +473,7 @@ impl Webserver {
 			.and_then(|devices| devices.into_iter().find(|device| device.fingerprint == fingerprint))
 			.map(|device| device.name)
 			.filter(|name| !name.trim().is_empty())
-			.unwrap_or_else(|| "Unnamed device".to_string())
+			.unwrap_or_else(|| UNNAMED.to_string())
 	}
 
 	/// Continue here: the stream of the device that plays ends, the game keeps running, and the
@@ -579,6 +588,111 @@ impl Webserver {
 		))
 	}
 
+	/// Whether a device with `permissions` may answer pairing requests now.
+	fn may_approve_pairing(&self, permissions: Permissions) -> Result<(), Refusal> {
+		if !self.pairing_enabled() {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"Pairing is off on this PC.",
+			));
+		}
+		if !permissions.allows(Permissions::APPROVE_PAIRING) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not approve new devices.",
+			));
+		}
+		Ok(())
+	}
+
+	fn pairing_requests(&self) -> Response<Full<Bytes>> {
+		json_response(
+			StatusCode::OK,
+			&pairing_requests(&self.client_manager.pairing_requests(), SystemTime::now()),
+		)
+	}
+
+	fn native_pairing_requests(&self, permissions: Permissions) -> Result<Response<Full<Bytes>>, Refusal> {
+		self.may_approve_pairing(permissions)?;
+		Ok(self.pairing_requests())
+	}
+
+	/// Approve a waiting device with the PIN it shows, and answer once it has paired: within Nightjar's 15 s wait for an action.
+	async fn native_pairing_approve(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		self.may_approve_pairing(permissions)?;
+		let approve: PairingApprove = read_body(request).await?;
+		if !crate::clients::is_valid_pin(&approve.pin) {
+			return Err(Refusal::new(
+				StatusCode::UNPROCESSABLE_ENTITY,
+				"invalid_value",
+				"A PIN has four digits.",
+			));
+		}
+		let waiting = self
+			.client_manager
+			.pairing_requests()
+			.into_iter()
+			.find(|waiting| waiting.id == approve.id);
+		let (Some(waiting), Some(fingerprint)) = (waiting, self.client_manager.waiting_fingerprint(&approve.id)) else {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"That device no longer waits to pair.",
+			));
+		};
+		if self.client_manager.submit_pin(&approve.id, &approve.pin).is_err() {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"That device no longer waits to pair.",
+			));
+		}
+		tracing::info!("A paired device approved the pairing request of {}.", approve.id);
+		let deadline = Instant::now() + APPROVAL_WAIT;
+		while Instant::now() < deadline {
+			if self.client_manager.is_cert_paired(&fingerprint).unwrap_or(false) {
+				// The new device's own name, until the user gives it another.
+				let name = waiting.name.trim().to_string();
+				if !name.is_empty() && self.device_name(&fingerprint) == UNNAMED {
+					let _ = self.client_manager.rename_device(&fingerprint, &name);
+				}
+				let name = if name.is_empty() { UNNAMED.to_string() } else { name };
+				return Ok(json_response(StatusCode::OK, &json!({ "name": name })));
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+		Err(Refusal::new(
+			StatusCode::CONFLICT,
+			"pairing_unconfirmed",
+			"The new device did not finish pairing. Check that the PIN is the one it shows, and try again.",
+		))
+	}
+
+	/// Deny a waiting device, and answer the devices that still wait.
+	async fn native_pairing_deny(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		self.may_approve_pairing(permissions)?;
+		let deny: PairingDeny = read_body(request).await?;
+		if !self.client_manager.deny_pairing(&deny.id) {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"That device no longer waits to pair.",
+			));
+		}
+		tracing::info!("A paired device denied the pairing request of {}.", deny.id);
+		Ok(self.pairing_requests())
+	}
+
 	/// Whether `action` can run now for a device with `permissions`, and why not.
 	async fn power_availability(&self, permissions: Permissions, action: Action) -> Availability {
 		let reason = if !Power::allowed(permissions) {
@@ -682,6 +796,52 @@ impl Webserver {
 	}
 }
 
+/// What a device without a name is called.
+const UNNAMED: &str = "Unnamed device";
+
+/// How long an approval waits for the new device to finish pairing.
+const APPROVAL_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingApprove {
+	id: String,
+	pin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingDeny {
+	id: String,
+}
+
+/// `GET pairing/requests`: the devices that wait for their PIN, oldest first.
+fn pairing_requests(requests: &[crate::clients::PairingRequest], now: SystemTime) -> serde_json::Value {
+	let requests: Vec<serde_json::Value> = requests
+		.iter()
+		.map(|request| {
+			json!({
+				"id": request.id,
+				"name": request.name,
+				"address": request.address.map(|address| address.to_string()).unwrap_or_default(),
+				"age_seconds": now.duration_since(request.since).map(|age| age.as_secs()).unwrap_or(0),
+			})
+		})
+		.collect();
+	json!({ "requests": requests })
+}
+
+/// A small JSON body.
+async fn read_body<T: serde::de::DeserializeOwned>(request: Request<hyper::body::Incoming>) -> Result<T, Refusal> {
+	let body = Limited::new(request.into_body(), 1024)
+		.collect()
+		.await
+		.map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", "The request is too large."))?
+		.to_bytes();
+	serde_json::from_slice(&body)
+		.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))
+}
+
 /// Every device that may see the game (view or launch) sees its guests.
 fn may_see_guests(permissions: Permissions) -> Result<(), Refusal> {
 	if permissions.allows(Permissions::VIEW) || permissions.allows(Permissions::LAUNCH) {
@@ -775,6 +935,21 @@ mod tests {
 	use super::*;
 	use crate::session::SessionContext;
 	use crate::session::manager::StreamMove;
+
+	#[test]
+	fn pairing_requests_carry_no_certificate() {
+		let since = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+		let requests = [crate::clients::PairingRequest {
+			id: "ABC".to_string(),
+			since,
+			name: "Phone".to_string(),
+			address: Some(std::net::IpAddr::from([10, 0, 0, 7])),
+		}];
+		assert_eq!(
+			pairing_requests(&requests, since + Duration::from_secs(12)),
+			json!({ "requests": [{ "id": "ABC", "name": "Phone", "address": "10.0.0.7", "age_seconds": 12 }] })
+		);
+	}
 
 	fn name(fingerprint: &str) -> String {
 		format!("device {fingerprint}")
