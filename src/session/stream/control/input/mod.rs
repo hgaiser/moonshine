@@ -192,6 +192,9 @@ enum Client {
 	Guest {
 		id: u32,
 		stream: (u32, u32),
+		/// The owner's device's second screen: its pointer goes to the compositor's second
+		/// output, and it does not share the pointer with the owner, whose device it is.
+		second_screen: bool,
 	},
 }
 
@@ -301,6 +304,7 @@ impl InputHandler {
 		permissions: Arc<AtomicU32>,
 		stream: (u32, u32),
 		gamepad: Option<virtual_pad::ProfileKind>,
+		second_screen: bool,
 	) -> Result<Self, ()> {
 		Self::start(
 			self.compositor.clone(),
@@ -311,7 +315,11 @@ impl InputHandler {
 			},
 			self.device_tag.clone(),
 			permissions,
-			Client::Guest { id, stream },
+			Client::Guest {
+				id,
+				stream,
+				second_screen,
+			},
 			self.pointer.clone(),
 			Vec::new(),
 		)
@@ -398,7 +406,14 @@ impl InputHandler {
 			tracing::trace!("Dropping input the device may not send: {event:?}");
 			return Ok(());
 		}
-		if needed == Permissions::MOUSE && !self.claim_pointer() {
+		let second_screen = matches!(
+			self.client,
+			Client::Guest {
+				second_screen: true,
+				..
+			}
+		);
+		if needed == Permissions::MOUSE && !second_screen && !self.claim_pointer() {
 			tracing::trace!("Dropping pointer input: another client holds the pointer.");
 			return Ok(());
 		}
@@ -423,6 +438,18 @@ impl InputHandler {
 					Client::Owner => {
 						self.compositor
 							.pointer_motion(event.x, event.y, event.screen_width, event.screen_height)
+					},
+					Client::Guest {
+						stream,
+						second_screen: true,
+						..
+					} => {
+						let (x, y) = second_screen_point(
+							(f64::from(event.x), f64::from(event.y)),
+							(f64::from(event.screen_width), f64::from(event.screen_height)),
+							stream,
+						);
+						SeatEvent::SecondScreenPointerMotion { x, y }
 					},
 					Client::Guest { stream, .. } => {
 						let (x, y) = pointer::guest_point(
@@ -462,6 +489,41 @@ impl InputHandler {
 			InputEvent::MouseScrollHorizontal(event) => {
 				tracing::trace!("Scrolling horizontally: {event:?}");
 				self.compositor.send(scroll(event.amount, true));
+			},
+			InputEvent::Touch(event)
+				if let Client::Guest {
+					stream,
+					second_screen: true,
+					..
+				} = self.client =>
+			{
+				// The second output takes no touch: the first finger is the pointer there.
+				if event.pointer_id != 0 {
+					return Ok(());
+				}
+				let (x, y) = (
+					f64::from(event.x.clamp(0.0, 1.0)) * f64::from(stream.0),
+					f64::from(event.y.clamp(0.0, 1.0)) * f64::from(stream.1),
+				);
+				let motion = SeatEvent::SecondScreenPointerMotion { x, y };
+				let left = u32::from(MouseButton::Left);
+				match event.event_kind {
+					PointerEventKind::Down => {
+						self.compositor.send(motion);
+						self.compositor.send(SeatEvent::PointerButton {
+							code: left,
+							pressed: true,
+						});
+					},
+					PointerEventKind::Move => self.compositor.send(motion),
+					PointerEventKind::Up | PointerEventKind::Cancel | PointerEventKind::CancelAll => {
+						self.compositor.send(SeatEvent::PointerButton {
+							code: left,
+							pressed: false,
+						});
+					},
+					PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => {},
+				}
 			},
 			InputEvent::Touch(event) => {
 				tracing::trace!("Touch input: {event:?}");
@@ -1032,20 +1094,74 @@ fn pen_event(compositor: &CompositorInput, pen: &Pen) -> SeatEvent {
 	})
 }
 
+/// A point of a second screen's stream of `stream` size, which a client gives on a screen of
+/// `screen` size: where it is on the second output, which has the stream's size.
+fn second_screen_point(point: (f64, f64), screen: (f64, f64), stream: (u32, u32)) -> (f64, f64) {
+	let scale = |value: f64, from: f64, to: u32| {
+		if from <= 0.0 {
+			return 0.0;
+		}
+		(value / from * f64::from(to)).clamp(0.0, f64::from(to.saturating_sub(1)))
+	};
+	(scale(point.0, screen.0, stream.0), scale(point.1, screen.1, stream.1))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::InputEvent;
 
 	#[test]
+	fn a_second_screen_point_lands_on_the_second_output() {
+		assert_eq!(
+			super::second_screen_point((640.0, 360.0), (1280.0, 720.0), (1920, 1080)),
+			(960.0, 540.0)
+		);
+		assert_eq!(
+			super::second_screen_point((2000.0, -5.0), (1280.0, 720.0), (1920, 1080)),
+			(1919.0, 0.0)
+		);
+		assert_eq!(
+			super::second_screen_point((1.0, 1.0), (0.0, 0.0), (1920, 1080)),
+			(0.0, 0.0)
+		);
+	}
+
+	#[test]
 	fn each_guest_numbers_its_pads_apart() {
 		use super::Client;
 		assert_eq!(Client::Owner.pad_base(), 0);
-		let first = Client::Guest { id: 1, stream: (1, 1) }.pad_base();
-		let second = Client::Guest { id: 2, stream: (1, 1) }.pad_base();
+		let first = Client::Guest {
+			id: 1,
+			stream: (1, 1),
+			second_screen: false,
+		}
+		.pad_base();
+		let second = Client::Guest {
+			id: 2,
+			stream: (1, 1),
+			second_screen: false,
+		}
+		.pad_base();
 		assert_eq!((first, second), (16, 32));
 		// The 16th guest of a session reuses the first one's numbers, never the owner's.
-		assert_eq!(Client::Guest { id: 16, stream: (1, 1) }.pad_base(), 16);
-		assert_eq!(Client::Guest { id: 15, stream: (1, 1) }.pad_base(), 240);
+		assert_eq!(
+			Client::Guest {
+				id: 16,
+				stream: (1, 1),
+				second_screen: false
+			}
+			.pad_base(),
+			16
+		);
+		assert_eq!(
+			Client::Guest {
+				id: 15,
+				stream: (1, 1),
+				second_screen: false
+			}
+			.pad_base(),
+			240
+		);
 	}
 
 	#[test]

@@ -121,6 +121,8 @@ pub(crate) struct GuestLink {
 	pub fingerprint: String,
 	/// It takes Couch Party Audio's control messages.
 	pub party_audio: bool,
+	/// It is the owner's device's second screen, not a guest's stream.
+	pub second_screen: bool,
 }
 
 impl GuestLink {
@@ -152,10 +154,13 @@ impl GuestLinks {
 	}
 
 	pub(crate) fn add(&self, link: Arc<GuestLink>) {
-		self.joined
-			.lock()
-			.unwrap_or_else(|poisoned| poisoned.into_inner())
-			.insert(link.fingerprint.clone());
+		// The owner's second screen is no guest.
+		if !link.second_screen {
+			self.joined
+				.lock()
+				.unwrap_or_else(|poisoned| poisoned.into_inner())
+				.insert(link.fingerprint.clone());
+		}
 		let mut links = self.lock();
 		links.retain(|link| !link.stop.is_shutdown_triggered());
 		links.push(link);
@@ -166,7 +171,15 @@ impl GuestLinks {
 	pub(crate) fn by_fingerprint(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
 		self.lock()
 			.iter()
-			.find(|link| !link.stop.is_shutdown_triggered() && link.fingerprint == fingerprint)
+			.find(|link| !link.stop.is_shutdown_triggered() && !link.second_screen && link.fingerprint == fingerprint)
+			.cloned()
+	}
+
+	/// The second screen of the device of `fingerprint`, while its streams run.
+	pub(crate) fn second_screen_of(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
+		self.lock()
+			.iter()
+			.find(|link| !link.stop.is_shutdown_triggered() && link.second_screen && link.fingerprint == fingerprint)
 			.cloned()
 	}
 

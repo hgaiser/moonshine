@@ -90,6 +90,8 @@ struct PendingGuest {
 	gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The certificate fingerprint of the device.
 	fingerprint: String,
+	/// It is the owner's device's second screen.
+	second_screen: bool,
 }
 
 /// What a joining device asked for at its `/resume`.
@@ -101,6 +103,8 @@ pub(crate) struct GuestChoices {
 	pub party_audio: bool,
 	/// The virtual pad for its pads.
 	pub gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
+	/// It is the owner's device's second screen (`rlSecondScreen=1`).
+	pub second_screen: bool,
 }
 
 /// How long a joining device has for its RTSP handshake.
@@ -814,6 +818,7 @@ impl SessionManager {
 								party_audio: guest.party_audio,
 								gamepad: guest.gamepad,
 								fingerprint: guest.fingerprint.clone(),
+								second_screen: guest.second_screen,
 							};
 							active.start_guest(device, guest.keys_tx.subscribe(), video, audio, &stop)
 						},
@@ -909,6 +914,37 @@ impl SessionManager {
 			None => tracing::info!("A guest that left asks to quit; the game runs on for its owner."),
 		}
 		true
+	}
+
+	/// The bitrate of the second screen of the device of `caller`, while it streams.
+	pub(crate) async fn second_screen_bitrate(
+		&self,
+		caller: &str,
+	) -> Option<crate::session::stream::video::http_bitrate::HttpBitrate> {
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return None;
+		};
+		active
+			.second_screen_of(caller)
+			.map(|link| link.video.http_bitrate().clone())
+	}
+
+	/// The device of `caller` quits its second screen: its streams end, and the game runs on.
+	/// Whether it had one.
+	pub(crate) async fn leave_second_screen(&self, caller: &str) -> bool {
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return false;
+		};
+		match active.second_screen_of(caller) {
+			Some(link) => {
+				tracing::info!("{}'s second screen closes; the game runs on.", link.name);
+				link.end(SessionShutdownReason::GuestLeft);
+				true
+			},
+			None => false,
+		}
 	}
 
 	pub async fn stop_session(&self) -> Result<(), ()> {
@@ -1108,6 +1144,7 @@ impl SessionManager {
 			media,
 			party_audio,
 			gamepad,
+			second_screen,
 		} = choices;
 		let mut guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
@@ -1118,6 +1155,39 @@ impl SessionManager {
 		let Some(fingerprint) = fingerprint else {
 			return Join::NotAGuest;
 		};
+		// The owner's device opens a second screen beside its stream. It is no guest: it needs no
+		// place, and only one runs at a time, so a second one replaces the first.
+		if second_screen {
+			if Some(fingerprint) != owner || !active.owner_connected() {
+				tracing::info!("Device {name} asks for a second screen, but it does not stream the game.");
+				return Join::NotAGuest;
+			}
+			let previous = active.second_screen_of(fingerprint);
+			if guard.pending_guest().is_some() {
+				return Join::Busy;
+			}
+			if let Some(previous) = previous {
+				previous.end(SessionShutdownReason::GuestLeft);
+			}
+			let id = guard.guest_list.next_id();
+			let (keys_tx, _) = watch::channel(keys.clone());
+			guard.pending_guest = Some(PendingGuest {
+				id,
+				name: name.to_string(),
+				permission: None,
+				keys_tx,
+				contexts: None,
+				since: std::time::Instant::now(),
+				permissions,
+				media: GuestMedia::Full,
+				party_audio: false,
+				gamepad: None,
+				fingerprint: fingerprint.to_string(),
+				second_screen: true,
+			});
+			tracing::info!("Device {name} opens a second screen, as number {id}.");
+			return Join::Joins;
+		}
 		// A device the owner refused does not get the game, also while the owner's is away.
 		if guard.control_config.guest_join != GuestJoin::Off
 			&& Some(fingerprint) != owner
@@ -1171,6 +1241,7 @@ impl SessionManager {
 			party_audio,
 			gamepad,
 			fingerprint: fingerprint.to_string(),
+			second_screen: false,
 		});
 		tracing::info!("Device {name} joins the running game as number {id}.");
 		Join::Joins

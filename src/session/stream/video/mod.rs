@@ -16,7 +16,7 @@ use frame_hub::FrameHub;
 
 pub(crate) mod client_fec;
 pub(crate) mod congestion;
-mod frame_hub;
+pub(crate) mod frame_hub;
 mod gf16;
 mod gso_socket;
 pub(crate) mod http_bitrate;
@@ -879,8 +879,11 @@ pub(crate) enum ClientRole {
 		stats_tx: StatsSender,
 	},
 	/// A guest's, beside the owner's, at the guest's own size: the capture, expected at
-	/// `capture`, is scaled to it.
-	Guest { capture: (u32, u32) },
+	/// `capture`, is scaled to it. `frames` replaces the session's capture: a second screen's.
+	Guest {
+		capture: (u32, u32),
+		frames: Option<FrameHub>,
+	},
 }
 
 impl VideoPort {
@@ -896,6 +899,7 @@ impl VideoPort {
 		let config = self.config.clone();
 		let socket = self.socket.clone();
 		let owner = matches!(role, ClientRole::Owner { .. });
+		let mut frames = self.frames.clone();
 		let (hdr_metadata_tx, stats_tx, scale_from, guest_hdr_mode) = match role {
 			ClientRole::Owner {
 				hdr_metadata_tx,
@@ -903,7 +907,10 @@ impl VideoPort {
 			} => (hdr_metadata_tx, stats_tx, None, None),
 			// A guest's HDR mode goes to the guest; its statistics are its own, and nothing reads
 			// them yet.
-			ClientRole::Guest { capture } => {
+			ClientRole::Guest { capture, frames: own } => {
+				if let Some(own) = own {
+					frames = own;
+				}
 				let (hdr_metadata_tx, hdr_metadata_rx) =
 					watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr));
 				(
@@ -987,7 +994,7 @@ impl VideoPort {
 
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
-			self.frames.clone(),
+			frames,
 			self.gpu.clone(),
 			config,
 			context,
