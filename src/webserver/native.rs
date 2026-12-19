@@ -1357,24 +1357,21 @@ impl Webserver {
 				));
 			};
 			let invalid = |message: &str| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message);
-			match write.host_output_mode.as_deref() {
-				None | Some("remote_only") => {},
-				Some("couch_mirror") if slot != OWNER_SLOT => {
+			// The owner, or a device with Host control, may play the sound on the PC's speakers.
+			let may_set_output = slot == OWNER_SLOT || permissions.allows(Permissions::HOST_CONTROL);
+			let host_output = match write.host_output_mode.as_deref() {
+				None => None,
+				Some("remote_only") => may_set_output.then_some(false),
+				Some("couch_mirror") if !may_set_output => {
 					return Err(Refusal::new(
 						StatusCode::CONFLICT,
 						"not_session_owner",
 						"Only the device hosting this session can change PC speaker output.",
 					));
 				},
-				Some("couch_mirror") => {
-					return Err(Refusal::new(
-						StatusCode::CONFLICT,
-						"endpoint_unavailable",
-						"Moonshine does not play the stream on the PC's speakers.",
-					));
-				},
+				Some("couch_mirror") => Some(true),
 				Some(_) => return Err(invalid("Unknown host output mode.")),
-			}
+			};
 			// Check everything before changing anything.
 			let mut commands = Vec::new();
 			if let Some(own) = write.own_mix {
@@ -1427,6 +1424,11 @@ impl Webserver {
 					slot: update.slot_id,
 					mix,
 				});
+			}
+			if let Some(on) = host_output
+				&& let Err(reason) = party.set_host_output(OWNER_SLOT, on)
+			{
+				return Err(Refusal::new(StatusCode::CONFLICT, "endpoint_unavailable", &reason.0));
 			}
 			for command in commands {
 				party.apply(slot, command);

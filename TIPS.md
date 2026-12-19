@@ -397,7 +397,13 @@ In Nightjar, each device sets its own mix: the game volume, the voice volume, th
 #### Details
 
 Moonshine mixes the voices into each device's own audio stream. A device never hears its own voice.
-Moonshine does not play the party on the PC's speakers.
+
+#### Play the game on the PC's speakers too (couch mirror)
+
+People in the room with the PC can hear the game too.
+In Nightjar's party screen, the owner's device (or a device with the "Control this computer" permission) sets the PC speaker output to "couch mirror".
+Moonshine then plays the session's sound on the desktop's default speakers. The party's voices do not play there.
+The desktop must have a PulseAudio or PipeWire sound server for the user that runs Moonshine.
 
 ### Pause the game from a client
 

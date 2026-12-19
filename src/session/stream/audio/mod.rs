@@ -65,6 +65,7 @@ const RTP_HEADER_SIZE: usize = 12;
 const OPUS_PAYLOAD_TYPE: u8 = 97;
 
 mod buffer;
+pub(crate) mod couch_mirror;
 mod encoder;
 pub(crate) mod headphones;
 mod log;
@@ -584,7 +585,11 @@ impl AudioStream {
 		let address = routes.add(keys_rx.clone(), true);
 		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
 		// The party: the owner is a member while the session runs.
-		let party = self.party_audio.then(party::Party::default);
+		// The session's sound, for the guests' encoders and the couch mirror.
+		let tee = AudioTee::default();
+		let party = self
+			.party_audio
+			.then(|| party::Party::with_mirror(couch_mirror::CouchMirror::new(tee.clone(), capture)));
 		let owner_membership = party
 			.as_ref()
 			.map(|party| Arc::new(party.join(party::OWNER_SLOT, None, true)));
@@ -618,7 +623,7 @@ impl AudioStream {
 			nights,
 			socket: socket.clone(),
 			routes,
-			tee: AudioTee::default(),
+			tee,
 			owner_context: context.clone(),
 			microphones,
 			party: party.clone(),

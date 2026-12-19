@@ -50,6 +50,7 @@ const OP_STATE: u8 = 4;
 
 const FLAG_MUTED: u16 = 1;
 const FLAG_DUCKING: u16 = 2;
+const FLAG_HOST_MIRROR: u16 = 4;
 const FLAG_ACTIVE: u16 = 8;
 const KNOWN_FLAGS: u16 = 15;
 
@@ -122,8 +123,8 @@ pub enum Command {
 		slot: u32,
 		mix: SlotMix,
 	},
-	/// Play the stream on the PC's speakers too. Moonshine does not.
-	HostOutput,
+	/// Play the session's sound on the PC's speakers too (the couch mirror), or stop.
+	HostOutput(bool),
 }
 
 impl Command {
@@ -158,7 +159,7 @@ impl Command {
 					pan,
 				},
 			}),
-			OP_HOST_OUTPUT => Some(Self::HostOutput),
+			OP_HOST_OUTPUT => Some(Self::HostOutput(flags & FLAG_HOST_MIRROR != 0)),
 			_ => None,
 		}
 	}
@@ -241,6 +242,8 @@ impl State {
 #[derive(Clone)]
 pub(crate) struct Party {
 	state: Arc<Mutex<State>>,
+	/// The session's sound on the PC's speakers.
+	mirror: Arc<super::couch_mirror::CouchMirror>,
 	/// Counts the changes members are told of.
 	changes: Arc<watch::Sender<u64>>,
 }
@@ -249,12 +252,37 @@ impl Default for Party {
 	fn default() -> Self {
 		Self {
 			state: Arc::default(),
+			mirror: Arc::default(),
 			changes: Arc::new(watch::channel(0).0),
 		}
 	}
 }
 
 impl Party {
+	/// A party whose owner may play the session's sound on the PC's speakers with `mirror`.
+	pub fn with_mirror(mirror: super::couch_mirror::CouchMirror) -> Self {
+		Self {
+			mirror: Arc::new(mirror),
+			..Self::default()
+		}
+	}
+
+	/// Play the session's sound on the PC's speakers, or stop; only the owner may. Whether it
+	/// changed.
+	pub fn set_host_output(&self, slot: u32, on: bool) -> Result<bool, super::couch_mirror::Unavailable> {
+		if slot != OWNER_SLOT {
+			return Ok(false);
+		}
+		let changed = self.mirror.set(on)?;
+		if changed {
+			let mut state = self.lock();
+			state.revision = state.revision.wrapping_add(1);
+			drop(state);
+			self.changed();
+		}
+		Ok(changed)
+	}
+
 	fn lock(&self) -> std::sync::MutexGuard<'_, State> {
 		self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
@@ -406,7 +434,17 @@ impl Party {
 				Command::Slot { slot: target, mix } if target != slot && target != 0 && others.contains(&target) => {
 					member.overrides.insert(target, mix) != Some(mix)
 				},
-				Command::Slot { .. } | Command::HostOutput => false,
+				Command::Slot { .. } => false,
+				Command::HostOutput(on) => {
+					drop(state);
+					return match self.set_host_output(slot, on) {
+						Ok(changed) => changed,
+						Err(reason) => {
+							tracing::info!("The PC's speakers cannot play the session's sound: {}", reason.0);
+							false
+						},
+					};
+				},
 			};
 			if changed {
 				state.revision = state.revision.wrapping_add(1);
@@ -430,6 +468,9 @@ impl Party {
 		}
 		if member.mix.ducking {
 			flags |= FLAG_DUCKING;
+		}
+		if self.mirror.endpoint().is_some() {
+			flags |= FLAG_HOST_MIRROR;
 		}
 		let slots: Vec<&Member> = state.members.iter().take(MAX_SLOTS).collect();
 		let mut frame = Vec::with_capacity(HEADER + slots.len() * SLOT_BYTES);
@@ -481,7 +522,7 @@ impl Party {
 				"reason": "no_session",
 				"caller_slot_id": 0,
 				"caller_is_owner": false,
-				"host_output": host_output(),
+				"host_output": self.mirror.json(),
 				"own_mix": own_mix_json(&OwnMix::default()),
 				"slots": [],
 			});
@@ -509,7 +550,7 @@ impl Party {
 			"active": true,
 			"caller_slot_id": member.slot,
 			"caller_is_owner": member.slot == OWNER_SLOT,
-			"host_output": host_output(),
+			"host_output": self.mirror.json(),
 			"own_mix": own_mix_json(&member.mix),
 			"slots": slots,
 		})
@@ -699,22 +740,9 @@ fn own_mix_json(mix: &OwnMix) -> serde_json::Value {
 	})
 }
 
-/// The PC's speakers: the session's sound goes to Moonshine's own sound server, not to them.
-fn host_output() -> serde_json::Value {
-	serde_json::json!({
-		"mode": "remote_only",
-		"configurable": false,
-		"endpoint_name": null,
-		"reason": "endpoint_unavailable",
-		"message": "Moonshine does not play the stream on the PC's speakers.",
-	})
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	const FLAG_HOST_MIRROR: u16 = 4;
 
 	fn command(opcode: u8, flags: u16, game: u16, voice: u16, duck: u16, pan: i16, slot: u32) -> Vec<u8> {
 		let mut frame = vec![VERSION, opcode];
@@ -763,7 +791,11 @@ mod tests {
 		);
 		assert_eq!(
 			Command::parse(&command(3, FLAG_HOST_MIRROR, UNITY, UNITY, DUCK_OFF, 0, 0)),
-			Some(Command::HostOutput)
+			Some(Command::HostOutput(true))
+		);
+		assert_eq!(
+			Command::parse(&command(3, 0, UNITY, UNITY, DUCK_OFF, 0, 0)),
+			Some(Command::HostOutput(false))
 		);
 		assert_eq!(Command::parse(&command(4, 0, UNITY, UNITY, DUCK_OFF, 0, 0)), None);
 		assert_eq!(Command::parse(&command(1, 16, UNITY, UNITY, DUCK_OFF, 0, 0)), None);
