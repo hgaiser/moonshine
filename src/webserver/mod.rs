@@ -53,6 +53,7 @@ pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
 type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<bandwidth_probe::Probe, files::FileBody>>;
 mod clipboard;
 pub mod files;
+mod folders;
 mod native;
 mod pairing;
 mod pake;
@@ -454,7 +455,10 @@ impl Webserver {
 		// File transfer streams files both ways.
 		if https
 			&& let Some(route) = request.uri().path().strip_prefix(native::PREFIX)
-			&& (route == files::LIST_PATH || route == files::CONTENT_PATH)
+			&& (route == files::LIST_PATH
+				|| route == files::CONTENT_PATH
+				|| route == folders::PATH
+				|| route.starts_with("folders/"))
 		{
 			let route = route.to_string();
 			tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
@@ -467,7 +471,12 @@ impl Webserver {
 			};
 			self.client_manager.record_seen(fingerprint);
 			let permissions = self.client_manager.permissions(fingerprint).unwrap_or(Permissions(0));
-			let response = files::serve(&self.files, request, &route, fingerprint, permissions).await;
+			let response = if route.starts_with(folders::PATH) {
+				let name = self.device_name(fingerprint);
+				folders::serve(&self.files, request, &route, fingerprint, &name, permissions).await
+			} else {
+				files::serve(&self.files, request, &route, fingerprint, permissions).await
+			};
 			return Ok(response.map(|body| match body {
 				http_body_util::Either::Left(whole) => http_body_util::Either::Left(whole),
 				http_body_util::Either::Right(file) => {

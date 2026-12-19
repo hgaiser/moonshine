@@ -102,6 +102,7 @@ struct NativePermissions {
 	host_control: bool,
 	file_upload: bool,
 	file_download: bool,
+	shared_folders: bool,
 	restart_shutdown: bool,
 	sleep: bool,
 	pairing_approve: bool,
@@ -384,7 +385,7 @@ impl Webserver {
 			.unwrap_or_default()
 			.to_string();
 		let result = match (request.method().clone(), route.as_str()) {
-			(Method::GET, "capabilities") => Ok(self.native_capabilities(permissions).await),
+			(Method::GET, "capabilities") => Ok(self.native_capabilities(fingerprint, permissions).await),
 			(Method::GET, "library") => self.native_library(permissions).await,
 			(Method::GET, "session") => {
 				let mut session = session(
@@ -439,7 +440,7 @@ impl Webserver {
 		result.unwrap_or_else(Refusal::response)
 	}
 
-	async fn native_capabilities(&self, permissions: Permissions) -> Response<Full<Bytes>> {
+	async fn native_capabilities(&self, fingerprint: &str, permissions: Permissions) -> Response<Full<Bytes>> {
 		// `clipboard.image`: PNGs on `/actions/clipboard?type=png`, with the clipboard permissions.
 		// `session.mic_only`: a device joins the running game with its microphone alone.
 		let mut features = vec![
@@ -468,6 +469,13 @@ impl Webserver {
 		if files {
 			features.extend(["files.upload", "files.download"]);
 		}
+		// Shared folders: while the PC shares one; the device sees whether it has a grant.
+		let file_config = self.files.config();
+		if !file_config.shared_folders.is_empty() {
+			features.push("folders");
+		}
+		let shared_folders =
+			!super::folders::granted(&file_config, fingerprint, &self.device_name(fingerprint), permissions).is_empty();
 		// Couch Party Audio: while its setting is on.
 		if self.session_manager.party_audio_on().await {
 			features.push("audio.party");
@@ -499,6 +507,7 @@ impl Webserver {
 					host_control: false,
 					file_upload: files && permissions.allows(Permissions::FILE_UPLOAD),
 					file_download: files && permissions.allows(Permissions::FILE_DOWNLOAD),
+					shared_folders,
 					restart_shutdown,
 					sleep: may_power,
 					pairing_approve: permissions.allows(Permissions::APPROVE_PAIRING),

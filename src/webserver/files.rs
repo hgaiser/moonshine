@@ -56,6 +56,12 @@ pub struct FilesConfig {
 
 	/// The largest file a device may send, in MiB.
 	pub max_file_mib: u64,
+
+	/// Folders shared with paired devices (`[[files.shared_folder]]`): `name`, `path`, `write`
+	/// and `devices` (names or fingerprints; empty for every device). A device also needs its
+	/// permission to take files, and to write, the permission to send them.
+	#[serde(rename = "shared_folder", skip_serializing_if = "Vec::is_empty")]
+	pub shared_folders: Vec<super::folders::SharedFolderConfig>,
 }
 
 impl Default for FilesConfig {
@@ -64,6 +70,7 @@ impl Default for FilesConfig {
 			transfer: false,
 			folder: None,
 			max_file_mib: 4096,
+			shared_folders: Vec::new(),
 		}
 	}
 }
@@ -119,7 +126,7 @@ impl FileTransfer {
 /// A response with a whole body, or a file's bytes.
 pub(super) type FileResponse = Response<http_body_util::Either<http_body_util::Full<Bytes>, FileBody>>;
 
-fn whole(response: Response<http_body_util::Full<Bytes>>) -> FileResponse {
+pub(super) fn whole(response: Response<http_body_util::Full<Bytes>>) -> FileResponse {
 	response.map(http_body_util::Either::Left)
 }
 
@@ -144,15 +151,20 @@ pub(super) async fn serve(
 			(hyper::Method::GET, LIST_PATH) => {
 				may(permissions, Permissions::FILE_DOWNLOAD).and_then(|()| list(&config))
 			},
-			(hyper::Method::POST, LIST_PATH) => match may(permissions, Permissions::FILE_UPLOAD) {
-				Ok(()) => upload(transfer, &config, request, name, fingerprint).await,
-				Err(refusal) => Err(refusal),
+			(hyper::Method::POST, LIST_PATH) => {
+				match may(permissions, Permissions::FILE_UPLOAD).and_then(|()| ensure_folder(&config)) {
+					Ok(folder) => upload(transfer, &config, &folder, request, name, fingerprint).await,
+					Err(refusal) => Err(refusal),
+				}
 			},
 			(hyper::Method::GET, CONTENT_PATH) => match may(permissions, Permissions::FILE_DOWNLOAD) {
 				Ok(()) => {
-					return download(&config.folder(), name)
-						.await
-						.unwrap_or_else(|refusal| whole(refusal.response()));
+					let name = name.filter(|name| valid_name(name)).ok_or_else(invalid_name);
+					return match name {
+						Ok(name) => download(&config.folder().join(name)).await,
+						Err(refusal) => Err(refusal),
+					}
+					.unwrap_or_else(|refusal| whole(refusal.response()));
 				},
 				Err(refusal) => Err(refusal),
 			},
@@ -166,7 +178,7 @@ pub(super) async fn serve(
 	whole(result.unwrap_or_else(Refusal::response))
 }
 
-fn may(permissions: Permissions, needed: u32) -> Result<(), Refusal> {
+pub(super) fn may(permissions: Permissions, needed: u32) -> Result<(), Refusal> {
 	if permissions.allows(needed) {
 		return Ok(());
 	}
@@ -178,15 +190,19 @@ fn may(permissions: Permissions, needed: u32) -> Result<(), Refusal> {
 }
 
 /// The `name` of a query, decoded.
-fn query_name(query: Option<&str>) -> Option<String> {
+pub(super) fn query_value(query: Option<&str>, key: &str) -> Option<String> {
 	url::form_urlencoded::parse(query?.as_bytes())
-		.find(|(key, _)| key == "name")
+		.find(|(name, _)| name == key)
 		.map(|(_, value)| value.into_owned())
+}
+
+fn query_name(query: Option<&str>) -> Option<String> {
+	query_value(query, "name")
 }
 
 /// Whether `name` names a file in the folder: one component, not hidden (part files are), no
 /// control characters.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
 	!name.is_empty()
 		&& name.len() <= MAX_NAME
 		&& !name.starts_with('.')
@@ -194,7 +210,7 @@ fn valid_name(name: &str) -> bool {
 		&& !name.chars().any(char::is_control)
 }
 
-fn invalid_name() -> Refusal {
+pub(super) fn invalid_name() -> Refusal {
 	Refusal::new(
 		StatusCode::BAD_REQUEST,
 		"invalid_name",
@@ -221,7 +237,7 @@ fn free_bytes(path: &Path) -> u64 {
 	rustix::fs::statvfs(path).map_or(0, |stat| stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-fn modified_unix_ms(metadata: &std::fs::Metadata) -> u64 {
+pub(super) fn modified_unix_ms(metadata: &std::fs::Metadata) -> u64 {
 	metadata
 		.modified()
 		.ok()
@@ -298,9 +314,11 @@ impl Drop for PartFile {
 	}
 }
 
-async fn upload(
+/// An upload of `name` into `folder`, which exists.
+pub(super) async fn upload(
 	transfer: &FileTransfer,
 	config: &FilesConfig,
+	folder: &Path,
 	request: Request<hyper::body::Incoming>,
 	name: Option<String>,
 	fingerprint: &str,
@@ -325,8 +343,7 @@ async fn upload(
 			format!("The PC takes files of up to {} MiB.", config.max_file_mib),
 		));
 	}
-	let folder = ensure_folder(config)?;
-	if length > free_bytes(&folder) {
+	if length > free_bytes(folder) {
 		return Err(Refusal::new(
 			StatusCode::INSUFFICIENT_STORAGE,
 			"insufficient_storage",
@@ -429,14 +446,13 @@ fn numbered(name: &str, number: u32) -> String {
 	}
 }
 
-async fn download(folder: &Path, name: Option<String>) -> Result<FileResponse, Refusal> {
-	let name = name.filter(|name| valid_name(name)).ok_or_else(invalid_name)?;
+/// The bytes of the file at `path`.
+pub(super) async fn download(path: &Path) -> Result<FileResponse, Refusal> {
 	let not_found = || Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such file.");
-	let path = folder.join(&name);
 	let file = tokio::fs::OpenOptions::new()
 		.read(true)
 		.custom_flags(libc::O_NOFOLLOW)
-		.open(&path)
+		.open(path)
 		.await
 		.map_err(|_| not_found())?;
 	let metadata = file.metadata().await.map_err(|_| not_found())?;
@@ -552,6 +568,7 @@ mod tests {
 			transfer: true,
 			folder: Some(dir.clone()),
 			max_file_mib: 1,
+			shared_folders: Vec::new(),
 		};
 		let response = list(&config).unwrap();
 		let body = futures_util::FutureExt::now_or_never(response.into_body().collect())
