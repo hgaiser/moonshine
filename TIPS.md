@@ -531,6 +531,18 @@ stream_host = "gaming-pc.example.com"
 
 The browser must reach UDP port 47990 at that address.
 
+### Close a game from another device
+
+Nightjar can close a game that another device plays.
+The device needs the permission "Control this computer".
+
+1. Open the control panel.
+2. Open the device's permissions.
+3. Turn on "Control this computer: close any game, approve devices".
+
+Then Nightjar shows "Quit game" for a game that another device plays.
+This permission also lets the device approve new devices.
+
 ### Pair a client from the command line
 
 #### How to
