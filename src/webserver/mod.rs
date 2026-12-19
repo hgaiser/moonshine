@@ -760,6 +760,12 @@ impl Webserver {
 			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
 		{
 			response += &format!("<Permission>{}</Permission>", permissions.apollo().0);
+			// The server commands, in order, for a device that may run them.
+			if permissions.allows(Permissions::SERVER_COMMAND) {
+				for name in self.session_manager.server_commands().await {
+					response += &format!("<ServerCommand>{}</ServerCommand>", escape_xml(name));
+				}
+			}
 			// Sleep PC, for the paired device: only HTTPS carries these, as the client expects.
 			response += &format!(
 				"<PowerActionVersion>{}</PowerActionVersion><SleepSupported>{}</SleepSupported><SleepAllowed>{}</SleepAllowed>",

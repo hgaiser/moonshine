@@ -586,7 +586,7 @@ impl SessionManager {
 			guard.session_client = fingerprint;
 			guard
 				.input_permissions
-				.store(permissions.0 & Permissions::SESSION, Ordering::Relaxed);
+				.store(permissions.0 & Permissions::STREAM, Ordering::Relaxed);
 		}
 	}
 
@@ -1087,6 +1087,18 @@ impl SessionManager {
 	}
 
 	/// What happens when another device joins the running game.
+	/// The names of the server commands, in order.
+	pub(crate) async fn server_commands(&self) -> Vec<String> {
+		self.inner
+			.lock()
+			.await
+			.control_config
+			.commands
+			.iter()
+			.map(|command| command.name.clone())
+			.collect()
+	}
+
 	pub(crate) async fn guest_join(&self) -> crate::session::stream::control::GuestJoin {
 		self.inner.lock().await.control_config.guest_join
 	}
