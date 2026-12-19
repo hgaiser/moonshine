@@ -102,6 +102,26 @@ pub struct HealthCheck {
 pub struct PairingInfo {
 	pub enabled: bool,
 	pub requests: Vec<PairingRequestInfo>,
+	/// The one-time PIN that waits, if any.
+	pub one_time: Option<OneTimePinInfo>,
+}
+
+/// A one-time PIN, for Nightjar's one-time PIN pairing and its pairing links.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OneTimePinInfo {
+	pub pin: String,
+	pub passphrase: String,
+	/// When it stops working, in Unix seconds.
+	pub expires: u64,
+	/// A pairing link and its QR code (SVG) for each address of this computer.
+	pub links: Vec<PairingLinkInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PairingLinkInfo {
+	pub address: String,
+	pub link: String,
+	pub qr_svg: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -269,6 +289,8 @@ pub enum Action {
 	SetPairing {
 		enabled: bool,
 	},
+	CreateOneTimePin,
+	CancelOneTimePin,
 	RenameDevice {
 		fingerprint: String,
 		name: String,

@@ -200,6 +200,8 @@ fn from_unix_secs(secs: u64) -> Option<SystemTime> {
 pub struct ClientManager {
 	pending_clients: Arc<RwLock<BTreeMap<String, PendingClient>>>,
 	pake: Arc<Mutex<PakeHost>>,
+	/// The one-time PIN the control panel made, while it waits.
+	one_time: Arc<Mutex<crate::one_time_pin::OneTimePin>>,
 	state: PersistentState,
 	server_cert_pem: String,
 	server_private_key_pem: String,
@@ -225,10 +227,47 @@ impl ClientManager {
 		Ok(Self {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
 			pake: Arc::new(Mutex::new(PakeHost::new(host_fingerprint))),
+			one_time: Default::default(),
 			state,
 			server_cert_pem,
 			server_private_key_pem,
 		})
+	}
+
+	/// Make a one-time PIN, which replaces the one that waits.
+	pub fn create_one_time_pin(&self) -> Result<crate::one_time_pin::Shown, ()> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.create(std::time::Instant::now())
+	}
+
+	/// The one-time PIN that waits, if any.
+	pub fn one_time_pin(&self) -> Option<crate::one_time_pin::Shown> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.shown(std::time::Instant::now())
+	}
+
+	/// Stop the one-time PIN that waits.
+	pub fn cancel_one_time_pin(&self) {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.cancel();
+	}
+
+	/// A client's one-time PIN answer for its `salt`: the PIN, used up, when it matches.
+	pub(crate) fn redeem_one_time_pin(
+		&self,
+		salt: &[u8],
+		auth: &str,
+	) -> Result<Zeroizing<String>, crate::one_time_pin::Refusal> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.redeem(salt, auth, std::time::Instant::now())
 	}
 
 	pub fn persistent_state(&self) -> &PersistentState {

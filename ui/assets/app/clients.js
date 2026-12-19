@@ -26,6 +26,24 @@ function permissionsPanel(c) {
   </div>`;
 }
 
+// Nightjar's one-time PIN pairing: a PIN and a passphrase that work once, for 3 minutes, and a
+// pairing link with a QR code for each address of this computer.
+function oneTimePin(otp) {
+  if (!otp) return `<div class="otp"><p class="empty-note">Pair Nightjar without typing a PIN here: make a one-time PIN, then type it in Nightjar or scan its code.</p>
+    <div class="pair-actions"><button class="btn" data-otp-make>Make a one-time PIN</button></div></div>`;
+  const left = Math.max(0, otp.expires - Math.floor(Date.now() / 1000));
+  const codes = otp.links.map(l => `<figure class="otp-code">
+      <div class="qr">${l.qr_svg}</div>
+      <figcaption>${esc(l.address)} <button class="btn" data-otp-copy="${esc(l.link)}">Copy link</button></figcaption>
+    </figure>`).join("");
+  return `<div class="otp">
+    <div class="pair-req"><span class="pill info">One-time PIN</span><span>PIN <strong>${esc(otp.pin)}</strong>, passphrase <strong>${esc(otp.passphrase)}</strong>. It works once, for ${Math.ceil(left / 60)} more minute${left > 60 ? "s" : ""}.</span></div>
+    <p class="empty-note">In Nightjar, choose <strong>Pair with one-time PIN</strong> and type both, or scan a code. Anyone on your network with the link can pair until it is used.</p>
+    <div class="otp-codes">${codes}</div>
+    <div class="pair-actions"><button class="btn" data-otp-make>Make a new one</button> <button class="btn" data-otp-cancel>Stop it</button></div>
+  </div>`;
+}
+
 export function renderPair() {
   const el = $("#pair-panel"), p = snap.pairing;
   const toggle = `<label class="switch"><input type="checkbox" id="allow-pair" ${p.enabled ? "checked" : ""}><span>Allow new devices</span></label>`;
@@ -42,8 +60,13 @@ export function renderPair() {
       </div>
       <div class="pair-actions"><button class="btn primary" disabled data-pinok>Pair device</button></div>
     </div>`).join("");
-  el.innerHTML = `<div class="panel-head"><h2>Pair a new device</h2>${toggle}</div>${body}`;
+  el.innerHTML = `<div class="panel-head"><h2>Pair a new device</h2>${toggle}</div>${body}${p.enabled ? oneTimePin(p.one_time) : ""}`;
   $("#allow-pair").onchange = e => act("set_pairing", { enabled: e.target.checked });
+  const make = $("[data-otp-make]", el); if (make) make.onclick = () => act("create_one_time_pin");
+  const stop = $("[data-otp-cancel]", el); if (stop) stop.onclick = () => act("cancel_one_time_pin");
+  $$("[data-otp-copy]", el).forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.otpCopy); b.textContent = "Copied"; } catch { b.textContent = "Copy failed"; }
+  });
   $$(".req", el).forEach(req => {
     const ins = $$(".pin input", req), ok = $("[data-pinok]", req);
     const val = () => ins.map(i => i.value).join("");

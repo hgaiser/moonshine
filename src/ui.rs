@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_shutdown::ShutdownManager;
 use moonshine_ui::protocol::{
 	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, LibraryApplication,
-	PairingInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind,
-	ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
+	OneTimePinInfo, PairingInfo, PairingLinkInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm,
+	ScannerInfo, ScannerKind, ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
 };
 use moonshine_ui::stream::{
 	ClientEvent, ServerEvent, StreamLink, StreamParams, StreamRequest, VideoCodec, VideoFrame, WebTransportCertificate,
@@ -571,6 +571,42 @@ pub struct UiBackend {
 
 /// How often the profiles are measured.
 const PROFILE_MEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The one-time PIN that waits, with its pairing links and their QR codes.
+fn one_time_pin_info(client_manager: &ClientManager, webserver: &Webserver) -> Option<OneTimePinInfo> {
+	let shown = client_manager.one_time_pin()?;
+	let links = webserver
+		.pairing_links(&shown.pin, &shown.passphrase)
+		.into_iter()
+		.map(|(address, link)| PairingLinkInfo {
+			address,
+			qr_svg: qr_svg(&link),
+			link,
+		})
+		.collect();
+	let expires = std::time::SystemTime::now() + shown.left;
+	Some(OneTimePinInfo {
+		pin: shown.pin,
+		passphrase: shown.passphrase,
+		expires: unix(expires),
+		links,
+	})
+}
+
+/// A QR code of `text` as SVG, for the control panel.
+fn qr_svg(text: &str) -> String {
+	match qrcode::QrCode::new(text.as_bytes()) {
+		Ok(code) => code
+			.render::<qrcode::render::svg::Color>()
+			.min_dimensions(200, 200)
+			.quiet_zone(true)
+			.build(),
+		Err(e) => {
+			tracing::warn!("Failed to make a QR code of the pairing link: {e}");
+			String::new()
+		},
+	}
+}
 
 fn unix(time: SystemTime) -> u64 {
 	time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -1598,6 +1634,7 @@ impl Backend for UiBackend {
 						since: unix(request.since),
 					})
 					.collect(),
+				one_time: one_time_pin_info(&self.client_manager, &self.webserver),
 			},
 			devices,
 			applications: config
@@ -1646,6 +1683,22 @@ impl Backend for UiBackend {
 					"This pairing request is no longer waiting. Start pairing again in Moonlight.".to_string()
 				})?;
 				Ok("PIN sent. Moonlight finishes pairing. If the PIN was wrong, Moonlight shows an error.".to_string())
+			},
+			Action::CreateOneTimePin => {
+				if !self.webserver.pairing_enabled() {
+					return Err("Pairing is off. Allow new devices first.".to_string());
+				}
+				self.client_manager
+					.create_one_time_pin()
+					.map_err(|()| "Failed to make a one-time PIN. Check the logs.".to_string())?;
+				Ok(
+					"Type the PIN and the passphrase in Nightjar, or scan the code. They work once, for 3 minutes."
+						.to_string(),
+				)
+			},
+			Action::CancelOneTimePin => {
+				self.client_manager.cancel_one_time_pin();
+				Ok("The one-time PIN no longer works.".to_string())
 			},
 			Action::SetPairing { enabled } => {
 				self.edit_config(|document, _| {
