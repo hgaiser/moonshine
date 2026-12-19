@@ -48,6 +48,7 @@ enum InputEventType {
 	MouseScrollHorizontal = 0x55000001,
 	Touch = 0x55000002,
 	Pen = 0x55000003,
+	PenBarrelRoll = touch::PEN_BARREL_ROLL_MAGIC,
 	GamepadInfo = 0x55000004, // Called ControllerArrival in Moonlight.
 	GamepadTouch = 0x55000005,
 	GamepadMotion = 0x55000006,
@@ -133,6 +134,7 @@ impl InputEvent {
 			)),
 			Some(InputEventType::Touch) => Ok(InputEvent::Touch(Touch::from_bytes(&buffer[4..])?)),
 			Some(InputEventType::Pen) => Ok(InputEvent::Pen(Pen::from_bytes(&buffer[4..])?)),
+			Some(InputEventType::PenBarrelRoll) => Ok(InputEvent::Pen(Pen::with_barrel_roll(&buffer[4..])?)),
 			Some(InputEventType::GamepadInfo) => Ok(InputEvent::GamepadInfo(GamepadInfo::from_bytes(&buffer[4..])?)),
 			Some(InputEventType::GamepadTouch) => Ok(InputEvent::GamepadTouch(GamepadTouch::from_bytes(&buffer[4..])?)),
 			Some(InputEventType::GamepadMotion) => {
@@ -889,6 +891,7 @@ fn pen_event(compositor: &CompositorInput, pen: &Pen) -> SeatEvent {
 		pressure: contact.then_some(value),
 		distance: (kind == PointerEventKind::Hover).then_some(value),
 		tilt,
+		rotation: pen.barrel_roll.map(f64::from),
 		buttons,
 	})
 }
@@ -934,6 +937,7 @@ mod tests {
 			pressure_or_distance: 0.75,
 			rotation: 90,
 			tilt: 30,
+			barrel_roll: Some(45),
 		}
 	}
 
@@ -952,6 +956,7 @@ mod tests {
 		assert_eq!(event.buttons, 0b10);
 		let (tx, ty) = event.tilt.expect("rotation and tilt are known");
 		assert!((tx - 30.0).abs() < 1e-9 && ty.abs() < 1e-9);
+		assert_eq!(event.rotation, Some(45.0));
 	}
 
 	#[test]
