@@ -8,6 +8,7 @@ pub(crate) mod crypto;
 pub mod discovery;
 pub mod extensions;
 pub mod gpu;
+pub mod hardware_metrics;
 pub mod healthcheck;
 pub mod one_time_pin;
 pub mod pake;
