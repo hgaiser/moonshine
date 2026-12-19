@@ -139,6 +139,9 @@ impl Permissions {
 	pub const CLIPBOARD_SET: u32 = 1 << 16;
 	/// Read the host's clipboard.
 	pub const CLIPBOARD_READ: u32 = 1 << 17;
+	/// Run the commands the user named in the config (`crate::server_commands`). Off unless the
+	/// user turns it on.
+	pub const SERVER_COMMAND: u32 = 1 << 20;
 	/// See the applications.
 	pub const LIST: u32 = 1 << 24;
 	/// Watch the running stream (resume it).
@@ -153,11 +156,15 @@ impl Permissions {
 	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
 	/// The bits a running session checks: input and the clipboard.
 	pub const SESSION: u32 = Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ;
+	/// The bits a device's stream checks: those of the session and server commands.
+	pub const STREAM: u32 = Self::SESSION | Self::SERVER_COMMAND;
 	/// Every Apollo permission Moonshine knows: what a new device gets.
 	pub const ALL: Permissions =
 		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);
+	/// Every Apollo permission Moonshine knows, server commands included.
+	pub const APOLLO: Permissions = Permissions(Self::ALL.0 | Self::SERVER_COMMAND);
 	/// Every permission Moonshine knows, its own included.
-	pub const KNOWN: Permissions = Permissions(Self::ALL.0 | Self::APPROVE_PAIRING);
+	pub const KNOWN: Permissions = Permissions(Self::APOLLO.0 | Self::APPROVE_PAIRING);
 
 	/// Whether any bit of `mask` is allowed.
 	pub fn allows(self, mask: u32) -> bool {
@@ -171,7 +178,7 @@ impl Permissions {
 
 	/// Only Apollo's bits, as `/serverinfo` gives them.
 	pub fn apollo(self) -> Self {
-		Self(self.0 & Self::ALL.0)
+		Self(self.0 & Self::APOLLO.0)
 	}
 }
 
@@ -1008,8 +1015,9 @@ mod tests {
 		assert_eq!(Permissions::INPUT, 0x0000_1f00);
 		assert_eq!(Permissions::VIEW | Permissions::LAUNCH, 0x0600_0000);
 		assert_eq!(Permissions(u32::MAX).known(), Permissions::KNOWN);
-		assert_eq!(Permissions(u32::MAX).apollo(), Permissions::ALL);
+		assert_eq!(Permissions(u32::MAX).apollo(), Permissions::APOLLO);
 		assert!(!Permissions::default().allows(Permissions::APPROVE_PAIRING));
+		assert!(!Permissions::default().allows(Permissions::SERVER_COMMAND));
 		assert!(Permissions(Permissions::VIEW).allows(Permissions::VIEW | Permissions::LAUNCH));
 		assert!(!Permissions(Permissions::LIST).allows(Permissions::LAUNCH));
 	}

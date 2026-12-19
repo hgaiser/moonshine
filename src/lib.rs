@@ -14,6 +14,7 @@ pub mod pake;
 pub mod power;
 pub mod rtsp;
 pub mod sandbox;
+pub mod server_commands;
 pub mod session;
 pub(crate) mod state;
 pub mod stats_socket;

@@ -89,6 +89,10 @@ pub struct ControlStreamConfig {
 	/// device leaves and no guest streams, the session ends after the stream timeout as before.
 	/// 0 lets the session end after the stream timeout also while guests stream.
 	pub owner_away: u64,
+
+	/// The commands a device with the permission may run (`[[stream.control.command]]`).
+	#[serde(rename = "command", skip_serializing_if = "Vec::is_empty")]
+	pub commands: Vec<crate::server_commands::ServerCommand>,
 }
 
 impl Default for ControlStreamConfig {
@@ -99,6 +103,7 @@ impl Default for ControlStreamConfig {
 			guest_join: GuestJoin::default(),
 			guest_permission: GuestPermission::default(),
 			owner_away: guests::OWNER_AWAY,
+			commands: Vec::new(),
 		}
 	}
 }
@@ -398,6 +403,7 @@ impl ControlStreamContext {
 pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: Arc<InputHandler>,
+	commands: Vec<crate::server_commands::ServerCommand>,
 	host: Host,
 }
 
@@ -442,6 +448,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			commands: config.commands,
 		})
 	}
 
@@ -468,6 +475,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			commands,
 		} = self;
 
 		tokio::spawn(async move {
@@ -484,6 +492,7 @@ impl ControlStream {
 				keepalive,
 				kick,
 				guest_links,
+				commands,
 			)
 			.await;
 		});
@@ -719,6 +728,7 @@ async fn run_control_loop(
 	keepalive: KeepAlive,
 	kick: Arc<AtomicBool>,
 	guest_links: GuestLinks,
+	commands: Vec<crate::server_commands::ServerCommand>,
 ) {
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
@@ -738,6 +748,7 @@ async fn run_control_loop(
 		input_handler.compositor().clone(),
 		input_handler.permissions(),
 		context.hdr.then_some(context.display_luminance),
+		commands,
 	);
 	// What the session's apps copy, for clipboard sync.
 	let mut copies = input_handler.compositor().copies();

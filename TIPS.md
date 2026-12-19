@@ -20,6 +20,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
 - **Host**
   - [Prevent the host from suspending while streaming](#prevent-the-host-from-suspending-while-streaming)
   - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
@@ -301,6 +302,32 @@ Before it hands out the token that a client spends to confirm, Moonshine checks 
 Hibernate, restart and shut down use Nightjar's native API. Moonshine serves the part of it that Nightjar reads with them: the host's capabilities, its library (the same apps as the app list) and its session.
 To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
 To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, hibernate, restart or shut down.
+
+### Run commands on the host from a client
+
+#### How to
+
+Name the commands in `config.toml`, under the `[stream.control]` settings:
+
+```toml
+[[stream.control.command]]
+name = "Lower the volume"
+command = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-10%"]
+
+[[stream.control.command]]
+name = "Lock the screen"
+command = ["loginctl", "lock-sessions"]
+```
+
+Then, in the control panel, open the device on the Clients page and turn on "Run the PC commands in the settings". Nightjar shows the commands as "PC commands" in its stream menu.
+
+#### Details
+
+Only devices with this permission see and run the commands. New devices do not have it.
+Moonshine runs a command without a shell, as the user Moonshine runs as, with Moonshine's environment. To use shell syntax, run `["sh", "-c", "..."]`.
+A command runs at most once a second. Moonshine logs when a command starts, and how it ends.
+Changes to the commands apply to the next stream.
+Moonlight clients do not show the commands.
 
 ### Run a desktop environment for a full remote desktop
 

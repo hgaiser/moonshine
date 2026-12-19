@@ -224,6 +224,8 @@ async fn run_browser_client(
 		controls.input.permissions(),
 		// The browser sends no display luminance.
 		None,
+		// Nor server commands.
+		Vec::new(),
 	);
 	let mut copies = compositor.copies();
 	let mut cursor_updates = compositor.cursor_updates();

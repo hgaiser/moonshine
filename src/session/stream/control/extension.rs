@@ -73,6 +73,8 @@ pub(crate) struct Extensions {
 	/// What the session's device may do ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	clipboard: ClipboardSync,
+	/// The server commands this stream's device may run.
+	commands: crate::server_commands::Runner,
 	cursor: CursorShapes,
 	/// The frame timing, while the client's reports allow it.
 	phase_lock: Option<PhaseLock>,
@@ -104,6 +106,7 @@ impl Extensions {
 		compositor: CompositorInput,
 		permissions: Arc<AtomicU32>,
 		hdr_display: Option<Option<ferriscope::DisplayLuminance>>,
+		commands: Vec<crate::server_commands::ServerCommand>,
 	) -> Self {
 		let rate = RateController::new(video.rate_config(), std::time::Instant::now());
 		Self {
@@ -113,6 +116,7 @@ impl Extensions {
 			rate,
 			permissions,
 			clipboard: ClipboardSync::new(),
+			commands: crate::server_commands::Runner::new(commands),
 			cursor: CursorShapes::new(),
 			phase_lock: None,
 			keyboard_layout: false,
@@ -380,6 +384,10 @@ impl Extensions {
 				if let Some(data) = self.clipboard.received(body, may_set) {
 					self.compositor.set_clipboard(data);
 				}
+			},
+			crate::server_commands::MESSAGE => {
+				let allowed = self.allows(Permissions::SERVER_COMMAND);
+				self.commands.run(body, allowed);
 			},
 			PHASE_REPORT_MESSAGE => self.phase(body),
 			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
