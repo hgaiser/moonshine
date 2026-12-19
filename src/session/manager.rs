@@ -1180,21 +1180,22 @@ impl SessionManager {
 		}
 	}
 
-	/// The owner's stream's bitrate: for `caller`'s `/bitrate` when it owns the running session
-	/// (`owner`), and for anyone's `/serverinfo` otherwise.
+	/// The bitrate of `caller`'s stream: the owner's or a guest's. Without one, the owner's for
+	/// `/serverinfo`, and none for `/bitrate` (`streaming`).
 	pub(crate) async fn http_bitrate(
 		&self,
 		caller: Option<&str>,
-		owner: bool,
+		streaming: bool,
 	) -> Option<crate::session::stream::video::http_bitrate::HttpBitrate> {
 		let guard = self.inner.lock().await;
-		if owner && (caller.is_none() || guard.session_client.as_deref() != caller) {
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
 			return None;
+		};
+		let owner = caller.is_some() && guard.session_client.as_deref() == caller;
+		if !owner && let Some(guest) = caller.and_then(|caller| active.guest_of(caller)) {
+			return Some(guest.video.http_bitrate().clone());
 		}
-		match guard.session.as_ref() {
-			Some(SessionState::Active(active)) => Some(active.http_bitrate()),
-			_ => None,
-		}
+		(owner || !streaming).then(|| active.http_bitrate())
 	}
 
 	pub(crate) async fn last_failure(&self, fingerprint: &str) -> Option<&'static str> {

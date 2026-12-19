@@ -203,15 +203,19 @@ pub(crate) struct ConnectedGuest {
 	pub feedback_rx: mpsc::Receiver<FeedbackCommand>,
 	/// Its stream's HDR mode and metadata.
 	pub hdr_mode: Option<watch::Receiver<HdrModeState>>,
+	/// Its stream's bitrate.
+	pub rate: super::guest_rate::GuestRate,
 }
 
 impl ConnectedGuest {
 	pub(crate) fn new(link: Arc<GuestLink>) -> Self {
 		let (feedback_tx, feedback_rx) = mpsc::channel(64);
 		let hdr_mode = link.video.guest_hdr_mode();
+		let rate = super::guest_rate::GuestRate::new(link.video.clone(), feedback_tx.clone());
 		Self {
 			link,
 			hdr_mode,
+			rate,
 			sequence_number: 0,
 			last_seen: Instant::now(),
 			started: false,
