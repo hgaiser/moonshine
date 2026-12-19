@@ -109,6 +109,7 @@ yaml_serde = "0.10"
 zbus = { version = "5.18.0", features = ["blocking"] }
 zeroize = "1.8"
 if-addrs = "0.15"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

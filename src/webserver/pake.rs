@@ -2,8 +2,8 @@
 //!
 //! Status codes, as Nightjar reads them:
 //!
-//! - start: 200 with the answer; 403 when pairing is off or the client asks for one-time PIN
-//!   pairing (both "declined"); 408 when no PIN came ("declined"); 409 when a request with the
+//! - start: 200 with the answer; 403 when pairing is off or a one-time PIN answer does not match
+//!   (both "declined"); 408 when no PIN came ("declined"); 409 when a request with the
 //!   same unique id waits for its PIN ("in progress"); 429 when PAKE pairing is locked ("wrong
 //!   PIN"); 400 for a malformed request.
 //! - finish: 200 with `{"paired":true}`; 403 for an unknown, finished or expired exchange, another
@@ -36,7 +36,9 @@ const MAX_UNIQUE_ID_LEN: usize = 64;
 struct StartRequest {
 	unique_id: String,
 	client_msg_hex: String,
-	/// Sent with a one-time PIN, which Moonshine does not have.
+	/// With a one-time PIN: the client's salt (hex) and its answer (see `crate::one_time_pin`).
+	#[serde(default)]
+	salt_hex: Option<String>,
 	#[serde(default)]
 	otp_auth: Option<String>,
 }
@@ -119,10 +121,6 @@ pub(super) async fn start(
 		tracing::warn!("PAKE pairing: malformed start request.");
 		return status(StatusCode::BAD_REQUEST, "Malformed request.");
 	};
-	if body.otp_auth.is_some() {
-		tracing::warn!("PAKE pairing: the client asked for one-time PIN pairing, which Moonshine does not have.");
-		return status(StatusCode::FORBIDDEN, "One-time PIN pairing is not supported.");
-	}
 	if !valid_unique_id(&body.unique_id) {
 		tracing::warn!("PAKE pairing: the start has an invalid unique id.");
 		return status(StatusCode::BAD_REQUEST, "Invalid unique id.");
@@ -143,6 +141,25 @@ pub(super) async fn start(
 		return status(StatusCode::TOO_MANY_REQUESTS, "Too many attempts.");
 	}
 
+	// With a one-time PIN, the client proves it knows the PIN and passphrase: the PIN is then
+	// taken as if the user typed it.
+	let one_time = match &body.otp_auth {
+		Some(auth) => {
+			let Some(salt) = body.salt_hex.as_deref().and_then(|salt| hex::decode(salt).ok()) else {
+				tracing::warn!("PAKE pairing: a one-time PIN answer without a salt.");
+				return status(StatusCode::BAD_REQUEST, "A one-time PIN answer needs its salt.");
+			};
+			match client_manager.redeem_one_time_pin(&salt, auth) {
+				Ok(pin) => Some(pin),
+				Err(refusal) => {
+					tracing::warn!("PAKE pairing with a one-time PIN refused: {refusal:?}.");
+					return status(StatusCode::FORBIDDEN, "The one-time PIN does not match.");
+				},
+			}
+		},
+		None => None,
+	};
+
 	let unique_id = body.unique_id;
 	let notify = match client_manager.start_pake_request(&unique_id, &client) {
 		Ok(notify) => notify,
@@ -161,7 +178,15 @@ pub(super) async fn start(
 		unique_id: &unique_id,
 		notify: &notify,
 	};
-	announce_pin_request(local_address, http_port, &unique_id);
+	match &one_time {
+		Some(pin) => {
+			if client_manager.register_pin(&unique_id, pin).is_err() {
+				return status(StatusCode::INTERNAL_SERVER_ERROR, "Failed to start pairing.");
+			}
+			tracing::info!("PAKE pairing {unique_id} with the one-time PIN.");
+		},
+		None => announce_pin_request(local_address, http_port, &unique_id),
+	}
 
 	tokio::select! {
 		_ = notify.notified() => {},

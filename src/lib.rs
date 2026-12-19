@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod extensions;
 pub mod gpu;
 pub mod healthcheck;
+pub mod one_time_pin;
 pub mod pake;
 pub mod power;
 pub mod rtsp;

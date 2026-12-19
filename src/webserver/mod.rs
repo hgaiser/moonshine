@@ -346,6 +346,34 @@ impl Webserver {
 		Ok(server)
 	}
 
+	/// Nightjar's pairing links for a one-time PIN, one for each address of this computer:
+	/// `rubylight://pair?v=1&host=…&port=…&otp=…&pass=…&id=…&fp=…&name=…`.
+	pub fn pairing_links(&self, pin: &str, passphrase: &str) -> Vec<(String, String)> {
+		let Some(fingerprint) = crate::pake::leaf_fingerprint(&self.server_certs) else {
+			return Vec::new();
+		};
+		let encode = |value: &str| url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>();
+		pairing_addresses()
+			.into_iter()
+			.map(|address| {
+				let host = match address {
+					std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+					v4 => v4.to_string(),
+				};
+				let link = format!(
+					"rubylight://pair?v=1&host={}&port={}&otp={pin}&pass={}&id={}&fp={}&name={}",
+					encode(&host),
+					self.webserver_config.port,
+					encode(passphrase),
+					encode(&self.unique_id),
+					hex::encode(fingerprint),
+					encode(&self.name),
+				);
+				(address.to_string(), link)
+			})
+			.collect()
+	}
+
 	/// Whether new clients can pair.
 	pub fn pairing_enabled(&self) -> bool {
 		self.pairing_enabled.load(Ordering::Relaxed)
@@ -1471,6 +1499,21 @@ fn rtsp_host(ip: IpAddr) -> String {
 		IpAddr::V4(v4) => v4.to_string(),
 		IpAddr::V6(v6) => format!("[{v6}]"),
 	}
+}
+
+/// The addresses a device on the network reaches this computer at: IPv4 first, without loopback
+/// and link-local addresses.
+fn pairing_addresses() -> Vec<std::net::IpAddr> {
+	let mut addresses: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
+		.map(|interfaces| interfaces.iter().map(|interface| interface.ip()).collect())
+		.unwrap_or_default();
+	addresses.retain(|ip| match ip {
+		std::net::IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
+		std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
+	});
+	addresses.sort_by_key(|ip| ip.is_ipv6());
+	addresses.dedup();
+	addresses
 }
 
 fn xml_response(body: String) -> Response<Full<Bytes>> {

@@ -39,6 +39,17 @@ fn paired_xml_response(inner: impl std::fmt::Display) -> Response<Full<Bytes>> {
 	response
 }
 
+/// `<root status_code="200"><paired>0</paired></root>`: the host declines.
+fn not_paired_xml_response() -> Response<Full<Bytes>> {
+	let mut response = Response::new(Full::new(Bytes::from(
+		"<root status_code=\"200\"><paired>0</paired></root>",
+	)));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+	response
+}
+
 /// Handle a pairing request from a client.
 ///
 /// This request consists of multiple steps, all are handled by this function.
@@ -145,6 +156,19 @@ async fn get_server_cert(
 		},
 	};
 
+	// With a one-time PIN, the client proves it knows the PIN and passphrase: the PIN is then
+	// taken as if the user typed it.
+	let one_time = match params.remove("otpauth") {
+		Some(auth) => match client_manager.redeem_one_time_pin(&salt, &auth) {
+			Ok(pin) => Some(pin),
+			Err(refusal) => {
+				tracing::warn!("Pairing of {unique_id} with a one-time PIN refused: {refusal:?}.");
+				return not_paired_xml_response();
+			},
+		},
+		None => None,
+	};
+
 	let pin_notifier = {
 		let pending_client = PendingClient {
 			id: unique_id.clone(),
@@ -172,7 +196,15 @@ async fn get_server_cert(
 		notify
 	};
 
-	announce_pin_request(local_address, http_port, &unique_id);
+	match &one_time {
+		Some(pin) => {
+			if client_manager.register_pin(&unique_id, pin).is_err() {
+				return not_paired_xml_response();
+			}
+			tracing::info!("Pairing {unique_id} with the one-time PIN.");
+		},
+		None => announce_pin_request(local_address, http_port, &unique_id),
+	}
 
 	tokio::select! {
 		_ = pin_notifier.notified() => {},
