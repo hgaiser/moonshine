@@ -1006,6 +1006,7 @@ impl UiBackend {
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
 		self.webserver.set_allow_sleep(config.allow_sleep);
 		self.webserver.set_allow_restart_shutdown(config.allow_restart_shutdown);
+		self.webserver.set_files(config.files.clone());
 		self.session_manager
 			.update_settings(SessionSettings {
 				compositor: config.compositor.clone(),

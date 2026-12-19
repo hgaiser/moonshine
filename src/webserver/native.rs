@@ -45,14 +45,15 @@ pub const PREFIX: &str = "/api/native/v1/";
 pub const VERSION: u32 = 1;
 
 /// A refusal, as the native API words it.
-struct Refusal {
+#[derive(Debug)]
+pub(super) struct Refusal {
 	status: StatusCode,
 	code: &'static str,
 	message: String,
 }
 
 impl Refusal {
-	fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+	pub(super) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
 		Self {
 			status,
 			code,
@@ -60,7 +61,7 @@ impl Refusal {
 		}
 	}
 
-	fn response(self) -> Response<Full<Bytes>> {
+	pub(super) fn response(self) -> Response<Full<Bytes>> {
 		let body = json!({
 			"error": { "code": self.code, "message": self.message, "setting": null, "retry_after_ms": null }
 		});
@@ -68,7 +69,7 @@ impl Refusal {
 	}
 }
 
-fn json_response(status: StatusCode, body: &impl Serialize) -> Response<Full<Bytes>> {
+pub(super) fn json_response(status: StatusCode, body: &impl Serialize) -> Response<Full<Bytes>> {
 	let body = serde_json::to_vec(body).unwrap_or_default();
 	let mut response = Response::new(Full::new(Bytes::from(body)));
 	*response.status_mut() = status;
@@ -99,6 +100,8 @@ struct NativePermissions {
 	view: bool,
 	launch: bool,
 	host_control: bool,
+	file_upload: bool,
+	file_download: bool,
 	restart_shutdown: bool,
 	sleep: bool,
 	pairing_approve: bool,
@@ -459,6 +462,11 @@ impl Webserver {
 		if self.power.supported(Action::Hibernate).await {
 			features.push("power.hibernate");
 		}
+		// File transfer: while its setting is on.
+		let files = self.files.enabled();
+		if files {
+			features.extend(["files.upload", "files.download"]);
+		}
 		// Quick Suspend: while its setting is on.
 		if self.session_manager.quick_suspend_on().await {
 			features.push("session.quick_suspend");
@@ -484,6 +492,8 @@ impl Webserver {
 					view: permissions.allows(Permissions::VIEW),
 					launch: permissions.allows(Permissions::LAUNCH),
 					host_control: false,
+					file_upload: files && permissions.allows(Permissions::FILE_UPLOAD),
+					file_download: files && permissions.allows(Permissions::FILE_DOWNLOAD),
 					restart_shutdown,
 					sleep: may_power,
 					pairing_approve: permissions.allows(Permissions::APPROVE_PAIRING),

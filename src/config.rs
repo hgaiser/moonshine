@@ -67,6 +67,10 @@ pub struct Config {
 	#[serde(default = "default_allow_sleep")]
 	pub allow_restart_shutdown: bool,
 
+	/// File transfer with paired devices.
+	#[serde(default, skip_serializing_if = "is_default_files")]
+	pub files: crate::webserver::files::FilesConfig,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -148,6 +152,10 @@ impl Default for UiConfig {
 
 fn default_inhibit_sleep() -> bool {
 	true
+}
+
+fn is_default_files(files: &crate::webserver::files::FilesConfig) -> bool {
+	*files == crate::webserver::files::FilesConfig::default()
 }
 
 fn default_allow_sleep() -> bool {
@@ -270,6 +278,7 @@ impl Default for Config {
 			inhibit_sleep: true,
 			allow_sleep: true,
 			allow_restart_shutdown: true,
+			files: Default::default(),
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

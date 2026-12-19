@@ -18,6 +18,8 @@ const PERMISSIONS = [
   ["Controllers", 1 << 8],
   ["Send its clipboard to this computer", 1 << 16],
   ["Read the clipboard of this computer", 1 << 17],
+  ["Send files to this computer", 1 << 18],
+  ["Take files from this computer", 1 << 19],
   ["Run the PC commands in the settings", 1 << 20],
   ["Approve other devices that ask to pair", 1 << 30],
 ];
