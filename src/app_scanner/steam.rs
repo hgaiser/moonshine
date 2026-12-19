@@ -121,6 +121,7 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				working_directory: None,
 				profile: config.profile.clone(),
 				host_gamepads: false,
+				stream_limits: Default::default(),
 			};
 
 			// Search for boxart.

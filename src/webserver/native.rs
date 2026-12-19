@@ -1075,6 +1075,20 @@ impl Webserver {
 		} else {
 			Vec::new()
 		};
+		// The applications' limits: the settings Nightjar cannot change for each.
+		let overrides: Vec<serde_json::Value> = self
+			.application_manager
+			.applications()
+			.iter()
+			.filter(|application| !application.stream_limits.is_empty())
+			.map(|application| {
+				json!({
+					"app_id": application.id(),
+					"source": "app",
+					"locked_keys": application.stream_limits.locked_keys(),
+				})
+			})
+			.collect();
 		let capabilities = self.capabilities(fingerprint, permissions).await;
 		let codecs: Vec<&str> = [
 			(crate::healthcheck::CODEC_H264, "h264"),
@@ -1102,7 +1116,7 @@ impl Webserver {
 			"covers": covers,
 			"profiles": profiles,
 			"input_decks": [],
-			"host_overrides_summary": [],
+			"host_overrides_summary": overrides,
 		});
 		// The tag covers what the snapshot says, not when it was made.
 		let etag = format!(

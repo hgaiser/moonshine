@@ -1248,7 +1248,6 @@ impl Webserver {
 			tracing::warn!("{message}");
 			return xml_error(400, &message);
 		};
-		let refresh_rate = (refresh_rate_millihz + 500) / 1000;
 
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
@@ -1314,6 +1313,14 @@ impl Webserver {
 			},
 		};
 
+		// The application's limits, whatever the client asks for.
+		let limits = application.stream_limits;
+		let refresh_rate_millihz = limits.refresh_rate_millihz(refresh_rate_millihz);
+		let refresh_rate = (refresh_rate_millihz + 500) / 1000;
+		if hdr && !limits.hdr {
+			tracing::info!("The application streams in SDR only; the client asked for HDR.");
+		}
+		let hdr = hdr && limits.hdr;
 		let initialize_result = self
 			.session_manager
 			.initialize_session(SessionContext {
@@ -1477,7 +1484,7 @@ impl Webserver {
 			let hdr = params
 				.get("hdrMode")
 				.and_then(|s| s.parse::<u32>().ok())
-				.map(|mode| mode != 0);
+				.map(|mode| mode != 0 && status.context.application.stream_limits.hdr);
 			if let Some(hdr) = hdr.filter(|hdr| *hdr != status.context.hdr) {
 				let message = format!(
 					"The running session streams {}, and this client asks for {}. Stop the session first, or change the client's HDR setting.",
