@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 
 use crate::clients::Permissions;
 use crate::power::Power;
+use crate::session::stream::control::guests::GuestMedia;
 use crate::{
 	ShutdownReason,
 	app_scanner::ApplicationManager,
@@ -994,6 +995,12 @@ impl Webserver {
 		local_address: Option<SocketAddr>,
 		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
+		// Input only and microphone only join the running game; they start none.
+		if params.get("input_only").is_some_and(|value| value == "1") {
+			return self
+				.join_or_resume(params, local_address, peer_cert_fingerprint, true)
+				.await;
+		}
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
 			None => {
@@ -1190,10 +1197,24 @@ impl Webserver {
 
 	async fn resume(
 		&self,
-		mut params: HashMap<String, String>,
+		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
+		self.join_or_resume(params, local_address, peer_cert_fingerprint, false)
+			.await
+	}
+
+	/// A resume, or a launch that joins the running game (`launched`): its answer is a launch's.
+	async fn join_or_resume(
+		&self,
+		mut params: HashMap<String, String>,
+		local_address: Option<SocketAddr>,
+		peer_cert_fingerprint: Option<String>,
+		launched: bool,
+	) -> Response<Full<Bytes>> {
+		let flag = |name: &str| params.get(name).is_some_and(|value| value == "1");
+		let media = GuestMedia::of(flag("input_only"), flag("rlMicOnly"));
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
 			None => {
@@ -1237,8 +1258,13 @@ impl Webserver {
 		};
 		// The running encoders stay as they are, so a client that wants another audio layout or
 		// dynamic range could not decode the stream. (A browser can start a session that differs
-		// from what this client asks for.)
-		if let Some(status) = self.session_manager.status().await {
+		// from what this client asks for.) A device without picture and sound decodes neither.
+		if let Some(status) = self
+			.session_manager
+			.status()
+			.await
+			.filter(|_| media == GuestMedia::Full)
+		{
 			let channels = params
 				.get("surroundAudioInfo")
 				.and_then(|s| s.parse::<u32>().ok())
@@ -1275,10 +1301,16 @@ impl Webserver {
 
 		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
 		// Another device than the owner's, while the owner's streams: it joins the game.
-		match self.join(&peer_cert_fingerprint, &keys).await {
-			Join::Joins => return resume_response(local_address, self.rtsp_port),
+		match self.join(&peer_cert_fingerprint, &keys, media).await {
+			Join::Joins => return resume_response(local_address, self.rtsp_port, launched),
 			Join::Refused(why) => return xml_error(403, why),
 			Join::Busy => return xml_error(503, "Another device is joining the game. Try again."),
+			Join::NotAGuest | Join::Wait { .. } if media != GuestMedia::Full => {
+				let message =
+					"Input only and microphone only join a game that another device plays. Start the game first.";
+				tracing::info!("Refused a {media:?} join: no other device plays a game.");
+				return xml_error(409, message);
+			},
 			Join::NotAGuest | Join::Wait { .. } => {},
 		}
 
@@ -1298,7 +1330,7 @@ impl Webserver {
 			.set_session_client(peer_cert_fingerprint, permissions)
 			.await;
 
-		resume_response(local_address, self.rtsp_port)
+		resume_response(local_address, self.rtsp_port, launched)
 	}
 
 	async fn cancel(&self) -> Response<Full<Bytes>> {
@@ -1324,7 +1356,7 @@ impl Webserver {
 	/// or `Some(response)` with a 401 response if not.
 	/// A device that resumes the running game joins it beside the owner, as `guest_join` says.
 	/// Under `ask` this waits for the owner's answer.
-	async fn join(&self, peer_cert_fingerprint: &Option<String>, keys: &SessionKeyData) -> Join {
+	async fn join(&self, peer_cert_fingerprint: &Option<String>, keys: &SessionKeyData, media: GuestMedia) -> Join {
 		let fingerprint = peer_cert_fingerprint.as_deref();
 		let name = fingerprint
 			.map(|fingerprint| self.device_name(fingerprint))
@@ -1336,7 +1368,7 @@ impl Webserver {
 			loop {
 				let join = self
 					.session_manager
-					.join_as_guest(fingerprint, &name, permissions, keys)
+					.join_as_guest(fingerprint, &name, permissions, keys, media)
 					.await;
 				if !matches!(join, Join::Busy) || std::time::Instant::now() >= give_up {
 					return join;
@@ -1567,8 +1599,12 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 }
 
 /// The answer to a `/resume`: where the client's RTSP handshake goes.
-fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16) -> Response<Full<Bytes>> {
+/// The answer of a resume, or with `launched` of a launch that joined the running game.
+fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16, launched: bool) -> Response<Full<Bytes>> {
 	let mut response = "<root status_code=\"200\">".to_string();
+	if launched {
+		response += "<gamesession>1</gamesession>";
+	}
 	if let Some(addr) = local_address {
 		response += &format!(
 			"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
@@ -1576,7 +1612,9 @@ fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16) -> Respons
 			rtsp_port
 		);
 	}
-	response += "<resume>1</resume>";
+	if !launched {
+		response += "<resume>1</resume>";
+	}
 	response += "</root>";
 
 	let mut response = Response::new(Full::new(Bytes::from(response)));

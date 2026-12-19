@@ -73,6 +73,29 @@ impl GuestPermission {
 }
 
 /// What the control stream needs of a guest's streams.
+/// What a joining device streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GuestMedia {
+	/// Picture, sound, input and microphone, as the owner's device does.
+	#[default]
+	Full,
+	/// Input and the microphone, without picture or sound (`input_only=1`).
+	InputOnly,
+	/// Only the microphone (`input_only=1&rlMicOnly=1`).
+	MicOnly,
+}
+
+impl GuestMedia {
+	/// From a launch or resume request's parameters.
+	pub(crate) fn of(input_only: bool, mic_only: bool) -> Self {
+		match (input_only, mic_only) {
+			(true, true) => Self::MicOnly,
+			(true, false) => Self::InputOnly,
+			_ => Self::Full,
+		}
+	}
+}
+
 pub(crate) struct GuestLink {
 	/// The inputs its device permissions allow; its guest permission allows a part of them.
 	pub device_input: u32,
@@ -89,6 +112,12 @@ pub(crate) struct GuestLink {
 	pub name: String,
 	/// Where the guest's input goes.
 	pub input: InputHandler,
+	/// What the guest streams.
+	pub media: GuestMedia,
+	/// The guest's number among the session's microphones, when the session takes them.
+	pub microphone: Option<u64>,
+	/// The certificate fingerprint of the guest's device.
+	pub fingerprint: String,
 }
 
 impl GuestLink {
@@ -124,6 +153,14 @@ impl GuestLinks {
 	}
 
 	/// The guest numbered `id` in the guest list, while its streams run.
+	/// The guest of a device, while its streams run.
+	pub(crate) fn by_fingerprint(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
+		self.lock()
+			.iter()
+			.find(|link| !link.stop.is_shutdown_triggered() && link.fingerprint == fingerprint)
+			.cloned()
+	}
+
 	pub(crate) fn by_id(&self, id: u32) -> Option<Arc<GuestLink>> {
 		self.lock()
 			.iter()

@@ -603,9 +603,14 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 		ControlMessage::LtrFrameAck { frame } => video.acknowledge_reference_frame(frame),
 		ControlMessage::StartB if !guest.started => {
 			guest.started = true;
-			video.trigger();
-			guest.link.audio_start.trigger();
-			tracing::info!("Guest {} started its streams.", guest.link.name);
+			// A device without picture and sound only pings their ports.
+			if guest.link.media == guests::GuestMedia::Full {
+				video.trigger();
+				guest.link.audio_start.trigger();
+				tracing::info!("Guest {} started its streams.", guest.link.name);
+			} else {
+				tracing::info!("Guest {} started, {:?}.", guest.link.name, guest.link.media);
+			}
 			return GuestEvent::Started;
 		},
 		ControlMessage::InputData(event) => return GuestEvent::Input(event.to_vec()),

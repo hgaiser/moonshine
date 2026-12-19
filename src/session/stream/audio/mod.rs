@@ -677,11 +677,26 @@ impl AudioStream {
 		let routes = PingRoutes::new(Port::Audio);
 		let address = routes.add(keys_rx.clone(), true);
 		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
+		// The microphones: the owner's, and the guests' as they join.
+		let microphones = match (self.microphone_socket, handle.microphone.clone()) {
+			(Some(socket), Some(microphone)) => {
+				let senders = microphone_stream::MicrophoneSenders::default();
+				senders.add(
+					keys_rx.clone(),
+					context.microphone_single_framing,
+					"the client".to_string(),
+				);
+				microphone_stream::spawn(socket, microphone, senders.clone(), self.stop.clone());
+				Some(senders)
+			},
+			_ => None,
+		};
 		let port = AudioPort {
 			socket: socket.clone(),
 			routes,
 			tee: AudioTee::default(),
 			owner_context: context.clone(),
+			microphones,
 		};
 		spawn_handle_audio_packets(
 			packet_rx,
@@ -692,15 +707,6 @@ impl AudioStream {
 			sink_rx,
 			repeats,
 		);
-		if let (Some(socket), Some(microphone)) = (self.microphone_socket, handle.microphone.clone()) {
-			microphone_stream::spawn(
-				socket,
-				microphone,
-				keys_rx.clone(),
-				context.microphone_single_framing,
-				self.stop.clone(),
-			);
-		}
 
 		// Create frame channels for PulseServer and encoder communication.
 		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
@@ -747,9 +753,36 @@ pub(crate) struct AudioPort {
 	tee: AudioTee,
 	/// The owner's stream: the sound comes in its layout and packet duration.
 	owner_context: AudioStreamContext,
+	/// The clients whose microphones the session takes, when it takes any.
+	microphones: Option<microphone_stream::MicrophoneSenders>,
 }
 
 impl AudioPort {
+	/// Take a guest's microphone until `stop`: returns its number among the microphones, or
+	/// `None` when the session takes none.
+	pub fn add_guest_microphone(
+		&self,
+		context: &AudioStreamContext,
+		keys_rx: SessionKeysReceiver,
+		name: &str,
+		stop: &ShutdownManager<SessionShutdownReason>,
+	) -> Option<u64> {
+		let senders = self.microphones.clone()?;
+		let id = senders.add(keys_rx, context.microphone_single_framing, format!("guest {name}"));
+		let stop = stop.clone();
+		let removed = senders.clone();
+		tokio::spawn(async move {
+			stop.wait_shutdown_triggered().await;
+			removed.remove(id);
+		});
+		Some(id)
+	}
+
+	/// Whether microphone `id` reaches the host while another plays.
+	pub fn microphone_busy(&self, id: u64) -> bool {
+		self.microphones.as_ref().is_some_and(|senders| senders.busy(id))
+	}
+
 	/// Start a guest's encoder and sender, on the session's sound. A guest gets the owner's layout
 	/// and packet duration, which the PulseAudio server mixes for; its encryption is its own. They
 	/// wait for the returned start signal.

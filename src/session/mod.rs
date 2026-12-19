@@ -668,6 +668,8 @@ impl ActiveSession {
 			name,
 			device_input,
 			input: input_permissions,
+			media,
+			fingerprint,
 		} = device;
 		let guest_stop = ShutdownManager::new();
 		// The guest's streams end with the session, and the session finishes stopping only after
@@ -728,6 +730,9 @@ impl ActiveSession {
 			.audio_port
 			.start_guest(&audio, keys_rx.clone(), guest_stop.clone())
 			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
+		let microphone = self
+			.audio_port
+			.add_guest_microphone(&audio, keys_rx.clone(), &name, &guest_stop);
 		self.controls.guests.add(Arc::new(GuestLink {
 			id,
 			device_input,
@@ -737,8 +742,16 @@ impl ActiveSession {
 			stop: guest_stop,
 			name,
 			input,
+			media,
+			microphone,
+			fingerprint,
 		}));
 		Ok(())
+	}
+
+	/// Whether microphone `id` reaches the host while another plays.
+	pub(crate) fn microphone_busy(&self, id: Option<u64>) -> bool {
+		id.is_some_and(|id| self.audio_port.microphone_busy(id))
 	}
 
 	/// The session's compositor, for its clipboard.
@@ -749,6 +762,11 @@ impl ActiveSession {
 	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
 	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
 		self.controls.video.http_bitrate().clone()
+	}
+
+	/// The guest of a device, while its streams run.
+	pub(crate) fn guest_of(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
+		self.controls.guests.by_fingerprint(fingerprint)
 	}
 
 	/// The guest numbered `id` in the guest list, while its streams run.
@@ -770,6 +788,44 @@ impl ActiveSession {
 	/// It fires once the client's first video PING arrives.
 	pub(crate) fn reset_video_stream(&self) {
 		self.video_handle.request_reset();
+	}
+}
+
+/// The owner's number among the session's microphones: it is the first.
+pub(crate) const OWNER_MICROPHONE: u64 = 0;
+
+/// A device that joins the running game beside the owner.
+pub(crate) struct GuestDevice {
+	/// Its number in the guest list.
+	pub id: u32,
+	/// Its name, for the log.
+	pub name: String,
+	/// The inputs its device permissions allow ([`crate::clients::Permissions`] bits).
+	pub device_input: u32,
+	/// The inputs it may send now: those, as far as its guest permission goes.
+	pub input: u32,
+	/// What it streams.
+	pub media: crate::session::stream::control::guests::GuestMedia,
+	/// The certificate fingerprint of its device.
+	pub fingerprint: String,
+}
+
+/// A guest's width or height as its encoder takes it: even, for 4:2:0, and from 64 to 8192.
+/// An encoder that still cannot take the size fails the guest's stream only.
+fn guest_dimension(asked: u32) -> u32 {
+	(asked & !1).clamp(64, 8192)
+}
+
+#[cfg(test)]
+mod guest_tests {
+	use super::guest_dimension;
+
+	#[test]
+	fn a_guest_size_is_even_and_bounded() {
+		assert_eq!(guest_dimension(1280), 1280);
+		assert_eq!(guest_dimension(1081), 1080);
+		assert_eq!(guest_dimension(0), 64);
+		assert_eq!(guest_dimension(100_000), 8192);
 	}
 }
 
@@ -913,36 +969,5 @@ mod tests {
 		resume.clear();
 		assert!(resume.take_announced().is_none());
 		Ok(())
-	}
-}
-
-/// A device that joins the running game beside the owner.
-pub(crate) struct GuestDevice {
-	/// Its number in the guest list.
-	pub id: u32,
-	/// Its name, for the log.
-	pub name: String,
-	/// The inputs its device permissions allow ([`crate::clients::Permissions`] bits).
-	pub device_input: u32,
-	/// The inputs it may send now: those, as far as its guest permission goes.
-	pub input: u32,
-}
-
-/// A guest's width or height as its encoder takes it: even, for 4:2:0, and from 64 to 8192.
-/// An encoder that still cannot take the size fails the guest's stream only.
-fn guest_dimension(asked: u32) -> u32 {
-	(asked & !1).clamp(64, 8192)
-}
-
-#[cfg(test)]
-mod guest_tests {
-	use super::guest_dimension;
-
-	#[test]
-	fn a_guest_size_is_even_and_bounded() {
-		assert_eq!(guest_dimension(1280), 1280);
-		assert_eq!(guest_dimension(1081), 1080);
-		assert_eq!(guest_dimension(0), 64);
-		assert_eq!(guest_dimension(100_000), 8192);
 	}
 }

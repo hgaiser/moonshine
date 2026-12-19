@@ -147,6 +147,9 @@ struct Session {
 	/// The running game is the caller's.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	owns_game: bool,
+	/// The caller's microphone reaches the host while another device's plays.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	microphone_busy: bool,
 	actions: Vec<()>,
 }
 
@@ -286,6 +289,7 @@ fn session(
 			playing_on: None,
 			moved_to: None,
 			owns_game: false,
+			microphone_busy: false,
 			actions: Vec::new(),
 		};
 	};
@@ -351,6 +355,7 @@ fn session(
 		playing_on,
 		moved_to,
 		owns_game: owner == "you",
+		microphone_busy: false,
 		actions: Vec::new(),
 	}
 }
@@ -379,16 +384,17 @@ impl Webserver {
 		let result = match (request.method().clone(), route.as_str()) {
 			(Method::GET, "capabilities") => Ok(self.native_capabilities(permissions).await),
 			(Method::GET, "library") => self.native_library(permissions).await,
-			(Method::GET, "session") => Ok(json_response(
-				StatusCode::OK,
-				&session(
+			(Method::GET, "session") => {
+				let mut session = session(
 					self.session_manager.status().await.as_ref(),
 					fingerprint,
 					permissions,
 					&|device| self.device_name(device),
 					SystemTime::now(),
-				),
-			)),
+				);
+				session.microphone_busy = self.session_manager.microphone_busy(fingerprint).await;
+				Ok(json_response(StatusCode::OK, &session))
+			},
 			(Method::POST, "session/continue-here") => self.native_continue_here(fingerprint, permissions).await,
 			(Method::GET, "session/guests") => self.native_guests(fingerprint, permissions).await,
 			(Method::POST, route) if route.starts_with("session/guests/") => {
@@ -422,7 +428,14 @@ impl Webserver {
 
 	async fn native_capabilities(&self, permissions: Permissions) -> Response<Full<Bytes>> {
 		// `clipboard.image`: PNGs on `/actions/clipboard?type=png`, with the clipboard permissions.
-		let mut features = vec!["library", "session", "session.continue_here", "clipboard.image"];
+		// `session.mic_only`: a device joins the running game with its microphone alone.
+		let mut features = vec![
+			"library",
+			"session",
+			"session.continue_here",
+			"clipboard.image",
+			"session.mic_only",
+		];
 		// Guests have a list to manage only when they join as guests.
 		if self.session_manager.guest_join().await != GuestJoin::Off {
 			features.push("session.guests");
