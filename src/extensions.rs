@@ -285,9 +285,30 @@ pub fn serverinfo_fields() -> String {
 	)
 }
 
+/// The virtual display fields of `/serverinfo`. Each session has a compositor of its own whose
+/// output has the client's size and rate, which is what a virtual display gives on other hosts;
+/// it shows HDR when the GPU encodes 10 bits.
+pub fn virtual_display_fields(hdr: bool) -> String {
+	format!(
+		"<VirtualDisplayCapable>1</VirtualDisplayCapable>\
+		 <VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>\
+		 <VirtualDisplayHDRCapable>{}</VirtualDisplayHDRCapable>",
+		u8::from(hdr)
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn every_session_is_a_virtual_display() {
+		let fields = virtual_display_fields(true);
+		assert!(fields.contains("<VirtualDisplayCapable>1</VirtualDisplayCapable>"));
+		assert!(fields.contains("<VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>"));
+		assert!(fields.contains("<VirtualDisplayHDRCapable>1</VirtualDisplayHDRCapable>"));
+		assert!(virtual_display_fields(false).contains("<VirtualDisplayHDRCapable>0</VirtualDisplayHDRCapable>"));
+	}
 
 	#[test]
 	fn every_launch_lists_roaming_and_its_messages() {
