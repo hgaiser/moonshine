@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::FeedbackCommand;
 use super::input::InputHandler;
 use crate::clients::Permissions;
 
 use crate::session::SessionKeysReceiver;
+use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
@@ -200,13 +201,17 @@ pub(crate) struct ConnectedGuest {
 	/// What its gamepads send back to it (rumble, lights, motion), and where that waits.
 	pub feedback_tx: mpsc::Sender<FeedbackCommand>,
 	pub feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	/// Its stream's HDR mode and metadata.
+	pub hdr_mode: Option<watch::Receiver<HdrModeState>>,
 }
 
 impl ConnectedGuest {
 	pub(crate) fn new(link: Arc<GuestLink>) -> Self {
 		let (feedback_tx, feedback_rx) = mpsc::channel(64);
+		let hdr_mode = link.video.guest_hdr_mode();
 		Self {
 			link,
+			hdr_mode,
 			sequence_number: 0,
 			last_seen: Instant::now(),
 			started: false,

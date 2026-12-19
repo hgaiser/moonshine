@@ -624,6 +624,9 @@ pub(crate) struct VideoStreamHandle {
 	http_bitrate: http_bitrate::HttpBitrate,
 	/// Whether the client is away, so its encoder rests.
 	away: Arc<AtomicBool>,
+	/// A guest's HDR mode and metadata, as its encoder finds them in the capture. The owner's go
+	/// to the session.
+	guest_hdr_mode: Option<watch::Receiver<HdrModeState>>,
 }
 
 impl VideoStreamHandle {
@@ -759,6 +762,11 @@ impl VideoStreamHandle {
 		self.sink.send_replace(sink);
 	}
 
+	/// A guest's HDR mode and metadata, which change with the capture's.
+	pub fn guest_hdr_mode(&self) -> Option<watch::Receiver<HdrModeState>> {
+		self.guest_hdr_mode.clone()
+	}
+
 	/// Let the encoder rest while the client is away, or start it again with a key frame.
 	pub fn set_away(&self, away: bool) {
 		self.away.store(away, Ordering::Relaxed);
@@ -885,17 +893,23 @@ impl VideoPort {
 		let config = self.config.clone();
 		let socket = self.socket.clone();
 		let owner = matches!(role, ClientRole::Owner { .. });
-		let (hdr_metadata_tx, stats_tx, scale_from) = match role {
+		let (hdr_metadata_tx, stats_tx, scale_from, guest_hdr_mode) = match role {
 			ClientRole::Owner {
 				hdr_metadata_tx,
 				stats_tx,
-			} => (hdr_metadata_tx, stats_tx, None),
-			// A guest's HDR mode and statistics are its own; nothing reads them yet.
-			ClientRole::Guest { capture } => (
-				watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr)).0,
-				StatsSender::new(1),
-				Some(capture),
-			),
+			} => (hdr_metadata_tx, stats_tx, None, None),
+			// A guest's HDR mode goes to the guest; its statistics are its own, and nothing reads
+			// them yet.
+			ClientRole::Guest { capture } => {
+				let (hdr_metadata_tx, hdr_metadata_rx) =
+					watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr));
+				(
+					hdr_metadata_tx,
+					StatsSender::new(1),
+					Some(capture),
+					Some(hdr_metadata_rx),
+				)
+			},
 		};
 
 		// Room for a keyframe burst, which is several times the average frame,
@@ -1004,6 +1018,7 @@ impl VideoPort {
 			audio_repeats: Default::default(),
 			http_bitrate: http_bitrate::HttpBitrate::new(),
 			away,
+			guest_hdr_mode,
 		})
 	}
 }
