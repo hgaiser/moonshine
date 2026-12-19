@@ -475,6 +475,7 @@ impl Webserver {
 			"clipboard.image",
 			"session.mic_only",
 			"audio.night_mode",
+			"audio.headphone_surround",
 			"hub.sync",
 			"stream.doctor_v2",
 		];
@@ -1105,13 +1106,15 @@ impl Webserver {
 		Ok(response)
 	}
 
-	/// `GET /audio` and `POST /audio/settings`: night mode of the caller's own stream.
+	/// `GET /audio` and `POST /audio/settings`: night mode and headphone surround of the caller's
+	/// own stream.
 	async fn native_audio(
 		&self,
 		request: Option<Request<hyper::body::Incoming>>,
 		fingerprint: &str,
 		permissions: Permissions,
 	) -> Result<Response<Full<Bytes>>, Refusal> {
+		use std::sync::atomic::Ordering;
 		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
 			return Err(Refusal::new(
 				StatusCode::FORBIDDEN,
@@ -1123,9 +1126,9 @@ impl Webserver {
 			Some(request) => Some(read_body::<AudioWrite>(request).await?),
 			None => None,
 		};
-		let switch = self.session_manager.night_mode(fingerprint).await;
+		let settings = self.session_manager.night_mode(fingerprint).await;
 		if let Some(write) = write {
-			let Some(switch) = &switch else {
+			let Some(settings) = &settings else {
 				return Err(Refusal::new(
 					StatusCode::CONFLICT,
 					"no_session",
@@ -1133,17 +1136,11 @@ impl Webserver {
 				));
 			};
 			// Check every change before applying any.
-			let mut night = None;
+			let mut changes = Vec::new();
 			for change in &write.changes {
-				match (change.id.as_str(), &change.value) {
-					(NIGHT_MODE, serde_json::Value::Bool(on)) => night = Some(*on),
-					(NIGHT_MODE, _) => {
-						return Err(Refusal::new(
-							StatusCode::UNPROCESSABLE_ENTITY,
-							"invalid_value",
-							"Night mode is on or off.",
-						));
-					},
+				let switch = match change.id.as_str() {
+					NIGHT_MODE => &settings.night,
+					HEADPHONE_SURROUND => &settings.headphones,
 					_ => {
 						return Err(Refusal::new(
 							StatusCode::UNPROCESSABLE_ENTITY,
@@ -1151,17 +1148,44 @@ impl Webserver {
 							"This PC has no such audio setting.",
 						));
 					},
+				};
+				let serde_json::Value::Bool(on) = change.value else {
+					return Err(Refusal::new(
+						StatusCode::UNPROCESSABLE_ENTITY,
+						"invalid_value",
+						"This setting is on or off.",
+					));
+				};
+				changes.push((change.id.as_str(), switch, on));
+			}
+			for (id, switch, on) in changes {
+				if switch.swap(on, Ordering::Relaxed) != on {
+					self.audio_revision.fetch_add(1, Ordering::Relaxed);
+				}
+				// Headphone surround without 7.1 capture: the device's next stream captures it.
+				if id == HEADPHONE_SURROUND {
+					let mut next = self.headphones_next.lock().unwrap();
+					if on {
+						next.insert(fingerprint.to_string());
+					} else {
+						next.remove(fingerprint);
+					}
 				}
 			}
-			if let Some(on) = night
-				&& switch.swap(on, std::sync::atomic::Ordering::Relaxed) != on
-			{
-				self.audio_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			}
 		}
-		let night = switch.map(|switch| switch.load(std::sync::atomic::Ordering::Relaxed));
-		let revision = self.audio_revision.load(std::sync::atomic::Ordering::Relaxed);
-		Ok(json_response(StatusCode::OK, &audio_json(revision, night)))
+		let view = settings.map(|settings| AudioView {
+			night: settings.night.load(Ordering::Relaxed),
+			headphones: settings.headphones.load(Ordering::Relaxed),
+			stream_channels: settings.stream_channels,
+			capture_channels: settings.capture_channels,
+		});
+		let revision = self.audio_revision.load(Ordering::Relaxed);
+		Ok(json_response(StatusCode::OK, &audio_json(revision, view)))
+	}
+
+	/// Whether device `fingerprint` turned headphone surround on for its next stream.
+	pub(super) fn wants_headphones(&self, fingerprint: &str) -> bool {
+		self.headphones_next.lock().unwrap().contains(fingerprint)
 	}
 
 	/// `GET session/suspend` (view or launch), and `POST session/suspend` (`suspend`) or
@@ -1744,32 +1768,80 @@ struct SettingChange {
 	value: serde_json::Value,
 }
 
-/// `GET /audio`: night mode of the caller's stream; `None` without one.
-fn audio_json(revision: u64, night: Option<bool>) -> serde_json::Value {
-	let mut setting = serde_json::json!({
-		"id": NIGHT_MODE,
-		"group": "sound",
-		"kind": "toggle",
-	});
-	match night {
-		Some(on) => {
-			setting["state"] = "configurable".into();
-			setting["value"] = on.into();
+/// `audio.headphone_surround`, the headphone surround setting.
+const HEADPHONE_SURROUND: &str = "audio.headphone_surround";
+
+/// A stream's audio settings, for `GET /audio`.
+struct AudioView {
+	night: bool,
+	headphones: bool,
+	stream_channels: u8,
+	capture_channels: u8,
+}
+
+/// `GET /audio`: the caller's stream's settings; `None` without one.
+fn audio_json(revision: u64, view: Option<AudioView>) -> serde_json::Value {
+	let setting = |id: &str, value: Option<bool>, note: Option<(&str, &str)>| {
+		let mut setting = serde_json::json!({ "id": id, "group": "sound", "kind": "toggle" });
+		match value {
+			Some(on) => {
+				setting["state"] = "configurable".into();
+				setting["value"] = on.into();
+			},
+			None => {
+				setting["state"] = "temporarily_unavailable".into();
+			},
+		}
+		if let Some((reason, message)) = note {
+			setting["reason"] = reason.into();
+			setting["message"] = message.into();
+		}
+		setting
+	};
+	let no_session = Some(("no_session", "This device does not stream a game."));
+	let settings = match view {
+		None => vec![
+			setting(NIGHT_MODE, None, no_session),
+			setting(HEADPHONE_SURROUND, None, no_session),
+		],
+		Some(view) => {
+			// Why headphone surround does not apply to this stream, if it does not.
+			let note = if view.stream_channels > 2 {
+				Some((
+					"client_surround",
+					"This device asked for surround sound and renders its own speakers.",
+				))
+			} else if view.headphones && view.capture_channels <= 2 {
+				Some(("next_stream", "Headphone surround applies from the next stream."))
+			} else {
+				None
+			};
+			vec![
+				setting(NIGHT_MODE, Some(view.night), None),
+				setting(HEADPHONE_SURROUND, Some(view.headphones), note),
+			]
 		},
-		None => {
-			setting["state"] = "temporarily_unavailable".into();
-			setting["reason"] = "no_session".into();
-			setting["message"] = "This device does not stream a game.".into();
-		},
-	}
-	serde_json::json!({ "revision": revision, "settings": [setting] })
+	};
+	serde_json::json!({ "revision": revision, "settings": settings })
 }
 
 #[cfg(test)]
 mod tests {
 	#[test]
 	fn audio_lists_night_mode() {
-		let streaming = super::audio_json(3, Some(true));
+		let view = |headphones, stream_channels, capture_channels| super::AudioView {
+			night: true,
+			headphones,
+			stream_channels,
+			capture_channels,
+		};
+		let streaming = super::audio_json(3, Some(view(false, 2, 8)));
+		assert_eq!(streaming["settings"][1]["id"], "audio.headphone_surround");
+		assert!(streaming["settings"][1].get("reason").is_none());
+		let pending = super::audio_json(3, Some(view(true, 2, 2)));
+		assert_eq!(pending["settings"][1]["reason"], "next_stream");
+		let surround = super::audio_json(3, Some(view(false, 8, 8)));
+		assert_eq!(surround["settings"][1]["reason"], "client_surround");
 		assert_eq!(streaming["revision"], 3);
 		let setting = &streaming["settings"][0];
 		assert_eq!(setting["id"], "audio.night_mode");

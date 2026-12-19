@@ -129,6 +129,8 @@ pub struct Webserver {
 	audio_revision: Arc<std::sync::atomic::AtomicU64>,
 	/// Hub Sync's profiles and cover digests.
 	hub: Arc<hub::Hub>,
+	/// The devices that turned headphone surround on for their next stream.
+	headphones_next: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 	/// Stream Doctor 2.0: the owner's frame timings and step-down.
 	doctor: Arc<doctor::Doctor>,
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -184,6 +186,7 @@ impl Webserver {
 			files: Arc::new(files::FileTransfer::new(files)),
 			audio_revision: Default::default(),
 			hub: Arc::new(hub::Hub::new()),
+			headphones_next: Default::default(),
 			doctor,
 			shutdown: shutdown.clone(),
 		};
@@ -1258,7 +1261,13 @@ impl Webserver {
 
 		let hdr_mode: u32 = params.remove("hdrMode").and_then(|s| s.parse().ok()).unwrap_or(0);
 		let hdr = hdr_mode != 0;
-		let extensions = crate::extensions::LaunchExtensions::from_params(&mut params);
+		let mut extensions = crate::extensions::LaunchExtensions::from_params(&mut params);
+		// A device that turned headphone surround on during its last stream keeps it.
+		if let Some(fingerprint) = peer_cert_fingerprint.as_deref()
+			&& self.wants_headphones(fingerprint)
+		{
+			extensions.headphone_surround = true;
+		}
 
 		let application = match self.application_manager.find(application_id) {
 			Some(application) => application,

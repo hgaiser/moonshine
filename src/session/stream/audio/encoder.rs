@@ -17,8 +17,8 @@ use crate::session::stream::audio::night::NightMode;
 
 /// What a client's sound gets before it is encoded: night mode and headphone surround.
 pub(crate) struct ClientMix {
-	/// Night mode is on for this client.
-	pub night: Arc<AtomicBool>,
+	/// This client's night mode and headphone surround, and the capture's channels.
+	pub night: Arc<super::StreamAudio>,
 	/// The DVR's tap, which takes the encoded Opus packets of the owner's stream.
 	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }
@@ -27,11 +27,30 @@ pub(crate) struct ClientMix {
 struct Processing {
 	night: NightMode,
 	channels: usize,
+	/// The capture's channels, when they are not the stream's, and the switch and renderer of
+	/// headphone surround.
+	surround: Option<Surround>,
 	dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
+/// 7.1 capture for a stereo stream.
+struct Surround {
+	settings: Arc<super::StreamAudio>,
+	binaural: super::headphones::Binaural,
+	scratch: Vec<f32>,
+}
+
 impl Processing {
-	fn apply(&mut self, buf: &mut [f32]) {
+	fn apply(&mut self, buf: &mut Vec<f32>) {
+		// A stereo stream of 7.1 capture: for headphones, or mixed down.
+		if let Some(surround) = &mut self.surround {
+			if surround.settings.headphones.load(std::sync::atomic::Ordering::Relaxed) {
+				surround.binaural.render(buf, &mut surround.scratch);
+			} else {
+				super::headphones::downmix(buf, &mut surround.scratch);
+			}
+			std::mem::swap(buf, &mut surround.scratch);
+		}
 		self.night.process(buf, self.channels);
 	}
 }
@@ -196,6 +215,11 @@ impl AudioEncoder {
 	) -> Result<(), ()> {
 		tracing::debug!("Starting audio encoder.");
 		let processing = Processing {
+			surround: (mix.night.capture_channels == 8 && stream_config.channels as usize == 2).then(|| Surround {
+				settings: mix.night.clone(),
+				binaural: Default::default(),
+				scratch: Vec::new(),
+			}),
 			night: NightMode::new(mix.night),
 			channels: stream_config.channels as usize,
 			// A PCM stream is not clipped with its sound.
@@ -664,7 +688,8 @@ mod tests {
 		let mut out = [0u8; 1400];
 		let mut sizes = Vec::new();
 		let mut processing = Processing {
-			night: NightMode::new(Arc::new(AtomicBool::new(false))),
+			night: NightMode::new(Arc::new(crate::session::stream::audio::StreamAudio::stereo(false))),
+			surround: None,
 			channels: 2,
 			dvr: None,
 		};

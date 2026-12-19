@@ -6,7 +6,7 @@
 //! a limiter keeps the peaks under [`CEILING`]. The gain moves smoothly, sample by sample.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Where the compression starts.
 const THRESHOLD_DB: f32 = -30.0;
@@ -24,14 +24,14 @@ const RATE: f32 = 48_000.0;
 
 /// A client's night mode: the switch, and the compressor's state.
 pub(crate) struct NightMode {
-	on: Arc<AtomicBool>,
+	on: Arc<super::StreamAudio>,
 	envelope: f32,
 	attack: f32,
 	release: f32,
 }
 
 impl NightMode {
-	pub fn new(on: Arc<AtomicBool>) -> Self {
+	pub fn new(on: Arc<super::StreamAudio>) -> Self {
 		Self {
 			on,
 			envelope: 0.0,
@@ -42,7 +42,7 @@ impl NightMode {
 
 	/// Compress interleaved samples in `channels` channels, while the switch is on.
 	pub fn process(&mut self, buf: &mut [f32], channels: usize) {
-		if !self.on.load(Ordering::Relaxed) {
+		if !self.on.night.load(Ordering::Relaxed) {
 			self.envelope = 0.0;
 			return;
 		}
@@ -92,6 +92,7 @@ fn limit(sample: f32) -> f32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::stream::audio::StreamAudio;
 
 	fn tone(amplitude: f32, frames: usize) -> Vec<f32> {
 		(0..frames)
@@ -108,7 +109,7 @@ mod tests {
 
 	/// The peak of the last half second of a second of tone at `amplitude`.
 	fn settled_peak(amplitude: f32) -> f32 {
-		let mut night = NightMode::new(Arc::new(AtomicBool::new(true)));
+		let mut night = NightMode::new(Arc::new(StreamAudio::stereo(true)));
 		let mut buf = tone(amplitude, RATE as usize);
 		night.process(&mut buf, 2);
 		peak(&buf[buf.len() / 2..])
@@ -127,13 +128,13 @@ mod tests {
 
 	#[test]
 	fn nothing_changes_while_it_is_off() {
-		let on = Arc::new(AtomicBool::new(false));
+		let on = Arc::new(StreamAudio::stereo(false));
 		let mut night = NightMode::new(on.clone());
 		let mut buf = tone(0.5, 4800);
 		let before = buf.clone();
 		night.process(&mut buf, 2);
 		assert_eq!(buf, before);
-		on.store(true, Ordering::Relaxed);
+		on.night.store(true, Ordering::Relaxed);
 		night.process(&mut buf, 2);
 		assert_ne!(buf, before);
 	}

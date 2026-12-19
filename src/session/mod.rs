@@ -221,6 +221,7 @@ impl InitializedSession {
 		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
 		let mut audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
 		audio.night_mode = context.extensions.night_mode;
+		audio.headphone_surround = context.extensions.headphone_surround;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
