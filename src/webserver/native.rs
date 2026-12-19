@@ -413,7 +413,8 @@ impl Webserver {
 	}
 
 	async fn native_capabilities(&self, permissions: Permissions) -> Response<Full<Bytes>> {
-		let mut features = vec!["library", "session", "session.continue_here"];
+		// `clipboard.image`: PNGs on `/actions/clipboard?type=png`, with the clipboard permissions.
+		let mut features = vec!["library", "session", "session.continue_here", "clipboard.image"];
 		// Guests have a list to manage only when they join as guests.
 		if self.session_manager.guest_join().await != GuestJoin::Off {
 			features.push("session.guests");

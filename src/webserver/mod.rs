@@ -43,6 +43,7 @@ use super::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::manager::{GUEST_HANDSHAKE, Join};
 
+mod clipboard;
 mod native;
 mod pairing;
 mod pake;
@@ -515,6 +516,20 @@ impl Webserver {
 					}
 					self.bitrate(params, peer_cert_fingerprint.as_deref()).await
 				},
+				(_, "/actions/clipboard") => {
+					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					let needed = if request.method() == Method::POST {
+						Permissions::CLIPBOARD_SET
+					} else {
+						Permissions::CLIPBOARD_READ
+					};
+					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, needed) {
+						return Ok(resp);
+					}
+					self.clipboard(request).await
+				},
 				(&Method::GET, "/cancel") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -800,6 +815,29 @@ impl Webserver {
 			.headers_mut()
 			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
 		response
+	}
+
+	/// `/actions/clipboard`: read or set the running session's clipboard.
+	async fn clipboard(&self, request: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+		let request = match clipboard::read(request).await {
+			Ok(request) => request,
+			Err(refusal) => return *refusal,
+		};
+		let Some(compositor) = self.session_manager.compositor().await else {
+			return clipboard::no_session();
+		};
+		match request {
+			clipboard::ClipboardRequest::Read(kind) => clipboard::answer(kind, compositor.clipboard()),
+			clipboard::ClipboardRequest::Write(data) => {
+				tracing::info!(
+					"A client put {} bytes of {} on the clipboard over HTTP.",
+					data.data.len(),
+					data.mime_type
+				);
+				compositor.set_clipboard(data);
+				clipboard::written()
+			},
+		}
 	}
 
 	/// `GET /bitrate?bitrate=<kb/s>`: the owner's device sets its stream's bitrate, as with

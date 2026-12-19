@@ -741,12 +741,17 @@ impl ActiveSession {
 		Ok(())
 	}
 
-	/// The guest numbered `id` in the guest list, while its streams run.
+	/// The session's compositor, for its clipboard.
+	pub(crate) fn compositor(&self) -> crate::session::compositor::input::CompositorInput {
+		self.controls.input.compositor().clone()
+	}
+
 	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
 	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
 		self.controls.video.http_bitrate().clone()
 	}
 
+	/// The guest numbered `id` in the guest list, while its streams run.
 	pub(crate) fn guest(&self, id: u32) -> Option<Arc<GuestLink>> {
 		self.controls.guests.by_id(id)
 	}

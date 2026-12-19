@@ -25,6 +25,8 @@ pub(crate) struct CompositorInput {
 	clipboard: Arc<OnceLock<ClipboardSender>>,
 	/// What the session's apps copy.
 	copies: broadcast::Sender<ClipboardData>,
+	/// What the session's clipboard holds last: the apps' last copy, or what a client put there.
+	last_copy: Arc<std::sync::Mutex<Option<ClipboardData>>>,
 	cursor: Arc<OnceLock<CursorControl>>,
 	pacing: Arc<OnceLock<PacingSender>>,
 	/// The output refresh rate in mHz.
@@ -47,6 +49,7 @@ impl CompositorInput {
 			mode: Arc::default(),
 			clipboard: Arc::default(),
 			copies: broadcast::channel(4).0,
+			last_copy: Arc::default(),
 			cursor: Arc::default(),
 			pacing: Arc::default(),
 			rate_millihz: Arc::new(AtomicU32::new(60_000)),
@@ -101,10 +104,12 @@ impl CompositorInput {
 			});
 		// The apps' copies, for whoever listens; this ends with the compositor.
 		let broadcast = self.copies.clone();
+		let last_copy = self.last_copy.clone();
 		let _ = std::thread::Builder::new()
 			.name("clipboard".to_string())
 			.spawn(move || {
 				while let Some(copy) = copies.recv() {
+					*last_copy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(copy.clone());
 					let _ = broadcast.send(copy);
 				}
 			});
@@ -113,8 +118,17 @@ impl CompositorInput {
 	/// Put data on the session's clipboard.
 	pub(crate) fn set_clipboard(&self, data: ClipboardData) {
 		if let Some(clipboard) = self.clipboard.get() {
+			*self.last_copy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data.clone());
 			let _ = clipboard.set(data);
 		}
+	}
+
+	/// What the session's clipboard holds last, if anything.
+	pub(crate) fn clipboard(&self) -> Option<ClipboardData> {
+		self.last_copy
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.clone()
 	}
 
 	/// Take the cursor out of the frames and report it (`true`, which also reports the whole
