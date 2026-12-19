@@ -405,6 +405,15 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "hub/snapshot") => self.native_hub_snapshot(&request, fingerprint, permissions).await,
+			(Method::PUT | Method::DELETE, route) if route.starts_with("hub/profiles/") => {
+				let id = route["hub/profiles/".len()..].to_string();
+				self.native_hub_profile(request, &id, fingerprint, permissions).await
+			},
+			(Method::GET, route) if route.starts_with("hub/covers/") => {
+				let id = route["hub/covers/".len()..].to_string();
+				self.native_hub_cover(&request, &id, permissions).await
+			},
 			(Method::GET, "audio") => self.native_audio(None, fingerprint, permissions).await,
 			(Method::POST, "audio/settings") => self.native_audio(Some(request), fingerprint, permissions).await,
 			(Method::GET, "session/suspend") => self.native_quick_suspend(None, fingerprint, permissions).await,
@@ -442,6 +451,11 @@ impl Webserver {
 	}
 
 	async fn native_capabilities(&self, fingerprint: &str, permissions: Permissions) -> Response<Full<Bytes>> {
+		json_response(StatusCode::OK, &self.capabilities(fingerprint, permissions).await)
+	}
+
+	/// What the PC offers the device: `GET capabilities`, and Hub Sync's snapshot.
+	async fn capabilities(&self, fingerprint: &str, permissions: Permissions) -> Capabilities {
 		// `clipboard.image`: PNGs on `/actions/clipboard?type=png`, with the clipboard permissions.
 		// `session.mic_only`: a device joins the running game with its microphone alone.
 		let mut features = vec![
@@ -451,6 +465,7 @@ impl Webserver {
 			"clipboard.image",
 			"session.mic_only",
 			"audio.night_mode",
+			"hub.sync",
 		];
 		// Guests have a list to manage only when they join as guests.
 		if self.session_manager.guest_join().await != GuestJoin::Off {
@@ -488,9 +503,8 @@ impl Webserver {
 		}
 		let may_power = Power::allowed(permissions);
 		let restart_shutdown = may_power && features.iter().any(|feature| feature.starts_with("power."));
-		json_response(
-			StatusCode::OK,
-			&Capabilities {
+		{
+			Capabilities {
 				api_version: VERSION,
 				host: HostInfo {
 					name: self.name.clone(),
@@ -510,8 +524,8 @@ impl Webserver {
 					sleep: may_power,
 					pairing_approve: permissions.allows(Permissions::APPROVE_PAIRING),
 				},
-			},
-		)
+			}
+		}
 	}
 
 	/// A paired device's name, or a stand-in while the user has not named it.
@@ -559,6 +573,204 @@ impl Webserver {
 	}
 
 	/// The guests of the running game, for every device that may see the game.
+	/// `GET hub/snapshot`: the caller's and the shared profiles (every device's with
+	/// `?all_devices=1`), the covers' digests and what the PC offers, for a device to sync.
+	async fn native_hub_snapshot(
+		&self,
+		request: &Request<hyper::body::Incoming>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		if !permissions.allows(Permissions::LIST | Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not sync with this PC.",
+			));
+		}
+		let all_devices = request
+			.uri()
+			.query()
+			.is_some_and(|query| query.split('&').any(|pair| pair == "all_devices=1"));
+		let (profiles, revision) = self.hub.profiles(fingerprint, all_devices);
+		let covers: Vec<serde_json::Value> = if permissions.allows(Permissions::LIST) {
+			self.application_manager.refresh().await;
+			self.application_manager
+				.applications()
+				.iter()
+				.filter_map(|application| {
+					let cover = self.hub.cover(&boxart_path(application)?)?;
+					let mut entry = serde_json::to_value(cover).ok()?;
+					entry["app_id"] = application.id().into();
+					entry["app_uuid"] = install_id(application).into();
+					Some(entry)
+				})
+				.collect()
+		} else {
+			Vec::new()
+		};
+		let capabilities = self.capabilities(fingerprint, permissions).await;
+		let codecs: Vec<&str> = [
+			(crate::healthcheck::CODEC_H264, "h264"),
+			(crate::healthcheck::CODEC_HEVC, "hevc"),
+			(crate::healthcheck::CODEC_AV1_MAIN8, "av1"),
+		]
+		.into_iter()
+		.filter(|(bit, _)| self.supported_codecs & bit != 0)
+		.map(|(_, name)| name)
+		.collect();
+		let mut snapshot = json!({
+			"schema_version": super::hub::SCHEMA_VERSION,
+			"snapshot_revision": revision,
+			"host_unique_id": self.unique_id,
+			"generated_unix_ms": 0,
+			"caller_device_uuid": fingerprint,
+			"capabilities_snapshot": {
+				"api_version": capabilities.api_version,
+				"features": capabilities.features,
+				"permissions": capabilities.permissions,
+				"codecs": codecs,
+				"virtual_display": true,
+				"hdr": self.hdr_supported,
+			},
+			"covers": covers,
+			"profiles": profiles,
+			"input_decks": [],
+			"host_overrides_summary": [],
+		});
+		// The tag covers what the snapshot says, not when it was made.
+		let etag = format!(
+			"\"sha256:{}\"",
+			hex::encode(&Sha256::digest(snapshot.to_string().as_bytes())[..16])
+		);
+		if super::hub::none_match(header(request, hyper::header::IF_NONE_MATCH), &etag) {
+			return Ok(not_modified(&etag));
+		}
+		snapshot["generated_unix_ms"] = now_ms().into();
+		let mut response = json_response(StatusCode::OK, &snapshot);
+		insert_header(&mut response, hyper::header::ETAG, &etag);
+		Ok(response)
+	}
+
+	/// `PUT` and `DELETE hub/profiles/{id}`, from the revision in `If-Match`.
+	async fn native_hub_profile(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		id: &str,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		use super::hub::Refused;
+		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not change the synced profiles.",
+			));
+		}
+		if !super::hub::valid_id(id) {
+			return Err(Refusal::new(
+				StatusCode::BAD_REQUEST,
+				"invalid_argument",
+				"A profile id has lowercase letters, digits, - and _.",
+			));
+		}
+		let base = header(&request, hyper::header::IF_MATCH)
+			.and_then(super::hub::parse_if_match)
+			.ok_or_else(|| {
+				Refusal::new(
+					StatusCode::PRECONDITION_REQUIRED,
+					"invalid_request",
+					"A change names the revision it starts from in If-Match.",
+				)
+			})?;
+		let result = if request.method() == Method::PUT {
+			let body = Limited::new(request.into_body(), super::hub::MAX_PROFILE_BYTES)
+				.collect()
+				.await
+				.map_err(|_| {
+					Refusal::new(
+						StatusCode::PAYLOAD_TOO_LARGE,
+						"payload_too_large",
+						"The profile is too large.",
+					)
+				})?
+				.to_bytes();
+			let write = serde_json::from_slice(&body)
+				.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))?;
+			self.hub.put(id, base, write, fingerprint, now_ms()).map(|profile| {
+				let etag = format!("\"{}\"", profile.revision);
+				let mut response = json_response(StatusCode::OK, &profile);
+				insert_header(&mut response, hyper::header::ETAG, &etag);
+				response
+			})
+		} else {
+			self.hub.delete(id, base, fingerprint).map(|(deleted, revision)| {
+				json_response(
+					StatusCode::OK,
+					&json!({ "deleted": deleted, "snapshot_revision": revision }),
+				)
+			})
+		};
+		result.or_else(|refused| match refused {
+			Refused::Conflict(current) => {
+				let mut response = Refusal::new(
+					StatusCode::CONFLICT,
+					"revision_conflict",
+					"Another device changed this profile.",
+				)
+				.response();
+				insert_header(
+					&mut response,
+					hyper::header::HeaderName::from_static(super::hub::CURRENT_REVISION_HEADER),
+					&current.to_string(),
+				);
+				Ok(response)
+			},
+			Refused::NotOwner => Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"forbidden",
+				"This profile belongs to another device.",
+			)),
+			Refused::Invalid(message) => Err(Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message)),
+		})
+	}
+
+	/// `GET hub/covers/{app_id}`: an app's cover, unless `If-None-Match` names it.
+	async fn native_hub_cover(
+		&self,
+		request: &Request<hyper::body::Incoming>,
+		id: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		if !permissions.allows(Permissions::LIST) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not list the apps of this PC.",
+			));
+		}
+		let not_found = || Refusal::new(StatusCode::NOT_FOUND, "not_found", "This app has no cover.");
+		let id: i32 = id.parse().map_err(|_| not_found())?;
+		let path = self
+			.application_manager
+			.applications()
+			.iter()
+			.find(|application| application.id() == id)
+			.and_then(boxart_path)
+			.ok_or_else(not_found)?;
+		let data = std::fs::read(&path).map_err(|_| not_found())?;
+		let cover = super::hub::describe_cover(&data, 0).ok_or_else(not_found)?;
+		let etag = format!("\"{}\"", cover.etag);
+		if super::hub::none_match(header(request, hyper::header::IF_NONE_MATCH), &etag) {
+			return Ok(not_modified(&etag));
+		}
+		let mut response = Response::new(Full::new(Bytes::from(data)));
+		insert_header(&mut response, hyper::header::CONTENT_TYPE, &cover.mime);
+		insert_header(&mut response, hyper::header::ETAG, &etag);
+		Ok(response)
+	}
+
 	/// `GET /audio` and `POST /audio/settings`: night mode of the caller's own stream.
 	async fn native_audio(
 		&self,
@@ -1097,6 +1309,41 @@ fn guest_action(action: &str, body: &[u8]) -> Result<guest_list::Action, Refusal
 			));
 		},
 	})
+}
+
+/// A request header's value, when it is text.
+fn header(request: &Request<hyper::body::Incoming>, name: hyper::header::HeaderName) -> Option<&str> {
+	request.headers().get(name).and_then(|value| value.to_str().ok())
+}
+
+fn insert_header(response: &mut Response<Full<Bytes>>, name: hyper::header::HeaderName, value: &str) {
+	if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+		response.headers_mut().insert(name, value);
+	}
+}
+
+/// `304 Not Modified` for `etag`.
+fn not_modified(etag: &str) -> Response<Full<Bytes>> {
+	let mut response = Response::new(Full::new(Bytes::new()));
+	*response.status_mut() = StatusCode::NOT_MODIFIED;
+	insert_header(&mut response, hyper::header::ETAG, etag);
+	response
+}
+
+fn now_ms() -> u64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map_or(0, |time| time.as_millis() as u64)
+}
+
+/// The file of an app's box art, with `~` and variables expanded.
+fn boxart_path(application: &ApplicationConfig) -> Option<std::path::PathBuf> {
+	let path = application.boxart.as_ref()?;
+	Some(
+		shellexpand::full(&path.to_string_lossy())
+			.map(|path| std::path::PathBuf::from(path.into_owned()))
+			.unwrap_or_else(|_| path.clone()),
+	)
 }
 
 /// `audio.night_mode`, the night mode setting.
