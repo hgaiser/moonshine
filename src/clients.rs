@@ -155,6 +155,10 @@ impl Permissions {
 	/// Approve and deny other devices' pairing requests (Nightjar's "Approve new devices").
 	/// Moonshine's own bit, which `/serverinfo` leaves out; off unless the user turns it on.
 	pub const APPROVE_PAIRING: u32 = 1 << 30;
+	/// Control this computer (Nightjar's Host control): close the game another device plays, and
+	/// approve new devices. Moonshine's own bit, which `/serverinfo` leaves out; off unless the
+	/// user turns it on.
+	pub const HOST_CONTROL: u32 = 1 << 29;
 
 	/// Every input.
 	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
@@ -169,7 +173,7 @@ impl Permissions {
 	pub const APOLLO: Permissions =
 		Permissions(Self::ALL.0 | Self::SERVER_COMMAND | Self::FILE_UPLOAD | Self::FILE_DOWNLOAD);
 	/// Every permission Moonshine knows, its own included.
-	pub const KNOWN: Permissions = Permissions(Self::APOLLO.0 | Self::APPROVE_PAIRING);
+	pub const KNOWN: Permissions = Permissions(Self::APOLLO.0 | Self::APPROVE_PAIRING | Self::HOST_CONTROL);
 
 	/// Whether any bit of `mask` is allowed.
 	pub fn allows(self, mask: u32) -> bool {

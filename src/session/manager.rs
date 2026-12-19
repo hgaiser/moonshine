@@ -634,6 +634,14 @@ impl SessionManager {
 		self.status().await
 	}
 
+	/// End the stream of the device that plays; the game runs on, and the device may resume it.
+	pub(crate) async fn end_client_stream(&self) {
+		let guard = self.inner.lock().await;
+		if let Some(SessionState::Active(active)) = guard.session.as_ref() {
+			active.end_gamestream_stream();
+		}
+	}
+
 	/// Record which client launched the current session.
 	/// The device that streams the session now, and what it may do.
 	pub(crate) async fn set_session_client(&self, fingerprint: Option<String>, permissions: Permissions) {

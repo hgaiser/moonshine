@@ -154,7 +154,56 @@ struct Session {
 	/// The caller's microphone reaches the host while another device's plays.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	microphone_busy: bool,
-	actions: Vec<()>,
+	actions: Vec<SessionAction>,
+}
+
+/// A session action and whether the caller may take it.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+struct SessionAction {
+	id: &'static str,
+	allowed: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	reason: Option<&'static str>,
+}
+
+impl SessionAction {
+	fn new(id: &'static str, refusal: Option<&'static str>) -> Self {
+		Self {
+			id,
+			allowed: refusal.is_none(),
+			reason: refusal,
+		}
+	}
+}
+
+/// The session actions for the caller, `owner` as [`session`] says it. The device that plays may
+/// disconnect (the game runs on), and end the session or close the game with the launch
+/// permission; a device with Host control may close the game anyone plays.
+fn actions(owner: &str, streaming: bool, permissions: Permissions) -> Vec<SessionAction> {
+	let host_control = permissions.allows(Permissions::HOST_CONTROL);
+	let launch = permissions.allows(Permissions::LAUNCH);
+	let own = owner == "you";
+	let owner_only = |allowed: bool| {
+		if !own {
+			Some("not_session_owner")
+		} else if !allowed {
+			Some("permission_required")
+		} else {
+			None
+		}
+	};
+	let close = if host_control || (own && launch) {
+		None
+	} else if own {
+		Some("permission_required")
+	} else {
+		Some("host_control_required")
+	};
+	vec![
+		SessionAction::new("disconnect", owner_only(streaming)),
+		SessionAction::new("end", owner_only(launch)),
+		SessionAction::new("close_game", close),
+	]
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -349,6 +398,7 @@ fn session(
 	revision.update(moved_to.as_ref().map_or(0, |moved| moved.since_unix_ms).to_le_bytes());
 	let revision = u64::from_le_bytes(revision.finalize()[..8].try_into().expect("eight bytes"));
 	let sees_app = owner != "other_device" && permissions.allows(Permissions::VIEW | Permissions::LAUNCH);
+	let streaming = matches!(status.phase, SessionPhase::Active);
 	Session {
 		revision,
 		state,
@@ -360,7 +410,7 @@ fn session(
 		moved_to,
 		owns_game: owner == "you",
 		microphone_busy: false,
-		actions: Vec::new(),
+		actions: actions(owner, streaming, permissions),
 	}
 }
 
@@ -398,6 +448,10 @@ impl Webserver {
 				);
 				session.microphone_busy = self.session_manager.microphone_busy(fingerprint).await;
 				Ok(json_response(StatusCode::OK, &session))
+			},
+			(Method::POST, action @ ("session/disconnect" | "session/end" | "session/close-game")) => {
+				self.native_session_action(&action["session/".len()..], fingerprint, permissions)
+					.await
 			},
 			(Method::POST, "session/continue-here") => self.native_continue_here(fingerprint, permissions).await,
 			(Method::GET, "session/guests") => self.native_guests(fingerprint, permissions).await,
@@ -472,6 +526,7 @@ impl Webserver {
 			"library",
 			"session",
 			"session.continue_here",
+			"session.close_game",
 			"clipboard.image",
 			"session.mic_only",
 			"audio.night_mode",
@@ -534,7 +589,7 @@ impl Webserver {
 					list: permissions.allows(Permissions::LIST),
 					view: permissions.allows(Permissions::VIEW),
 					launch: permissions.allows(Permissions::LAUNCH),
-					host_control: false,
+					host_control: permissions.allows(Permissions::HOST_CONTROL),
 					file_upload: files && permissions.allows(Permissions::FILE_UPLOAD),
 					file_download: files && permissions.allows(Permissions::FILE_DOWNLOAD),
 					shared_folders,
@@ -559,6 +614,74 @@ impl Webserver {
 
 	/// Continue here: the stream of the device that plays ends, the game keeps running, and the
 	/// caller resumes it next with the normal `/resume`.
+	/// `POST session/disconnect`, `session/end` and `session/close-game`, as [`actions`] allows
+	/// them: the session after.
+	async fn native_session_action(
+		&self,
+		action: &str,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		let status = self.session_manager.status().await;
+		let Some(current) = status.as_ref() else {
+			return Err(Refusal::new(
+				StatusCode::CONFLICT,
+				"no_session",
+				"No game runs on this PC.",
+			));
+		};
+		let id = if action == "close-game" { "close_game" } else { action };
+		let owner = match current.client.as_deref() {
+			Some(client) if client == fingerprint => "you",
+			Some(_) => "other_device",
+			None => "unknown",
+		};
+		let streaming = matches!(current.phase, SessionPhase::Active);
+		let allowed = actions(owner, streaming, permissions)
+			.into_iter()
+			.find(|candidate| candidate.id == id)
+			.expect("a listed action");
+		if let Some(reason) = allowed.reason {
+			let (status, message) = match reason {
+				"not_session_owner" => (StatusCode::CONFLICT, "Another device plays this game."),
+				"host_control_required" => (
+					StatusCode::FORBIDDEN,
+					"This device may not close another device's game.",
+				),
+				"permission_required" if id == "disconnect" => (StatusCode::CONFLICT, "The game does not stream yet."),
+				_ => (StatusCode::FORBIDDEN, "This device may not stop the game."),
+			};
+			return Err(Refusal::new(status, reason, message));
+		}
+		match id {
+			"disconnect" => {
+				tracing::info!("The device that plays disconnects; the game runs on.");
+				self.session_manager.end_client_stream().await;
+			},
+			_ => {
+				tracing::info!("A device stops the session's game (`{id}`).");
+				if self.session_manager.stop_session().await.is_err() {
+					return Err(Refusal::new(
+						StatusCode::INTERNAL_SERVER_ERROR,
+						"internal",
+						"The game could not be stopped.",
+					));
+				}
+			},
+		}
+		let status = self.session_manager.status().await;
+		Ok(json_response(
+			StatusCode::OK,
+			&session(
+				status.as_ref(),
+				fingerprint,
+				permissions,
+				&|device| self.device_name(device),
+				SystemTime::now(),
+			),
+		))
+	}
+
 	async fn native_continue_here(
 		&self,
 		fingerprint: &str,
@@ -1331,7 +1454,7 @@ impl Webserver {
 				"Pairing is off on this PC.",
 			));
 		}
-		if !permissions.allows(Permissions::APPROVE_PAIRING) {
+		if !permissions.allows(Permissions::APPROVE_PAIRING | Permissions::HOST_CONTROL) {
 			return Err(Refusal::new(
 				StatusCode::FORBIDDEN,
 				"permission_required",
@@ -2079,5 +2202,42 @@ mod tests {
 			Some((StatusCode::UNPROCESSABLE_ENTITY, "invalid_value"))
 		);
 		assert_eq!(refusal("invites", "{}"), Some((StatusCode::NOT_FOUND, "not_found")));
+	}
+
+	#[test]
+	fn the_session_actions_follow_the_owner_and_host_control() {
+		let launch = Permissions(Permissions::LAUNCH | Permissions::VIEW);
+		let allowed = |actions: Vec<SessionAction>| -> Vec<(&'static str, bool, Option<&'static str>)> {
+			actions.into_iter().map(|a| (a.id, a.allowed, a.reason)).collect()
+		};
+		assert_eq!(
+			allowed(actions("you", true, launch)),
+			[
+				("disconnect", true, None),
+				("end", true, None),
+				("close_game", true, None)
+			]
+		);
+		// Not streaming yet: nothing to disconnect.
+		assert_eq!(actions("you", false, launch)[0].reason, Some("permission_required"));
+		assert_eq!(
+			allowed(actions("other_device", true, launch)),
+			[
+				("disconnect", false, Some("not_session_owner")),
+				("end", false, Some("not_session_owner")),
+				("close_game", false, Some("host_control_required")),
+			]
+		);
+		let host_control = Permissions(Permissions::VIEW | Permissions::HOST_CONTROL);
+		assert!(actions("other_device", true, host_control)[2].allowed);
+		// Without the launch permission the device that plays may still disconnect.
+		assert_eq!(
+			allowed(actions("you", true, Permissions(Permissions::VIEW))),
+			[
+				("disconnect", true, None),
+				("end", false, Some("permission_required")),
+				("close_game", false, Some("permission_required")),
+			]
+		);
 	}
 }

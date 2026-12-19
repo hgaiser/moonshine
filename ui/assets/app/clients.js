@@ -6,7 +6,7 @@ import { act } from "./api.js";
 const editing = new Set();
 const showingPermissions = new Set();
 
-// Apollo's permission bits, which Nightjar reads from /serverinfo, and Moonshine's own (1 << 30).
+// Apollo's permission bits, which Nightjar reads from /serverinfo, and Moonshine's own (1 << 29, 1 << 30).
 const PERMISSIONS = [
   ["Watch and resume the stream", 1 << 25],
   ["Start and stop applications", 1 << 26],
@@ -22,6 +22,7 @@ const PERMISSIONS = [
   ["Take files from this computer", 1 << 19],
   ["Run the PC commands in the settings", 1 << 20],
   ["Approve other devices that ask to pair", 1 << 30],
+  ["Control this computer: close any game, approve devices", 1 << 29],
 ];
 
 function permissionsPanel(c) {
