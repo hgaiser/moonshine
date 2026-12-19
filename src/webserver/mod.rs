@@ -44,6 +44,13 @@ use super::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::manager::{GUEST_HANDSHAKE, Join};
 
+mod bandwidth_probe;
+
+/// The `BandwidthProbeVersion` of `/serverinfo`.
+pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
+
+/// The body of an answer: whole, or the bandwidth probe's stream.
+type ServedBody = http_body_util::Either<Full<Bytes>, bandwidth_probe::Probe>;
 mod clipboard;
 mod native;
 mod pairing;
@@ -279,6 +286,7 @@ impl Webserver {
 									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
 								tracing::trace!("Accepted TLS connection from {address}.");
 								let peer = PeerAddress(unmap_v4_mapped(address));
+								bandwidth_probe::limit_unsent(&connection);
 
 								// Handshake in the connection's own task, so one stalled client can't block the listener.
 								tokio::spawn({
@@ -320,6 +328,9 @@ impl Webserver {
 										let _ = shutdown
 											.wrap_cancel(async move {
 												let _ = hyper::server::conn::http1::Builder::new()
+													// Little waits to be written, so the bandwidth probe's
+													// body ends soon after it stops.
+													.max_buf_size(bandwidth_probe::BUFFER_BYTES)
 													.serve_connection(
 														io,
 														service_fn(|mut request: Request<hyper::body::Incoming>| {
@@ -405,7 +416,52 @@ impl Webserver {
 		}
 	}
 
+	/// Serve a request: every route answers with a whole body, but the bandwidth probe, which
+	/// streams its bytes.
 	async fn serve(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		local_address: Option<SocketAddr>,
+		mac_address: Option<String>,
+		https: bool,
+		peer_cert_fingerprint: Option<String>,
+	) -> Result<Response<ServedBody>, Infallible> {
+		if https && request.method() == Method::GET && request.uri().path() == bandwidth_probe::PATH {
+			tracing::debug!("Received GET request for {}.", bandwidth_probe::PATH);
+			return Ok(self.bandwidth_probe(request.uri().query(), &peer_cert_fingerprint));
+		}
+		let response = self
+			.serve_whole(request, local_address, mac_address, https, peer_cert_fingerprint)
+			.await;
+		response.map(|response| response.map(http_body_util::Either::Left))
+	}
+
+	/// `GET /bandwidth-probe`, for a paired device that may view or launch.
+	fn bandwidth_probe(&self, query: Option<&str>, peer_cert_fingerprint: &Option<String>) -> Response<ServedBody> {
+		let refusal = self
+			.verify_paired_client(peer_cert_fingerprint)
+			.or_else(|| self.verify_permission(peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH));
+		if let Some(response) = refusal {
+			return response.map(http_body_util::Either::Left);
+		}
+		let params: HashMap<String, String> = query
+			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
+			.unwrap_or_default();
+		let Some(bytes) = bandwidth_probe::requested(params.get("bytes").map(String::as_str)) else {
+			return bad_request("The bytes must be a number.".to_string()).map(http_body_util::Either::Left);
+		};
+		let mut response = Response::new(bandwidth_probe::Probe::new(bytes));
+		response.headers_mut().insert(
+			header::CONTENT_TYPE,
+			HeaderValue::from_static("application/octet-stream"),
+		);
+		response
+			.headers_mut()
+			.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+		response.map(http_body_util::Either::Right)
+	}
+
+	async fn serve_whole(
 		&self,
 		request: Request<hyper::body::Incoming>,
 		local_address: Option<SocketAddr>,

@@ -285,13 +285,15 @@ pub fn serverinfo_fields() -> String {
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <PairingPakeVersion>{}</PairingPakeVersion>\
 		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>\
-		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>",
+		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
+		 <BandwidthProbeVersion>{}</BandwidthProbeVersion>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
 		cipher::OFFERED,
 		crate::pake::PAKE_VERSION,
 		crate::session::stream::video::keep_awake::VERSION,
-		crate::hardware_metrics::VERSION
+		crate::hardware_metrics::VERSION,
+		crate::webserver::BANDWIDTH_PROBE_VERSION
 	)
 }
 
