@@ -317,6 +317,29 @@ Nightjar then sends files to the transfer folder and takes them from it. The fol
 `max_file_mib` under `[files]` sets the largest file a device can send (4096 MiB by default).
 Moonshine writes an upload to a hidden part file first. It renames the file only when all of it came, and it never replaces a file: a taken name gets a number, for example `photo (2).jpg`.
 
+### Save clips of your game (Stream DVR)
+
+#### How to
+
+1. Add this to `config.toml`:
+
+   ```toml
+   [dvr]
+   enabled = true
+   ring_seconds = 30   # how far back a clip can go
+   quota_gb = 20       # the most the clips may take
+   ```
+
+2. Start a game from Nightjar.
+3. Open the stream menu, and select "Save clip" or "Start recording".
+
+The clips go to `Moonshine` in your video folder, as MP4 files.
+
+#### Details
+
+While the DVR is on, the encoder writes a keyframe every 2 seconds, so the stream uses a little more bitrate.
+Set `keyframe_seconds` to a larger value to use less bitrate. Then a clip can start up to that many seconds earlier than you asked for.
+
 ### Night mode for quiet listening
 
 Nightjar can turn on night mode for its own stream.

@@ -180,7 +180,12 @@ impl RtspServer {
 	}
 
 	/// The SDP of the DESCRIBE answer, with the extensions of a session launched with `extensions`.
-	fn description(&self, extensions: &LaunchExtensions, surround_params: Option<SurroundParams>) -> String {
+	fn description(
+		&self,
+		extensions: &LaunchExtensions,
+		surround_params: Option<SurroundParams>,
+		stream_dvr: bool,
+	) -> String {
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		// TODO: Fill this based on server settings.
 		// TODO: Use:
@@ -231,6 +236,7 @@ impl RtspServer {
 			&crate::extensions::HostOffers {
 				adaptive_bitrate: self.video_config.adaptive_bitrate,
 				quick_suspend: self.control_config.quick_suspend,
+				stream_dvr,
 			},
 		));
 
@@ -365,7 +371,11 @@ impl RtspServer {
 		let context = self.session_manager.get_session_context().await.ok().flatten();
 		let surround_params = context.as_ref().and_then(|context| context.surround_params);
 		let extensions = context.map(|context| context.extensions).unwrap_or_default();
-		let description = self.description(&extensions, surround_params);
+		let stream_dvr = match self.session_manager.dvr().await {
+			Some(dvr) => dvr.config().enabled,
+			None => false,
+		};
+		let description = self.description(&extensions, surround_params, stream_dvr);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -598,6 +608,7 @@ impl RtspServer {
 			fec_percent: Default::default(),
 			away: Default::default(),
 			display_luminance,
+			dvr: None,
 		};
 
 		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {
@@ -687,6 +698,7 @@ impl RtspServer {
 			) == Some(1),
 			codec: audio_choice.codec,
 			redundancy: false,
+			dvr: None,
 		};
 		if audio_choice.redundancy {
 			audio_stream_context.redundancy = audio_stream_context.repeats_fit(bitrate_kbps as u32);

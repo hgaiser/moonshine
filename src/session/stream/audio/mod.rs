@@ -541,6 +541,8 @@ pub struct AudioStreamContext {
 	/// Repeat audio packets while the client reports loss (`x-rl-audio.redundancy:1`, when the
 	/// repeats fit in the client's bitrate).
 	pub redundancy: bool,
+	/// The DVR's tap on the owner's stream, while the DVR is on.
+	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
 impl AudioStreamContext {
@@ -747,7 +749,10 @@ impl AudioStream {
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
-			encoder::ClientMix { night: owner_night },
+			encoder::ClientMix {
+				night: owner_night,
+				dvr: context.dvr.clone(),
+			},
 		)?;
 
 		Ok((start, handle, port))
@@ -866,7 +871,7 @@ impl AudioPort {
 			packet_tx,
 			stop,
 			start.waiter(),
-			encoder::ClientMix { night },
+			encoder::ClientMix { night, dvr: None },
 		)?;
 		Ok(start)
 	}

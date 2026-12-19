@@ -938,6 +938,11 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
+		if let Some(dvr) = self.session_manager.dvr().await
+			&& dvr.config().enabled
+		{
+			response += &format!("<StreamDvrVersion>{}</StreamDvrVersion>", crate::dvr::message::VERSION);
+		}
 		if self.session_manager.quick_suspend_on().await {
 			response += &format!(
 				"<QuickSuspendVersion>{}</QuickSuspendVersion>",

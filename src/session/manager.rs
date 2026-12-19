@@ -287,6 +287,8 @@ struct SessionManagerInner {
 	///
 	/// Used to delay shutdown until the session manager has cleaned up.
 	_delay_token: async_shutdown::DelayShutdownToken<ShutdownReason>,
+	/// The DVR, which takes the owner's streams.
+	dvr: Option<Arc<crate::dvr::Dvr>>,
 }
 
 impl SessionManagerInner {
@@ -309,6 +311,9 @@ impl SessionManagerInner {
 	fn reset_session(&mut self) -> Option<SessionState> {
 		if let Some(handle) = self.stop_watcher.take() {
 			handle.abort();
+		}
+		if let Some(dvr) = &self.dvr {
+			dvr.untap();
 		}
 		let session = self.session.take();
 		self.keys_tx = None;
@@ -427,6 +432,7 @@ impl SessionManager {
 			guest_list: GuestList::default(),
 			last_failures: HashMap::new(),
 			session_started: None,
+			dvr: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
 			_delay_token: delay_token,
@@ -474,7 +480,8 @@ impl SessionManager {
 		audio_stream_context: AudioStreamContext,
 		ciphers: SessionCiphers,
 	) -> Result<(), ()> {
-		let mut guard = self.inner.lock().await;
+		let mut inner = self.inner.lock().await;
+		let guard = &mut *inner;
 		// The streams read the ciphers with the keys.
 		let set_ciphers = |guard: &SessionManagerInner| {
 			if let Some(keys_tx) = &guard.keys_tx {
@@ -482,11 +489,38 @@ impl SessionManager {
 			}
 		};
 		match guard.session.as_mut() {
-			Some(SessionState::Launched(_)) => {
+			Some(SessionState::Launched(launched)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
+				let (mut video_stream_context, mut audio_stream_context) = (video_stream_context, audio_stream_context);
+				// The DVR takes the owner's stream.
+				if let Some(dvr) = &guard.dvr {
+					let tap = dvr.tap(crate::dvr::facts(
+						&video_stream_context,
+						&launched.context().application.title,
+					));
+					if let Some(tap) = &tap
+						&& matches!(
+							audio_stream_context.codec,
+							crate::session::stream::audio::AudioCodec::Opus
+						) {
+						let config = &audio_stream_context.audio_config.stream_config;
+						let channels = config.channels as u8;
+						tap.set_audio(
+							crate::dvr::mp4::OpusLayout {
+								channels,
+								streams: config.streams,
+								coupled_streams: config.coupled_streams,
+								mapping: config.mapping[..usize::from(channels)].to_vec(),
+							},
+							audio_stream_context.packet_duration_ms * 48,
+						);
+					}
+					video_stream_context.dvr = tap.clone();
+					audio_stream_context.dvr = tap;
+				}
 				guard.video_stream_context = Some(video_stream_context);
 				guard.audio_stream_context = Some(audio_stream_context);
-				set_ciphers(&guard);
+				set_ciphers(guard);
 				Ok(())
 			},
 			Some(SessionState::Initialized(_)) => {
@@ -1040,6 +1074,7 @@ impl SessionManager {
 			away: Default::default(),
 			// A browser sends no calibration.
 			display_luminance: None,
+			dvr: None,
 		};
 		let audio = AudioStreamContext {
 			microphone_single_framing: false,
@@ -1057,6 +1092,7 @@ impl SessionManager {
 			encrypt_audio: true,
 			codec: Default::default(),
 			redundancy: false,
+			dvr: None,
 		};
 		// A browser gets plain media; a Moonlight client that takes over sends its own ciphers.
 		if self
@@ -1252,6 +1288,19 @@ impl SessionManager {
 	/// The video FEC share of the streams, in percent.
 	pub(crate) async fn fec_percentage(&self) -> u8 {
 		self.inner.lock().await.video_config.fec_percentage
+	}
+
+	/// Give the owner's streams to `dvr`, at the start.
+	pub fn set_dvr(&self, dvr: Arc<crate::dvr::Dvr>) {
+		match self.inner.try_lock() {
+			Ok(mut inner) => inner.dvr = Some(dvr),
+			Err(_) => tracing::warn!("Failed to set up the DVR: the session manager is busy."),
+		}
+	}
+
+	/// The DVR, once it is set.
+	pub async fn dvr(&self) -> Option<Arc<crate::dvr::Dvr>> {
+		self.inner.lock().await.dvr.clone()
 	}
 
 	/// Whether the setting of Quick Suspend is on.

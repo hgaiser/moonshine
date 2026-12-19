@@ -1007,6 +1007,9 @@ impl UiBackend {
 		self.webserver.set_allow_sleep(config.allow_sleep);
 		self.webserver.set_allow_restart_shutdown(config.allow_restart_shutdown);
 		self.webserver.set_files(config.files.clone());
+		if let Some(dvr) = self.session_manager.dvr().await {
+			dvr.set_config(config.dvr.clone());
+		}
 		self.session_manager
 			.update_settings(SessionSettings {
 				compositor: config.compositor.clone(),

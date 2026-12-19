@@ -261,6 +261,8 @@ pub struct HostOffers {
 	pub adaptive_bitrate: bool,
 	/// Quick Suspend (`[stream.control] quick_suspend`).
 	pub quick_suspend: bool,
+	/// Stream DVR (`[dvr] enabled`).
+	pub stream_dvr: bool,
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -284,6 +286,9 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	let mut ids = CONTROL_IDS.to_vec();
 	if offers.quick_suspend {
 		ids.push(crate::session::quick_suspend::MESSAGE);
+	}
+	if offers.stream_dvr {
+		ids.push(crate::dvr::message::MESSAGE);
 	}
 	if offers.adaptive_bitrate {
 		ids.push(LINK_NOTICE_MESSAGE);
@@ -408,6 +413,7 @@ mod tests {
 	const ADAPTIVE: super::HostOffers = super::HostOffers {
 		adaptive_bitrate: true,
 		quick_suspend: false,
+		stream_dvr: false,
 	};
 
 	#[test]
