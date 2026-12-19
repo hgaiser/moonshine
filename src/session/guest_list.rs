@@ -438,7 +438,7 @@ impl GuestList {
 		self.places.drain(..).map(|place| place.fingerprint).collect()
 	}
 
-	fn next_id(&mut self) -> u32 {
+	pub(crate) fn next_id(&mut self) -> u32 {
 		self.last_id = self.last_id.wrapping_add(1).max(1);
 		self.last_id
 	}

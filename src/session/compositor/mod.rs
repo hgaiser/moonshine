@@ -392,6 +392,7 @@ impl Compositor {
 			(ferriscope_handles.clipboard, ferriscope_handles.copies),
 			(ferriscope_handles.cursor, ferriscope_handles.cursor_updates),
 			(ferriscope_handles.focus, ferriscope_handles.text_fields),
+			ferriscope_handles.second_screen,
 		);
 
 		// `LaunchedCompositor` is a short-lived "ready" handle in Moonshine: it

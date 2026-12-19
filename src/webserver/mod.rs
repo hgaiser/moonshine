@@ -689,6 +689,20 @@ impl Webserver {
 					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
 						return Ok(resp);
 					}
+					// A second screen's quit ends the second screen alone.
+					if params
+						.get(crate::extensions::SECOND_SCREEN)
+						.is_some_and(|value| value == "1")
+					{
+						let closed = match peer_cert_fingerprint.as_deref() {
+							Some(fingerprint) => self.session_manager.leave_second_screen(fingerprint).await,
+							None => false,
+						};
+						if !closed {
+							tracing::debug!("A second screen that already ended asks to quit.");
+						}
+						return Ok(cancelled());
+					}
 					// As in Rubylight, only the device that started the game quits it: a guest's
 					// quit ends its own streams, and Nightjar tells it that another device started
 					// the game.
@@ -946,6 +960,10 @@ impl Webserver {
 		{
 			response += &format!("<StreamDvrVersion>{}</StreamDvrVersion>", crate::dvr::message::VERSION);
 		}
+		response += &format!(
+			"<SecondScreenVersion>{}</SecondScreenVersion>",
+			crate::extensions::SECOND_SCREEN_VERSION
+		);
 		if self.session_manager.quick_suspend_on().await {
 			response += &format!(
 				"<QuickSuspendVersion>{}</QuickSuspendVersion>",
@@ -1029,7 +1047,15 @@ impl Webserver {
 		else {
 			return xml_error(400, "The bitrate must be a number of kb/s above 0.");
 		};
-		let Some(bitrate) = self.session_manager.http_bitrate(caller, true).await else {
+		let second_screen = params
+			.get(crate::extensions::SECOND_SCREEN)
+			.is_some_and(|value| value == "1");
+		let bitrate = match (second_screen, caller) {
+			(true, Some(caller)) => self.session_manager.second_screen_bitrate(caller).await,
+			(true, None) => None,
+			(false, _) => self.session_manager.http_bitrate(caller, true).await,
+		};
+		let Some(bitrate) = bitrate else {
 			return xml_error(409, "This device does not stream a game on this PC.");
 		};
 		let Ok(Some(applied)) = tokio::time::timeout(BITRATE_WAIT, bitrate.request(kbps)).await else {
@@ -1141,8 +1167,12 @@ impl Webserver {
 		local_address: Option<SocketAddr>,
 		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
-		// Input only and microphone only join the running game; they start none.
-		if params.get("input_only").is_some_and(|value| value == "1") {
+		// Input only, microphone only and a second screen join the running game; they start none.
+		if params.get("input_only").is_some_and(|value| value == "1")
+			|| params
+				.get(crate::extensions::SECOND_SCREEN)
+				.is_some_and(|value| value == "1")
+		{
 			return self
 				.join_or_resume(params, local_address, peer_cert_fingerprint, true)
 				.await;
@@ -1369,6 +1399,8 @@ impl Webserver {
 		let media = GuestMedia::of(flag("input_only"), flag("rlMicOnly"));
 		// The virtual pad it picked for its pads.
 		let gamepad = crate::extensions::gamepad_choice(params.get("rlGamepad").map(String::as_str));
+		// The owner's device's second screen.
+		let second_screen = flag(crate::extensions::SECOND_SCREEN);
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
 			None => {
@@ -1455,9 +1487,17 @@ impl Webserver {
 
 		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
 		// Another device than the owner's, while the owner's streams: it joins the game.
-		let choices = crate::session::manager::GuestChoices { media, gamepad };
+		let choices = crate::session::manager::GuestChoices {
+			media,
+			gamepad,
+			second_screen,
+		};
 		match self.join(&peer_cert_fingerprint, &keys, choices).await {
 			Join::Joins => return resume_response(local_address, self.rtsp_port, launched),
+			// A second screen needs the device's own stream; it never takes the game over.
+			Join::NotAGuest if second_screen => {
+				return xml_error(409, "Start the stream on the first screen before the second screen.");
+			},
 			Join::Refused(why) => return xml_error(403, why),
 			Join::Busy => return xml_error(503, "Another device is joining the game. Try again."),
 			Join::NotAGuest | Join::Wait { .. } if media != GuestMedia::Full => {

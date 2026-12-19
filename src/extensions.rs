@@ -242,6 +242,13 @@ fn clamp(value: u32, range: std::ops::RangeInclusive<u16>) -> u16 {
 	value.clamp(u32::from(*range.start()), u32::from(*range.end())) as u16
 }
 
+/// The launch, resume, bitrate and cancel of the owner's device's second screen (Nightjar's dual
+/// screen mode) carry `rlSecondScreen=1`.
+pub(crate) const SECOND_SCREEN: &str = "rlSecondScreen";
+
+/// The version of the second screen that `SecondScreenVersion` in `/serverinfo` offers.
+pub(crate) const SECOND_SCREEN_VERSION: u32 = 1;
+
 /// The virtual pad of an `rlGamepad` value: Rubylight's profiles, as the closest pad Moonshine
 /// makes. `None` for `auto` and values the host does not know: each pad gets the pad for its
 /// kind.

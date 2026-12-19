@@ -684,6 +684,7 @@ impl ActiveSession {
 			media,
 			gamepad,
 			fingerprint,
+			second_screen,
 		} = device;
 		let guest_stop = ShutdownManager::new();
 		// The guest's streams end with the session, and the session finishes stopping only after
@@ -708,13 +709,38 @@ impl ActiveSession {
 		// The guest streams at its own size, an even one, and its encoder scales the capture to
 		// it. The capture is expected at the size the owner's stream started with.
 		let running = &self.resume.video;
-		let capture = (running.width, running.height);
+		let mut capture = (running.width, running.height);
 		let video = VideoStreamContext {
 			width: guest_dimension(video.width),
 			height: guest_dimension(video.height),
 			..video
 		};
-		if (video.width, video.height) != capture {
+		// A second screen streams the compositor's second output, at the stream's own size.
+		let own_frames = if second_screen {
+			let compositor = self.controls.input.compositor().clone();
+			let Some(frames) = compositor.open_second_screen(video.width, video.height) else {
+				tracing::warn!("The compositor has no second output for {name}'s second screen.");
+				return Err(());
+			};
+			tracing::info!(
+				"{name}'s second screen streams a second output of {}x{}.",
+				video.width,
+				video.height
+			);
+			capture = (video.width, video.height);
+			let source: crate::session::compositor::CompositorFrames = Default::default();
+			let _ = source.set(frames);
+			// The output goes with the second screen's streams.
+			let ended = guest_stop.clone();
+			tokio::spawn(async move {
+				ended.wait_shutdown_triggered().await;
+				compositor.close_second_screen();
+			});
+			Some(crate::session::stream::video::frame_hub::FrameHub::new(source))
+		} else {
+			None
+		};
+		if !second_screen && (video.width, video.height) != capture {
 			tracing::info!(
 				"Guest {name} streams at {}x{}, scaled from the capture.",
 				video.width,
@@ -730,6 +756,7 @@ impl ActiveSession {
 				Arc::new(AtomicU32::new(input_permissions)),
 				(video.width, video.height),
 				gamepad,
+				second_screen,
 			)
 			.map_err(|()| tracing::error!("Failed to start a guest's input"))?;
 		let video = self
@@ -738,16 +765,23 @@ impl ActiveSession {
 				video,
 				keys_rx.clone(),
 				guest_stop.clone(),
-				ClientRole::Guest { capture },
+				ClientRole::Guest {
+					capture,
+					frames: own_frames,
+				},
 			)
 			.map_err(|()| tracing::error!("Failed to start a guest's video"))?;
 		let audio_start = self
 			.audio_port
 			.start_guest(&audio, keys_rx.clone(), id, guest_stop.clone())
 			.map_err(|()| tracing::error!("Failed to start a guest's audio"))?;
-		let microphone = self
-			.audio_port
-			.add_guest_microphone(&audio, keys_rx.clone(), &name, &guest_stop);
+		// A second screen plays no sound and takes no microphone: they stay with the first.
+		let microphone = if second_screen {
+			None
+		} else {
+			self.audio_port
+				.add_guest_microphone(&audio, keys_rx.clone(), &name, &guest_stop)
+		};
 		self.controls.guests.add(Arc::new(GuestLink {
 			id,
 			device_input,
@@ -760,6 +794,7 @@ impl ActiveSession {
 			media,
 			microphone,
 			fingerprint,
+			second_screen,
 		}));
 		Ok(())
 	}
@@ -804,6 +839,11 @@ impl ActiveSession {
 		self.controls.guests.by_fingerprint(fingerprint)
 	}
 
+	/// The second screen of a device, while its streams run.
+	pub(crate) fn second_screen_of(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
+		self.controls.guests.second_screen_of(fingerprint)
+	}
+
 	/// The guest numbered `id` in the guest list, while its streams run.
 	pub(crate) fn guest(&self, id: u32) -> Option<Arc<GuestLink>> {
 		self.controls.guests.by_id(id)
@@ -845,6 +885,8 @@ pub(crate) struct GuestDevice {
 	pub gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The certificate fingerprint of its device.
 	pub fingerprint: String,
+	/// It is the owner's device's second screen: it streams the compositor's second output.
+	pub second_screen: bool,
 }
 
 /// A guest's width or height as its encoder takes it: even, for 4:2:0, and from 64 to 8192.

@@ -29,6 +29,8 @@ pub(crate) struct CompositorInput {
 	last_copy: Arc<std::sync::Mutex<Option<ClipboardData>>>,
 	cursor: Arc<OnceLock<CursorControl>>,
 	pacing: Arc<OnceLock<PacingSender>>,
+	/// Opens and closes the compositor's second output.
+	second_screen: Arc<OnceLock<ferriscope::SecondScreen>>,
 	/// The output refresh rate in mHz.
 	rate_millihz: Arc<AtomicU32>,
 	/// The cursor's changes while it is apart from the frames.
@@ -52,6 +54,7 @@ impl CompositorInput {
 			last_copy: Arc::default(),
 			cursor: Arc::default(),
 			pacing: Arc::default(),
+			second_screen: Arc::default(),
 			rate_millihz: Arc::new(AtomicU32::new(60_000)),
 			cursor_updates: broadcast::channel(256).0,
 			app_focused: Arc::new(watch::channel(false).0),
@@ -74,8 +77,10 @@ impl CompositorInput {
 		(clipboard, copies): (ClipboardSender, ClipboardReceiver),
 		(cursor, cursor_updates): (CursorControl, CursorReceiver),
 		(focus, text_fields): (FocusReceiver, TextFieldReceiver),
+		second_screen: ferriscope::SecondScreen,
 	) {
 		let _ = self.sender.set(sender);
+		let _ = self.second_screen.set(second_screen);
 		let _ = self.mode.set(mode);
 		let _ = self.pacing.set(pacing);
 		let _ = self.clipboard.set(clipboard);
@@ -191,6 +196,19 @@ impl CompositorInput {
 	pub(crate) fn set_pacing(&self, pacing: FramePacing) {
 		if let Some(sender) = self.pacing.get() {
 			let _ = sender.set(pacing);
+		}
+	}
+
+	/// Open the compositor's second output at `width` x `height`: its frames. `None` before the
+	/// compositor runs, or after it stopped.
+	pub(crate) fn open_second_screen(&self, width: u32, height: u32) -> Option<ferriscope::FrameReceiver> {
+		self.second_screen.get()?.open(width, height).ok()
+	}
+
+	/// Close the compositor's second output.
+	pub(crate) fn close_second_screen(&self) {
+		if let Some(second_screen) = self.second_screen.get() {
+			let _ = second_screen.close();
 		}
 	}
 
