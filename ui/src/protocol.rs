@@ -128,6 +128,10 @@ pub struct PairingLinkInfo {
 pub struct PairingRequestInfo {
 	pub id: String,
 	pub since: u64,
+	/// The name the device sent for itself; empty when it sent none.
+	pub name: String,
+	/// Where the request came from; empty when unknown.
+	pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -285,6 +289,10 @@ pub enum Action {
 	SubmitPin {
 		id: String,
 		pin: String,
+	},
+	/// End a pairing request without pairing its device.
+	DenyPairing {
+		id: String,
 	},
 	SetPairing {
 		enabled: bool,

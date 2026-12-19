@@ -68,6 +68,12 @@ pub(crate) struct PendingClient {
 
 	/// How the client pairs.
 	pub(crate) kind: PairingKind,
+
+	/// The name the device sent for itself, if any.
+	pub(crate) name: String,
+
+	/// Where the request came from.
+	pub(crate) address: Option<std::net::IpAddr>,
 }
 
 impl PendingClient {
@@ -104,6 +110,12 @@ pub struct PairingRequest {
 
 	/// When the client asked to pair.
 	pub since: SystemTime,
+
+	/// The name the device sent for itself; empty when it sent none.
+	pub name: String,
+
+	/// Where the request came from.
+	pub address: Option<std::net::IpAddr>,
 }
 
 /// What a paired device may do, as a bit mask. The bits are Apollo's (`crypto::PERM`), which
@@ -133,14 +145,19 @@ impl Permissions {
 	pub const VIEW: u32 = 1 << 25;
 	/// Start and stop applications.
 	pub const LAUNCH: u32 = 1 << 26;
+	/// Approve and deny other devices' pairing requests (Nightjar's "Approve new devices").
+	/// Moonshine's own bit, which `/serverinfo` leaves out; off unless the user turns it on.
+	pub const APPROVE_PAIRING: u32 = 1 << 30;
 
 	/// Every input.
 	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
 	/// The bits a running session checks: input and the clipboard.
 	pub const SESSION: u32 = Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ;
-	/// Every permission Moonshine knows.
+	/// Every Apollo permission Moonshine knows: what a new device gets.
 	pub const ALL: Permissions =
 		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);
+	/// Every permission Moonshine knows, its own included.
+	pub const KNOWN: Permissions = Permissions(Self::ALL.0 | Self::APPROVE_PAIRING);
 
 	/// Whether any bit of `mask` is allowed.
 	pub fn allows(self, mask: u32) -> bool {
@@ -149,6 +166,11 @@ impl Permissions {
 
 	/// Only the bits Moonshine knows.
 	pub fn known(self) -> Self {
+		Self(self.0 & Self::KNOWN.0)
+	}
+
+	/// Only Apollo's bits, as `/serverinfo` gives them.
+	pub fn apollo(self) -> Self {
 		Self(self.0 & Self::ALL.0)
 	}
 }
@@ -297,6 +319,8 @@ impl ClientManager {
 			.map(|client| PairingRequest {
 				id: client.id.clone(),
 				since: client.since,
+				name: client.name.clone(),
+				address: client.address,
 			})
 			.collect();
 		requests.sort_by_key(|request| request.since);
@@ -361,6 +385,40 @@ impl ClientManager {
 	/// Send the PIN for a pairing request.
 	pub fn submit_pin(&self, id: &str, pin: &str) -> Result<(), ()> {
 		self.register_pin(id, pin)
+	}
+
+	/// The fingerprint the device of a waiting pairing request gets once it pairs: lowercase hex
+	/// of its certificate's SHA-256. `None` when no request with `id` waits for its PIN.
+	pub(crate) fn waiting_fingerprint(&self, id: &str) -> Option<String> {
+		let inner = self.pending_clients.read().ok()?;
+		let client = inner.get(id).filter(|client| client.waits_for_pin())?;
+		match &client.kind {
+			PairingKind::Pake { client, .. } => Some(hex::encode(client)),
+			PairingKind::Legacy => pake::leaf_fingerprint(&client.pem).map(hex::encode),
+		}
+	}
+
+	/// Deny a waiting pairing request: it ends at once, unpaired. Returns whether one waited.
+	pub fn deny_pairing(&self, id: &str) -> bool {
+		let Ok(mut inner) = self.pending_clients.write() else {
+			return false;
+		};
+		if !inner.get(id).is_some_and(|client| client.waits_for_pin()) {
+			return false;
+		}
+		let Some(client) = inner.remove(id) else {
+			return false;
+		};
+		tracing::info!("The pairing request of {id} was denied.");
+		client.pin_notify.notify_one();
+		true
+	}
+
+	/// Whether the classic pairing request `id` has its key, so it may go on.
+	pub(crate) fn has_key(&self, id: &str) -> bool {
+		self.pending_clients
+			.read()
+			.is_ok_and(|inner| inner.get(id).is_some_and(|client| client.key.is_some()))
 	}
 
 	pub(crate) fn register_pin(&self, id: &str, pin: &str) -> Result<(), ()> {
@@ -533,6 +591,8 @@ impl ClientManager {
 		&self,
 		id: &str,
 		client: &pake::Fingerprint,
+		name: String,
+		address: Option<std::net::IpAddr>,
 	) -> Result<Arc<Notify>, PakeRequestError> {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
@@ -564,6 +624,8 @@ impl ClientManager {
 					pin: None,
 					client: *client,
 				},
+				name,
+				address,
 			},
 		);
 		Ok(notify)
@@ -775,6 +837,8 @@ mod tests {
 			client_hash: None,
 			since,
 			kind: PairingKind::Legacy,
+			name: String::new(),
+			address: None,
 		}
 	}
 
@@ -824,13 +888,34 @@ mod tests {
 	}
 
 	#[test]
+	fn a_denied_request_ends_and_names_its_device() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let address = Some(std::net::IpAddr::from([10, 0, 0, 7]));
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], "Phone".to_string(), address)
+			.unwrap();
+		let requests = manager.pairing_requests();
+		assert_eq!((requests[0].name.as_str(), requests[0].address), ("Phone", address));
+		assert_eq!(manager.waiting_fingerprint("ABC"), Some(hex::encode([1; 32])));
+		assert!(manager.deny_pairing("ABC"));
+		assert!(manager.pairing_requests().is_empty());
+		assert!(manager.waiting_fingerprint("ABC").is_none());
+		// The request wakes, and finds no PIN.
+		assert!(manager.take_pake_pin("ABC", &notify).is_none());
+		assert!(!manager.deny_pairing("ABC"));
+	}
+
+	#[test]
 	fn a_pake_request_waits_for_its_pin_as_a_legacy_one() {
 		let dir = tempfile::tempdir().unwrap();
 		let (manager, _) = manager(&dir);
-		let notify = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
 		// Another client with the same unique id must wait.
 		assert_eq!(
-			manager.start_pake_request("ABC", &[2; 32]).err(),
+			manager.start_pake_request("ABC", &[2; 32], String::new(), None).err(),
 			Some(PakeRequestError::InProgress)
 		);
 		let requests = manager.pairing_requests();
@@ -848,16 +933,20 @@ mod tests {
 		);
 		// The request has ended.
 		assert!(manager.take_pake_pin("ABC", &notify).is_none());
-		assert!(manager.start_pake_request("ABC", &[2; 32]).is_ok());
+		assert!(manager.start_pake_request("ABC", &[2; 32], String::new(), None).is_ok());
 	}
 
 	#[tokio::test]
 	async fn a_replaced_pake_request_gets_no_pin() {
 		let dir = tempfile::tempdir().unwrap();
 		let (manager, _) = manager(&dir);
-		let old = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		let old = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
 		// The same client asks again: the old request wakes up, and gets no PIN.
-		let notify = manager.start_pake_request("ABC", &[1; 32]).unwrap();
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
 		tokio::time::timeout(Duration::from_secs(1), old.notified())
 			.await
 			.expect("the replaced request was not woken");
@@ -918,7 +1007,9 @@ mod tests {
 		// Nightjar reads these bits from `Permission`: input 0x1f00, view and launch.
 		assert_eq!(Permissions::INPUT, 0x0000_1f00);
 		assert_eq!(Permissions::VIEW | Permissions::LAUNCH, 0x0600_0000);
-		assert_eq!(Permissions(u32::MAX).known(), Permissions::ALL);
+		assert_eq!(Permissions(u32::MAX).known(), Permissions::KNOWN);
+		assert_eq!(Permissions(u32::MAX).apollo(), Permissions::ALL);
+		assert!(!Permissions::default().allows(Permissions::APPROVE_PAIRING));
 		assert!(Permissions(Permissions::VIEW).allows(Permissions::VIEW | Permissions::LAUNCH));
 		assert!(!Permissions(Permissions::LIST).allows(Permissions::LAUNCH));
 	}
