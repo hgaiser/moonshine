@@ -481,6 +481,11 @@ impl RateController {
 		}
 	}
 
+	/// The bitrate of the launch, in the client's unit.
+	pub fn launch_kbps(&self) -> u32 {
+		self.budget.launch_kbps
+	}
+
 	/// The bitrate the stream runs at, in the client's unit (the answer to a query).
 	pub fn stream_kbps(&self) -> u32 {
 		let target = self.target_encoder_bps();

@@ -19,6 +19,7 @@ pub(crate) mod congestion;
 mod frame_hub;
 mod gf16;
 mod gso_socket;
+pub(crate) mod http_bitrate;
 pub(crate) mod link_notice;
 mod packetizer;
 mod pipeline;
@@ -610,9 +611,16 @@ pub(crate) struct VideoStreamHandle {
 	rate_config: rate_control::RateConfig,
 	/// Whether audio packets go out twice, which the rate controller decides.
 	audio_repeats: Arc<AtomicBool>,
+	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
+	http_bitrate: http_bitrate::HttpBitrate,
 }
 
 impl VideoStreamHandle {
+	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
+	pub fn http_bitrate(&self) -> &http_bitrate::HttpBitrate {
+		&self.http_bitrate
+	}
+
 	/// Signal the video pipeline and packet handler to begin processing.
 	pub fn trigger(&self) {
 		self.start.trigger();
@@ -974,6 +982,7 @@ impl VideoPort {
 			fec_percent: fec_percent_shared,
 			rate_config,
 			audio_repeats: Default::default(),
+			http_bitrate: http_bitrate::HttpBitrate::new(),
 		})
 	}
 }

@@ -20,6 +20,7 @@ use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
+use crate::session::stream::video::http_bitrate::BitrateRequest;
 use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
@@ -451,6 +452,30 @@ impl Extensions {
 					.await;
 			}
 		});
+	}
+
+	/// A bitrate from `GET /bitrate`: set as a 0x553C bitrate is, and the bitrate set goes back.
+	pub fn http_bitrate(&mut self, request: BitrateRequest) {
+		tracing::debug!("Client asks for {} kb/s over HTTP.", request.kbps);
+		let bitrate = self.rate.client_bitrate(request.kbps, std::time::Instant::now());
+		let rate_request = RateRequest {
+			serial: 0,
+			bitrate_kbps: request.kbps,
+			fps_millihz: 0,
+		};
+		let answer = self
+			.video
+			.change_rate(rate_request, Some(bitrate), self.rate.stream_kbps());
+		tokio::spawn(async move {
+			if let Ok(result) = answer.await {
+				let _ = request.reply.send(result.bitrate_kbps);
+			}
+		});
+	}
+
+	/// The bitrate of the launch and the one the stream runs at, in the client's kb/s.
+	pub fn bitrates(&self) -> (u32, u32) {
+		(self.rate.launch_kbps(), self.rate.stream_kbps())
 	}
 }
 

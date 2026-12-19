@@ -91,6 +91,8 @@ const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
 /// handshake runs. A handshake takes well under a second, and is given up after
 /// `GUEST_HANDSHAKE`; the device tries for a second longer than that.
 const JOIN_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long `/bitrate` waits for the stream to take a bitrate.
+const BITRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Webserver {
@@ -474,6 +476,17 @@ impl Webserver {
 					}
 					self.resume(params, local_address, peer_cert_fingerprint).await
 				},
+				(&Method::GET, "/bitrate") => {
+					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					if let Some(resp) =
+						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
+					{
+						return Ok(resp);
+					}
+					self.bitrate(params, peer_cert_fingerprint.as_deref()).await
+				},
 				(&Method::GET, "/cancel") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -718,6 +731,15 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
+		// The running stream's bitrate (0 without one), for a client that changes it with /bitrate.
+		let (current_kbps, initial_kbps) = match self.session_manager.http_bitrate(None, false).await {
+			Some(bitrate) => bitrate.kbps(),
+			None => (0, 0),
+		};
+		response += &format!(
+			"<RustHostEncoderBitrateKbps>{current_kbps}</RustHostEncoderBitrateKbps>\
+			 <RustHostInitialEncoderBitrateKbps>{initial_kbps}</RustHostInitialEncoderBitrateKbps>"
+		);
 		// Every session has a display of its own at the client's size, as a virtual display.
 		response += &crate::extensions::virtual_display_fields(
 			self.supported_codecs
@@ -743,6 +765,26 @@ impl Webserver {
 			.headers_mut()
 			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
 		response
+	}
+
+	/// `GET /bitrate?bitrate=<kb/s>`: the owner's device sets its stream's bitrate, as with
+	/// control message 0x553C, and gets the bitrate set.
+	async fn bitrate(&self, params: HashMap<String, String>, caller: Option<&str>) -> Response<Full<Bytes>> {
+		let Some(kbps) = params
+			.get("bitrate")
+			.and_then(|value| value.trim().parse::<u32>().ok())
+			.filter(|kbps| *kbps > 0)
+		else {
+			return xml_error(400, "The bitrate must be a number of kb/s above 0.");
+		};
+		let Some(bitrate) = self.session_manager.http_bitrate(caller, true).await else {
+			return xml_error(409, "This device does not stream a game on this PC.");
+		};
+		let Ok(Some(applied)) = tokio::time::timeout(BITRATE_WAIT, bitrate.request(kbps)).await else {
+			return xml_error(503, "The stream did not take the bitrate.");
+		};
+		tracing::info!("The client set its bitrate to {applied} kb/s over HTTP (it asked for {kbps}).");
+		xml_response(format!("<root status_code=\"200\"><bitrate>{applied}</bitrate></root>"))
 	}
 
 	fn pin(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {
@@ -1429,6 +1471,14 @@ fn rtsp_host(ip: IpAddr) -> String {
 		IpAddr::V4(v4) => v4.to_string(),
 		IpAddr::V6(v6) => format!("[{v6}]"),
 	}
+}
+
+fn xml_response(body: String) -> Response<Full<Bytes>> {
+	let mut response = Response::new(Full::new(Bytes::from(body)));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+	response
 }
 
 fn bad_request(message: String) -> Response<Full<Bytes>> {

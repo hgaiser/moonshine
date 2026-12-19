@@ -764,6 +764,9 @@ async fn run_control_loop(
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
 	// The guests' peers.
 	let mut guests = ConnectedGuests::new();
+	// Bitrates asked for over HTTP (`/bitrate`), and the bitrate `/serverinfo` shows.
+	let http_bitrate = video_handle.http_bitrate().clone();
+	let mut bitrate_requests = http_bitrate.take_requests();
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Stop when nobody streams any more, or the owner's device stayed away too long.
@@ -816,6 +819,15 @@ async fn run_control_loop(
 			);
 			sequence_number += 1;
 		}
+
+		// Bitrates asked for over HTTP.
+		if let Some(requests) = bitrate_requests.as_mut() {
+			while let Ok(request) = requests.try_recv() {
+				extensions.http_bitrate(request);
+			}
+		}
+		let (launch_kbps, stream_kbps) = extensions.bitrates();
+		http_bitrate.set(launch_kbps, stream_kbps);
 
 		// The apps' copies, for a client that syncs the clipboard.
 		loop {
