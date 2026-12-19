@@ -123,6 +123,8 @@ pub struct Webserver {
 	hardware_metrics: Arc<crate::hardware_metrics::Sampler>,
 	/// File transfer: the setting and the uploads that run.
 	files: Arc<files::FileTransfer>,
+	/// Counts the changes of the streams' audio settings (`GET /audio`).
+	audio_revision: Arc<std::sync::atomic::AtomicU64>,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -173,6 +175,7 @@ impl Webserver {
 			power: Power::new(allow_sleep, allow_restart_shutdown),
 			hardware_metrics: Arc::default(),
 			files: Arc::new(files::FileTransfer::new(files)),
+			audio_revision: Default::default(),
 			shutdown: shutdown.clone(),
 		};
 

@@ -404,6 +404,8 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "audio") => self.native_audio(None, fingerprint, permissions).await,
+			(Method::POST, "audio/settings") => self.native_audio(Some(request), fingerprint, permissions).await,
 			(Method::GET, "audio/party") => self.native_party_audio(None, fingerprint, permissions).await,
 			(Method::POST, "audio/party") => self.native_party_audio(Some(request), fingerprint, permissions).await,
 			(Method::GET, "session/suspend") => self.native_quick_suspend(None, fingerprint, permissions).await,
@@ -449,6 +451,7 @@ impl Webserver {
 			"session.continue_here",
 			"clipboard.image",
 			"session.mic_only",
+			"audio.night_mode",
 		];
 		// Guests have a list to manage only when they join as guests.
 		if self.session_manager.guest_join().await != GuestJoin::Off {
@@ -563,6 +566,65 @@ impl Webserver {
 	/// The guests of the running game, for every device that may see the game.
 	/// `GET audio/party`: the caller's mix and the party's members; `POST audio/party` changes
 	/// the caller's own mix and how it hears each member. View or launch.
+	/// `GET /audio` and `POST /audio/settings`: night mode of the caller's own stream.
+	async fn native_audio(
+		&self,
+		request: Option<Request<hyper::body::Incoming>>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not change its stream.",
+			));
+		}
+		let write = match request {
+			Some(request) => Some(read_body::<AudioWrite>(request).await?),
+			None => None,
+		};
+		let switch = self.session_manager.night_mode(fingerprint).await;
+		if let Some(write) = write {
+			let Some(switch) = &switch else {
+				return Err(Refusal::new(
+					StatusCode::CONFLICT,
+					"no_session",
+					"This device does not stream a game.",
+				));
+			};
+			// Check every change before applying any.
+			let mut night = None;
+			for change in &write.changes {
+				match (change.id.as_str(), &change.value) {
+					(NIGHT_MODE, serde_json::Value::Bool(on)) => night = Some(*on),
+					(NIGHT_MODE, _) => {
+						return Err(Refusal::new(
+							StatusCode::UNPROCESSABLE_ENTITY,
+							"invalid_value",
+							"Night mode is on or off.",
+						));
+					},
+					_ => {
+						return Err(Refusal::new(
+							StatusCode::UNPROCESSABLE_ENTITY,
+							"invalid_value",
+							"This PC has no such audio setting.",
+						));
+					},
+				}
+			}
+			if let Some(on) = night
+				&& switch.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+			{
+				self.audio_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			}
+		}
+		let night = switch.map(|switch| switch.load(std::sync::atomic::Ordering::Relaxed));
+		let revision = self.audio_revision.load(std::sync::atomic::Ordering::Relaxed);
+		Ok(json_response(StatusCode::OK, &audio_json(revision, night)))
+	}
+
 	async fn native_party_audio(
 		&self,
 		request: Option<Request<hyper::body::Incoming>>,
@@ -1191,8 +1253,65 @@ fn guest_action(action: &str, body: &[u8]) -> Result<guest_list::Action, Refusal
 	})
 }
 
+/// `audio.night_mode`, the night mode setting.
+const NIGHT_MODE: &str = "audio.night_mode";
+
+/// `POST /audio/settings`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudioWrite {
+	changes: Vec<SettingChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingChange {
+	id: String,
+	value: serde_json::Value,
+}
+
+/// `GET /audio`: night mode of the caller's stream; `None` without one.
+fn audio_json(revision: u64, night: Option<bool>) -> serde_json::Value {
+	let mut setting = serde_json::json!({
+		"id": NIGHT_MODE,
+		"group": "sound",
+		"kind": "toggle",
+	});
+	match night {
+		Some(on) => {
+			setting["state"] = "configurable".into();
+			setting["value"] = on.into();
+		},
+		None => {
+			setting["state"] = "temporarily_unavailable".into();
+			setting["reason"] = "no_session".into();
+			setting["message"] = "This device does not stream a game.".into();
+		},
+	}
+	serde_json::json!({ "revision": revision, "settings": [setting] })
+}
+
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn audio_lists_night_mode() {
+		let streaming = super::audio_json(3, Some(true));
+		assert_eq!(streaming["revision"], 3);
+		let setting = &streaming["settings"][0];
+		assert_eq!(setting["id"], "audio.night_mode");
+		assert_eq!(setting["kind"], "toggle");
+		assert_eq!(setting["state"], "configurable");
+		assert_eq!(setting["value"], true);
+		let idle = super::audio_json(0, None);
+		assert_eq!(idle["settings"][0]["state"], "temporarily_unavailable");
+		assert_eq!(idle["settings"][0]["reason"], "no_session");
+		assert!(idle["settings"][0].get("value").is_none());
+		assert!(
+			serde_json::from_str::<super::AudioWrite>(r#"{"changes":[{"id":"audio.night_mode","value":true}],"x":1}"#)
+				.is_err()
+		);
+	}
+
 	use super::*;
 	use crate::session::SessionContext;
 	use crate::session::manager::StreamMove;

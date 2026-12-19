@@ -213,7 +213,8 @@ impl InitializedSession {
 			..CompositorContext::from(&context)
 		};
 		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
-		let audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
+		let mut audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
+		audio.night_mode = context.extensions.night_mode;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -710,6 +711,11 @@ impl ActiveSession {
 	/// The session's Couch Party Audio, while `party_audio` is on.
 	pub(crate) fn party(&self) -> Option<crate::session::stream::audio::party::Party> {
 		self.audio_port.party()
+	}
+
+	/// The night mode switches of the session's streams.
+	pub(crate) fn nights(&self) -> crate::session::stream::audio::NightSwitches {
+		self.audio_port.nights()
 	}
 
 	/// The game's Quick Suspend.

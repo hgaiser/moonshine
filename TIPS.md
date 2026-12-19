@@ -317,6 +317,13 @@ Nightjar then sends files to the transfer folder and takes them from it. The fol
 `max_file_mib` under `[files]` sets the largest file a device can send (4096 MiB by default).
 Moonshine writes an upload to a hidden part file first. It renames the file only when all of it came, and it never replaces a file: a taken name gets a number, for example `photo (2).jpg`.
 
+### Night mode for quiet listening
+
+Nightjar can turn on night mode for its own stream.
+Night mode makes quiet sounds (such as speech) louder and loud sounds (such as explosions) quieter.
+It changes only the stream of the device that turns it on.
+Other devices and the PC are not affected.
+
 ### Share folders with clients
 
 #### How to

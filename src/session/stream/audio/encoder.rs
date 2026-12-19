@@ -13,7 +13,32 @@ use crate::session::stream::StartWaiter;
 use crate::session::stream::cipher::{Aead, AeadCache, TAG_SIZE, stream_nonce};
 
 use crate::session::stream::audio::OpusStreamConfig;
+use crate::session::stream::audio::night::NightMode;
 use crate::session::stream::audio::party::Listener;
+
+/// What a client's sound gets before it is encoded: its mix of the party, and night mode.
+pub(crate) struct ClientMix {
+	pub party: Option<Listener>,
+	/// Night mode is on for this client.
+	pub night: Arc<AtomicBool>,
+}
+
+/// A client's mix, with the stream's channels.
+struct Processing {
+	party: Option<Listener>,
+	night: NightMode,
+	channels: usize,
+}
+
+impl Processing {
+	fn apply(&mut self, buf: &mut [f32]) {
+		// The party's voices and this client's mix of them.
+		if let Some(listener) = &self.party {
+			listener.mix(buf, self.channels);
+		}
+		self.night.process(buf, self.channels);
+	}
+}
 use crate::session::stream::audio::pcm::{AudioCodec, PcmPacketizer};
 use crate::session::stream::audio::pulse_server::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
 
@@ -110,7 +135,7 @@ impl PayloadSource {
 		frame_rx: &crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: &crossbeam_channel::Sender<AudioFrame>,
 		out: &mut [u8],
-		party: Option<&(Listener, usize)>,
+		processing: &mut Processing,
 	) -> Option<usize> {
 		loop {
 			if let Self::Pcm(packetizer) = self
@@ -125,10 +150,7 @@ impl PayloadSource {
 					return None;
 				},
 			};
-			// The party's voices and this client's mix of them.
-			if let Some((listener, channels)) = party {
-				listener.mix(&mut frame.buf, *channels);
-			}
+			processing.apply(&mut frame.buf);
 			let encoded = match self {
 				Self::Opus(encoder) => match encoder.encode_float(&frame.buf, out) {
 					Ok(encoded_size) => Some(encoded_size),
@@ -174,10 +196,14 @@ impl AudioEncoder {
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
-		party: Option<Listener>,
+		mix: ClientMix,
 	) -> Result<(), ()> {
 		tracing::debug!("Starting audio encoder.");
-		let party = party.map(|listener| (listener, stream_config.channels as usize));
+		let processing = Processing {
+			party: mix.party,
+			night: NightMode::new(mix.night),
+			channels: stream_config.channels as usize,
+		};
 		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
 			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
 		let rtp_clock = AudioRtpClock::for_codec(codec, packet_duration_ms, stream_config.channels);
@@ -200,7 +226,7 @@ impl AudioEncoder {
 				packet_tx,
 				stop,
 				start,
-				party,
+				processing,
 			);
 		}
 		tracing::debug!(
@@ -240,7 +266,7 @@ impl AudioEncoder {
 			packet_tx,
 			stop,
 			start,
-			party,
+			processing,
 		)
 	}
 
@@ -257,9 +283,9 @@ impl AudioEncoder {
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
-		party: Option<(Listener, usize)>,
+		processing: Processing,
 	) -> Result<(), ()> {
-		let inner = AudioEncoderInner { party };
+		let inner = AudioEncoderInner { processing };
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
 			.spawn(move || {
@@ -307,14 +333,14 @@ fn seal_audio(aead: &Aead, key_id: u32, header: &[u8; 12], opus: &[u8]) -> Optio
 }
 
 struct AudioEncoderInner {
-	/// The party to mix in, and the stream's channels.
-	party: Option<(Listener, usize)>,
+	/// The client's mix.
+	processing: Processing,
 }
 
 impl AudioEncoderInner {
 	#[allow(clippy::too_many_arguments)]
 	fn run(
-		self,
+		mut self,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		mut rtp_clock: AudioRtpClock,
@@ -397,7 +423,7 @@ impl AudioEncoderInner {
 				&frame_rx,
 				&frame_recycle_tx,
 				&mut encoded_audio[..limit],
-				self.party.as_ref(),
+				&mut self.processing,
 			) else {
 				break;
 			};
@@ -637,7 +663,12 @@ mod tests {
 		drop(frame_tx);
 		let mut out = [0u8; 1400];
 		let mut sizes = Vec::new();
-		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out, None) {
+		let mut processing = Processing {
+			party: None,
+			night: NightMode::new(Arc::new(AtomicBool::new(false))),
+			channels: 2,
+		};
+		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out, &mut processing) {
 			assert!(
 				out[..size]
 					.as_chunks::<2>()

@@ -69,6 +69,7 @@ mod encoder;
 mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
+mod night;
 pub(crate) mod party;
 pub(crate) mod pcm;
 mod pulse_server;
@@ -453,6 +454,8 @@ pub(crate) struct AudioStream {
 	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
 	microphone_socket: Option<UdpSocket>,
 	party_audio: bool,
+	/// The owner's stream starts with night mode on (`audioNightMode`).
+	pub night_mode: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -506,6 +509,7 @@ impl AudioStream {
 			microphone: config.microphone,
 			microphone_socket,
 			party_audio: config.party_audio,
+			night_mode: false,
 			stop,
 		})
 	}
@@ -575,7 +579,11 @@ impl AudioStream {
 			},
 			_ => None,
 		};
+		// Night mode: the owner's switch, from its launch.
+		let nights = NightSwitches::default();
+		let owner_night = nights.add(party::OWNER_SLOT, self.night_mode);
 		let port = AudioPort {
+			nights,
 			socket: socket.clone(),
 			routes,
 			tee: AudioTee::default(),
@@ -625,10 +633,13 @@ impl AudioStream {
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
-			party.map(|party| party::Listener {
-				party,
-				slot: party::OWNER_SLOT,
-			}),
+			encoder::ClientMix {
+				party: party.map(|party| party::Listener {
+					party,
+					slot: party::OWNER_SLOT,
+				}),
+				night: owner_night,
+			},
 		)?;
 
 		Ok((start, handle, port))
@@ -649,6 +660,30 @@ pub(crate) struct AudioPort {
 	party: Option<party::Party>,
 	/// The owner is a member of the party while the session runs.
 	_owner_membership: Option<Arc<party::Membership>>,
+	/// Each stream's night mode, by its party slot.
+	nights: NightSwitches,
+}
+
+/// The night mode switches of a session's streams, by their party slot (the owner's is
+/// [`party::OWNER_SLOT`]).
+#[derive(Clone, Default)]
+pub(crate) struct NightSwitches(Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<AtomicBool>>>>);
+
+impl NightSwitches {
+	fn add(&self, slot: u32, on: bool) -> Arc<AtomicBool> {
+		let switch = Arc::new(AtomicBool::new(on));
+		self.0.lock().unwrap().insert(slot, switch.clone());
+		switch
+	}
+
+	fn remove(&self, slot: u32) {
+		self.0.lock().unwrap().remove(&slot);
+	}
+
+	/// The switch of the stream in `slot`, while it streams.
+	pub fn get(&self, slot: u32) -> Option<Arc<AtomicBool>> {
+		self.0.lock().unwrap().get(&slot).cloned()
+	}
 }
 
 impl AudioPort {
@@ -674,6 +709,11 @@ impl AudioPort {
 			removed.remove(id);
 		});
 		Some(id)
+	}
+
+	/// The streams' night mode switches.
+	pub fn nights(&self) -> NightSwitches {
+		self.nights.clone()
 	}
 
 	/// The party, while `party_audio` is on.
@@ -729,6 +769,12 @@ impl AudioPort {
 			None,
 		);
 		let (frame_rx, frame_recycle_tx) = self.tee.add();
+		let night = self.nights.add(slot, false);
+		let (nights, ended) = (self.nights.clone(), stop.clone());
+		tokio::spawn(async move {
+			ended.wait_shutdown_triggered().await;
+			nights.remove(slot);
+		});
 		AudioEncoder::spawn(
 			SINK_SAMPLE_RATE,
 			owner.packet_duration_ms,
@@ -742,7 +788,10 @@ impl AudioPort {
 			packet_tx,
 			stop,
 			start.waiter(),
-			self.party.clone().map(|party| party::Listener { party, slot }),
+			encoder::ClientMix {
+				party: self.party.clone().map(|party| party::Listener { party, slot }),
+				night,
+			},
 		)?;
 		Ok(start)
 	}
