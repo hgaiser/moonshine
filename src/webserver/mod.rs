@@ -52,6 +52,7 @@ pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
 /// The body of an answer: whole, or the bandwidth probe's stream.
 type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<bandwidth_probe::Probe, files::FileBody>>;
 mod clipboard;
+mod doctor;
 pub mod files;
 mod folders;
 mod hub;
@@ -128,6 +129,8 @@ pub struct Webserver {
 	audio_revision: Arc<std::sync::atomic::AtomicU64>,
 	/// Hub Sync's profiles and cover digests.
 	hub: Arc<hub::Hub>,
+	/// Stream Doctor 2.0: the owner's frame timings and step-down.
+	doctor: Arc<doctor::Doctor>,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -163,6 +166,7 @@ impl Webserver {
 		files: files::FilesConfig,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
+		let doctor = doctor::Doctor::spawn(&session_manager);
 		let server = Self {
 			name,
 			rtsp_port,
@@ -180,6 +184,7 @@ impl Webserver {
 			files: Arc::new(files::FileTransfer::new(files)),
 			audio_revision: Default::default(),
 			hub: Arc::new(hub::Hub::new()),
+			doctor,
 			shutdown: shutdown.clone(),
 		};
 

@@ -1235,6 +1235,25 @@ impl SessionManager {
 		active.nights().get(slot)
 	}
 
+	/// How device `caller` streams the running game: `Some(true)` as its owner, `Some(false)` as a
+	/// guest, `None` not at all.
+	pub(crate) async fn stream_role(&self, caller: &str) -> Option<bool> {
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return None;
+		};
+		if guard.session_client.as_deref() == Some(caller) {
+			Some(true)
+		} else {
+			active.guest_of(caller).map(|_| false)
+		}
+	}
+
+	/// The video FEC share of the streams, in percent.
+	pub(crate) async fn fec_percentage(&self) -> u8 {
+		self.inner.lock().await.video_config.fec_percentage
+	}
+
 	/// Whether the setting of Quick Suspend is on.
 	pub(crate) async fn quick_suspend_on(&self) -> bool {
 		self.inner.lock().await.control_config.quick_suspend
