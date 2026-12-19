@@ -808,8 +808,10 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
-		// The running stream's bitrate (0 without one), for a client that changes it with /bitrate.
-		let (current_kbps, initial_kbps) = match self.session_manager.http_bitrate(None, false).await {
+		// The running stream's bitrate (0 without one), for a client that changes it with /bitrate:
+		// the caller's own when it streams as a guest, else the owner's.
+		let caller = peer_cert_fingerprint.as_deref().filter(|_| paired == "1");
+		let (current_kbps, initial_kbps) = match self.session_manager.http_bitrate(caller, false).await {
 			Some(bitrate) => bitrate.kbps(),
 			None => (0, 0),
 		};

@@ -33,6 +33,7 @@ pub(crate) mod cursor;
 pub(crate) mod display_caps;
 pub(crate) mod extension;
 mod feedback;
+mod guest_rate;
 pub(crate) mod guests;
 pub(crate) mod input;
 pub(crate) mod keyboard_layout;
@@ -614,6 +615,9 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			return GuestEvent::Started;
 		},
 		ControlMessage::InputData(event) => return GuestEvent::Input(event.to_vec()),
+		ControlMessage::Extension { kind, body } => {
+			guest.rate.handle(kind, body);
+		},
 		_ => {},
 	}
 	GuestEvent::Other
@@ -930,6 +934,7 @@ async fn run_control_loop(
 
 		// The guests' feedback goes to each guest, with its keys.
 		for (peer_id, guest) in guests.iter_mut() {
+			guest.rate.poll_http();
 			while let Ok(command) = guest.feedback_rx.try_recv() {
 				let key = guest.link.keys_rx.borrow().clone();
 				send_to_peer(
