@@ -159,7 +159,7 @@ enum SessionState {
 	/// Compositor and app launched; waiting for RTSP PLAY.
 	Launched(LaunchedSession),
 	/// Streams active.
-	Active(ActiveSession),
+	Active(Box<ActiveSession>),
 }
 
 impl SessionState {

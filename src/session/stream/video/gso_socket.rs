@@ -106,6 +106,11 @@ impl UdpGsoSocket {
 		}
 	}
 
+	/// Send one small datagram to `addr` now, or not at all when the socket's buffer is full.
+	pub fn try_send_to(&self, data: &[u8], addr: std::net::SocketAddr) {
+		let _ = self.socket.try_send_to(data, addr);
+	}
+
 	/// Receive a datagram (e.g. the client's `PING`).
 	pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
 		self.socket.recv_from(buf).await

@@ -20,6 +20,7 @@ mod frame_hub;
 mod gf16;
 mod gso_socket;
 pub(crate) mod http_bitrate;
+pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
 mod packetizer;
 mod pipeline;
@@ -517,6 +518,10 @@ pub struct VideoStreamContext {
 	/// Whether the client asked for GF(2^16) video FEC (`x-rl-video[0].fecGf16:1`).
 	pub fec_gf16: bool,
 
+	/// The idle gap after which the video socket sends a keep-awake datagram, when the client
+	/// asked for it (`x-rl-video[0].wifiKeepAwake`).
+	pub wifi_keep_awake: Option<std::time::Duration>,
+
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,
 
@@ -946,6 +951,7 @@ impl VideoPort {
 			sink_rx.clone(),
 			send_log.clone(),
 			context.encrypt_video,
+			context.wifi_keep_awake,
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1026,6 +1032,7 @@ fn spawn_handle_video_packets(
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
 	encrypted: bool,
+	keep_awake: Option<std::time::Duration>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1044,8 +1051,24 @@ fn spawn_handle_video_packets(
 		let _delay_stop = stop_session_manager.delay_shutdown_token();
 
 		let mut sink_open = true;
+		// When the last datagram went to the client, for the keep-awake datagrams.
+		let mut last_send = tokio::time::Instant::now();
+		if let Some(gap) = keep_awake {
+			tracing::info!(
+				"Filling video gaps of {} ms with keep-awake datagrams.",
+				gap.as_millis()
+			);
+		}
 		while !stop_session_manager.is_shutdown_triggered() {
+			let fill =
+				keep_awake.filter(|_| client_address.is_some() && matches!(*sink.borrow(), VideoSink::GameStream));
 			tokio::select! {
+				_ = tokio::time::sleep_until(last_send + fill.unwrap_or_default()), if fill.is_some() => {
+					if let Some(addr) = client_address {
+						socket.try_send_to(&keep_awake::DATAGRAM, addr);
+					}
+					last_send = tokio::time::Instant::now();
+				},
 				changed = sink.changed(), if sink_open => {
 					if changed.is_err() {
 						sink_open = false;
@@ -1104,10 +1127,11 @@ fn spawn_handle_video_packets(
 
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown.
-								match stop_session_manager
+								let sent = stop_session_manager
 									.wrap_cancel(socket.send_batch(&shards, addr))
-									.await
-								{
+									.await;
+								last_send = tokio::time::Instant::now();
+								match sent {
 									Ok(failed_chunks) => {
 										if failed_chunks > 0
 											&& last_send_warn
@@ -1178,6 +1202,7 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
+			None,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1207,6 +1232,7 @@ mod tests {
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			false,
+			None,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

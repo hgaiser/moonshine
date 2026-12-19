@@ -488,6 +488,9 @@ impl RtspServer {
 		if fec_gf16 {
 			tracing::info!("Client asks for GF(2^16) video FEC.");
 		}
+		let wifi_keep_awake = crate::session::stream::video::keep_awake::interval(
+			get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].wifiKeepAwake").unwrap_or(0),
+		);
 
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
@@ -576,6 +579,7 @@ impl RtspServer {
 			pyrowave_records,
 			capture_timing,
 			fec_gf16,
+			wifi_keep_awake,
 			chroma_sampling_type,
 			max_reference_frames,
 			full_range,
