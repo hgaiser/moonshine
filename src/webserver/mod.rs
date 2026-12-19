@@ -54,6 +54,7 @@ type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<ban
 mod clipboard;
 pub mod files;
 mod folders;
+mod hub;
 mod native;
 mod pairing;
 mod pake;
@@ -125,6 +126,8 @@ pub struct Webserver {
 	files: Arc<files::FileTransfer>,
 	/// Counts the changes of the streams' audio settings (`GET /audio`).
 	audio_revision: Arc<std::sync::atomic::AtomicU64>,
+	/// Hub Sync's profiles and cover digests.
+	hub: Arc<hub::Hub>,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -176,6 +179,7 @@ impl Webserver {
 			hardware_metrics: Arc::default(),
 			files: Arc::new(files::FileTransfer::new(files)),
 			audio_revision: Default::default(),
+			hub: Arc::new(hub::Hub::new()),
 			shutdown: shutdown.clone(),
 		};
 
