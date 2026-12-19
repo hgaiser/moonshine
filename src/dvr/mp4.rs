@@ -5,8 +5,17 @@
 //! is written when it finishes. The codec's configuration comes from the first keyframe: H.264
 //! and HEVC keep their parameter sets in the samples too (`avc3` and `hev1`), as the encoder
 //! repeats them at every keyframe.
+//!
+//! A writer may keep a journal ([`Writer::journal_header`], [`Writer::take_journal`]): what the
+//! index needs of each sample, as it is written. A file whose writer stopped before its index
+//! (the host stopped unexpectedly) gets its index back from the journal ([`recover`]).
 
 use std::io::{self, Seek, SeekFrom, Write};
+
+/// The journal's first bytes.
+const JOURNAL_MAGIC: &[u8; 8] = b"MSDVRJ1\0";
+/// A journal record: the kind, the size, the duration and the delay.
+const RECORD_BYTES: usize = 13;
 
 /// The video's codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +69,8 @@ pub struct Writer<W: Write + Seek> {
 	config: Vec<u8>,
 	video: Track,
 	audio: Option<(OpusLayout, Track)>,
+	/// The journal's records not taken yet, when the writer keeps one.
+	journal: Option<Vec<u8>>,
 }
 
 impl<W: Write + Seek> Writer<W> {
@@ -106,7 +117,52 @@ impl<W: Write + Seek> Writer<W> {
 			config,
 			video: Track::default(),
 			audio: audio.map(|layout| (layout, Track::default())),
+			journal: None,
 		})
+	}
+
+	/// Keep a journal from now on: its header, which the records taken later follow.
+	pub fn journal_header(&mut self) -> Vec<u8> {
+		self.journal = Some(Vec::new());
+		let mut out = JOURNAL_MAGIC.to_vec();
+		out.push(match self.codec {
+			Codec::H264 => 0,
+			Codec::Hevc => 1,
+			Codec::Av1 => 2,
+		});
+		out.extend_from_slice(&self.width.to_le_bytes());
+		out.extend_from_slice(&self.height.to_le_bytes());
+		out.extend_from_slice(&self.mdat_start.to_le_bytes());
+		out.extend_from_slice(&(self.config.len() as u32).to_le_bytes());
+		out.extend_from_slice(&self.config);
+		match &self.audio {
+			Some((layout, _)) => {
+				out.extend_from_slice(&[1, layout.channels, layout.streams, layout.coupled_streams]);
+				out.push(layout.mapping.len() as u8);
+				out.extend_from_slice(&layout.mapping);
+			},
+			None => out.push(0),
+		}
+		out
+	}
+
+	/// The journal's records since the last call.
+	pub fn take_journal(&mut self) -> Vec<u8> {
+		self.journal.as_mut().map(std::mem::take).unwrap_or_default()
+	}
+
+	fn note(&mut self, kind: u8, size: u32, duration: u32, delay: u32) {
+		if let Some(journal) = &mut self.journal {
+			journal.push(kind);
+			journal.extend_from_slice(&size.to_le_bytes());
+			journal.extend_from_slice(&duration.to_le_bytes());
+			journal.extend_from_slice(&delay.to_le_bytes());
+		}
+	}
+
+	/// Write what is buffered to the file.
+	pub fn flush(&mut self) -> io::Result<()> {
+		self.out.flush()
 	}
 
 	/// Add a video sample (`duration` in [`VIDEO_TIMESCALE`] ticks), as the encoder wrote it.
@@ -123,6 +179,7 @@ impl<W: Write + Seek> Writer<W> {
 		self.video.durations.push(duration.max(1));
 		self.out.write_all(&sample)?;
 		self.position += sample.len() as u64;
+		self.note(u8::from(keyframe), sample.len() as u32, duration.max(1), 0);
 		Ok(())
 	}
 
@@ -132,7 +189,8 @@ impl<W: Write + Seek> Writer<W> {
 		let Some((_, track)) = &mut self.audio else {
 			return Ok(());
 		};
-		if track.sizes.is_empty() {
+		let first = track.sizes.is_empty();
+		if first {
 			track.delay = delay;
 		}
 		track.offsets.push(self.position);
@@ -140,6 +198,12 @@ impl<W: Write + Seek> Writer<W> {
 		track.durations.push(duration.max(1));
 		self.out.write_all(packet)?;
 		self.position += packet.len() as u64;
+		let delay = if first {
+			u32::try_from(delay).unwrap_or(u32::MAX)
+		} else {
+			0
+		};
+		self.note(2, packet.len() as u32, duration.max(1), delay);
 		Ok(())
 	}
 
@@ -223,6 +287,113 @@ impl<W: Write + Seek> Writer<W> {
 			duration,
 			&minf,
 		)
+	}
+}
+
+/// Finish `file`, whose writer kept `journal` but stopped before the index: the samples the
+/// journal names that are whole in the file get an index, and what follows them is cut off.
+/// Its size and its video's length in [`VIDEO_TIMESCALE`] ticks; an error for a journal that
+/// cannot be read or names no whole video sample.
+pub fn recover(file: std::fs::File, journal: &[u8]) -> io::Result<(u64, u64)> {
+	let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+	let mut reader = Reader(journal);
+	if reader.take(8) != Some(&JOURNAL_MAGIC[..]) {
+		return Err(invalid("not a DVR journal"));
+	}
+	let codec = match reader.byte() {
+		Some(0) => Codec::H264,
+		Some(1) => Codec::Hevc,
+		Some(2) => Codec::Av1,
+		_ => return Err(invalid("unknown codec")),
+	};
+	let header = (|| {
+		let width = reader.u32()?;
+		let height = reader.u32()?;
+		let mdat_start = u64::from_le_bytes(reader.take(8)?.try_into().ok()?);
+		let config_len = reader.u32()? as usize;
+		let config = reader.take(config_len)?.to_vec();
+		let audio = match reader.byte()? {
+			0 => None,
+			_ => {
+				let (channels, streams, coupled_streams) = (reader.byte()?, reader.byte()?, reader.byte()?);
+				let mapping_len = usize::from(reader.byte()?);
+				Some(OpusLayout {
+					channels,
+					streams,
+					coupled_streams,
+					mapping: reader.take(mapping_len)?.to_vec(),
+				})
+			},
+		};
+		Some((width, height, mdat_start, config, audio))
+	})();
+	let (width, height, mdat_start, config, audio) = header.ok_or_else(|| invalid("short journal header"))?;
+	let length = file.metadata()?.len();
+	let mut writer = Writer {
+		out: io::BufWriter::new(file.try_clone()?),
+		mdat_start,
+		position: mdat_start + 16,
+		codec,
+		width,
+		height,
+		config,
+		video: Track::default(),
+		audio: audio.map(|layout| (layout, Track::default())),
+		journal: None,
+	};
+	let (records, _) = reader.0.as_chunks::<RECORD_BYTES>();
+	for record in records {
+		let size = u32::from_le_bytes(record[1..5].try_into().expect("4 bytes"));
+		let duration = u32::from_le_bytes(record[5..9].try_into().expect("4 bytes"));
+		let delay = u32::from_le_bytes(record[9..13].try_into().expect("4 bytes"));
+		if writer.position + u64::from(size) > length {
+			break;
+		}
+		let track = match record[0] {
+			0 | 1 => &mut writer.video,
+			_ => match &mut writer.audio {
+				Some((_, track)) => track,
+				None => break,
+			},
+		};
+		if record[0] == 1 {
+			track.sync.push(track.sizes.len() as u32 + 1);
+		}
+		if record[0] == 2 && track.sizes.is_empty() {
+			track.delay = u64::from(delay);
+		}
+		track.offsets.push(writer.position);
+		track.sizes.push(size);
+		track.durations.push(duration);
+		writer.position += u64::from(size);
+	}
+	if writer.video.sizes.is_empty() {
+		return Err(invalid("no whole video sample"));
+	}
+	file.set_len(writer.position)?;
+	writer.out.seek(SeekFrom::Start(writer.position))?;
+	let duration = writer.video.duration();
+	let size = writer.finish()?;
+	Ok((size, duration))
+}
+
+/// Reads a journal from its start.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+	fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+		let (head, rest) = self.0.split_at_checked(count)?;
+		self.0 = rest;
+		Some(head)
+	}
+
+	fn byte(&mut self) -> Option<u8> {
+		self.take(1).map(|bytes| bytes[0])
+	}
+
+	fn u32(&mut self) -> Option<u32> {
+		self.take(4)
+			.map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
 	}
 }
 
@@ -927,5 +1098,52 @@ mod tests {
 		] {
 			assert!(find(name), "{}", String::from_utf8_lossy(name));
 		}
+	}
+
+	#[test]
+	fn a_file_without_its_index_is_recovered_from_its_journal() {
+		let folder = tempfile::tempdir().unwrap();
+		let path = folder.path().join("rec.mp4");
+		let layout = OpusLayout {
+			channels: 2,
+			streams: 1,
+			coupled_streams: 1,
+			mapping: vec![0, 1],
+		};
+		let file = std::fs::File::create(&path).unwrap();
+		let mut writer = Writer::new(io::BufWriter::new(file), Codec::H264, 1280, 720, H264_KEY, Some(layout)).unwrap();
+		let mut journal = writer.journal_header();
+		writer.video(H264_KEY, true, 1500).unwrap();
+		writer.audio(&[0xFC, 1, 2], 480, 960).unwrap();
+		writer.video(&[0, 0, 1, 0x41, 0x9A], false, 1500).unwrap();
+		journal.extend(writer.take_journal());
+		writer.flush().unwrap();
+		// The host stops: the last sample is half written, and there is no index.
+		drop(writer);
+		let whole = std::fs::metadata(&path).unwrap().len();
+		{
+			use std::io::Write as _;
+			let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+			file.write_all(&[0, 0, 0, 9, 0x41]).unwrap();
+		}
+		journal.extend([0u8, 9, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0]);
+
+		let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+		let (size, duration) = recover(file, &journal).unwrap();
+		let data = std::fs::read(&path).unwrap();
+		assert_eq!(size, data.len() as u64);
+		assert_eq!(duration, 3000);
+		assert!(size > whole);
+		// The cut sample is gone; the index follows the whole ones.
+		assert_eq!(&data[whole as usize + 4..whole as usize + 8], b"moov");
+		let mdat_size = u64::from_be_bytes(data[40..48].try_into().unwrap());
+		assert_eq!(mdat_size, whole - 32);
+		let find = |name: &[u8]| data.windows(4).any(|window| window == name);
+		for name in [b"avcC", b"dOps", b"stss", b"elst"] {
+			assert!(find(name), "{}", String::from_utf8_lossy(name));
+		}
+		// A journal of another kind is refused.
+		let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+		assert!(recover(file, b"nonsense").is_err());
 	}
 }

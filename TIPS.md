@@ -340,6 +340,9 @@ The clips go to `Moonshine` in your video folder, as MP4 files.
 While the DVR is on, the encoder writes a keyframe every 2 seconds, so the stream uses a little more bitrate.
 Set `keyframe_seconds` to a larger value to use less bitrate. Then a clip can start up to that many seconds earlier than you asked for.
 
+If Moonshine stops during a recording (a crash or a power loss), it repairs the recording when it starts again.
+The recording then ends up to two seconds before the stop, and Nightjar shows it as recovered.
+
 ### Night mode for quiet listening
 
 Nightjar can turn on night mode for its own stream.

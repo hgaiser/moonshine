@@ -6,12 +6,17 @@
 //! where it was asked to. A clip writes the buffer's last seconds to a file; a recording writes
 //! the stream to a file as it runs, until it is stopped or the stream ends. Each file has a
 //! summary beside it (`<id>.json`), which the clip list reads.
+//!
+//! A recording also writes a journal (`<id>.journal`) of its samples, and its summary to be
+//! (`<id>.pending`); both go when it finishes. When the host stopped before (it crashed, or the
+//! computer lost power), the DVR finishes such a recording from its journal when it starts
+//! ([`recover_folder`]): the clip is `recovered`.
 
 pub mod message;
 pub mod mp4;
 
 use std::collections::VecDeque;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -322,6 +327,10 @@ pub struct Dvr {
 
 impl Dvr {
 	pub fn new(config: DvrConfig) -> Arc<Self> {
+		// Recordings a stopped host left are finished first: it takes a moment per file.
+		if let Some(folder) = config.folder().filter(|folder| folder.is_dir()) {
+			recover_folder(&folder);
+		}
 		Arc::new(Self {
 			config: RwLock::new(config),
 			tap: Mutex::default(),
@@ -653,9 +662,19 @@ fn writable(folder: &Path) -> bool {
 	std::fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
 }
 
+/// How often a recording's file and journal go to disk.
+const JOURNAL_FLUSH: Duration = Duration::from_secs(1);
+
+/// A recording's journal.
+struct Journal {
+	out: BufWriter<std::fs::File>,
+	flushed: Instant,
+}
+
 /// Writes samples to an MP4 file, as they come.
 struct ClipWriter {
 	writer: mp4::Writer<BufWriter<std::fs::File>>,
+	journal: Option<Journal>,
 	path: PathBuf,
 	first: Instant,
 	last: Option<VideoFrame>,
@@ -689,6 +708,7 @@ impl ClipWriter {
 		})?;
 		Ok(Self {
 			writer,
+			journal: None,
 			path,
 			first: first.at,
 			last: None,
@@ -698,11 +718,42 @@ impl ClipWriter {
 		})
 	}
 
+	/// Keep a journal at `path`, with the summary `pending` beside it.
+	fn keep_journal(&mut self, path: &Path, pending: &Clip) -> std::io::Result<()> {
+		let summary = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
+		std::fs::write(path.with_extension("pending"), summary)?;
+		let mut out = BufWriter::new(std::fs::File::create_new(path)?);
+		out.write_all(&self.writer.journal_header())?;
+		out.flush()?;
+		self.journal = Some(Journal {
+			out,
+			flushed: Instant::now(),
+		});
+		Ok(())
+	}
+
+	/// The journal's new records, and the file and journal to disk now and then.
+	fn journal(&mut self) -> std::io::Result<()> {
+		let records = self.writer.take_journal();
+		let Some(journal) = &mut self.journal else {
+			return Ok(());
+		};
+		journal.out.write_all(&records)?;
+		if journal.flushed.elapsed() >= JOURNAL_FLUSH {
+			journal.flushed = Instant::now();
+			// The file first: the journal may name samples the file lacks, never the other way.
+			self.writer.flush()?;
+			journal.out.flush()?;
+		}
+		Ok(())
+	}
+
 	fn video(&mut self, frame: VideoFrame) -> std::io::Result<()> {
 		if let Some(last) = self.last.take() {
 			let ticks = frame.at.saturating_duration_since(last.at).as_micros() as u64 * 9 / 100;
 			self.writer
 				.video(&last.data, last.key, ticks.clamp(1, u64::from(u32::MAX)) as u32)?;
+			self.journal()?;
 		}
 		self.last = Some(frame);
 		Ok(())
@@ -718,7 +769,8 @@ impl ClipWriter {
 			self.audio_started = true;
 			packet.at.saturating_duration_since(self.first).as_micros() as u64 * 48 / 1000
 		};
-		self.writer.audio(&packet.data, self.audio_ticks, delay)
+		self.writer.audio(&packet.data, self.audio_ticks, delay)?;
+		self.journal()
 	}
 
 	/// Finish the file: its size and length.
@@ -741,7 +793,14 @@ fn summarize(
 	size: u64,
 	duration_ms: u64,
 ) -> Result<Clip, Reason> {
-	let clip = Clip {
+	let clip = summary(id, kind, facts, size, duration_ms);
+	let data = serde_json::to_vec_pretty(&clip).map_err(|_| Reason::IoError)?;
+	std::fs::write(folder.join(format!("{id}.json")), data).map_err(|e| Reason::of(&e))?;
+	Ok(clip)
+}
+
+fn summary(id: &str, kind: &str, facts: &StreamFacts, size: u64, duration_ms: u64) -> Clip {
+	Clip {
 		id: id.to_string(),
 		app_title: facts.app_title.clone(),
 		created_unix_ms: unix_ms(),
@@ -760,10 +819,56 @@ fn summarize(
 		size_bytes: size,
 		kind: kind.to_string(),
 		recovered: false,
-	};
-	let data = serde_json::to_vec_pretty(&clip).map_err(|_| Reason::IoError)?;
-	std::fs::write(folder.join(format!("{id}.json")), data).map_err(|e| Reason::of(&e))?;
-	Ok(clip)
+	}
+}
+
+/// Finish the recordings in `folder` that a stopped host left without their index, from their
+/// journals: the clips recovered.
+pub fn recover_folder(folder: &Path) -> Vec<Clip> {
+	let journals: Vec<PathBuf> = std::fs::read_dir(folder)
+		.into_iter()
+		.flatten()
+		.filter_map(Result::ok)
+		.map(|entry| entry.path())
+		.filter(|path| path.extension().is_some_and(|extension| extension == "journal"))
+		.collect();
+	let mut recovered = Vec::new();
+	for journal in journals {
+		let (pending, video) = (journal.with_extension("pending"), journal.with_extension("mp4"));
+		let result = (|| -> Result<Clip, String> {
+			let mut clip: Clip = serde_json::from_slice(&std::fs::read(&pending).map_err(|e| e.to_string())?)
+				.map_err(|e| e.to_string())?;
+			let records = std::fs::read(&journal).map_err(|e| e.to_string())?;
+			let file = std::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.open(&video)
+				.map_err(|e| e.to_string())?;
+			let (size, ticks) = mp4::recover(file, &records).map_err(|e| e.to_string())?;
+			clip.size_bytes = size;
+			clip.duration_ms = ticks * 1000 / u64::from(mp4::VIDEO_TIMESCALE);
+			clip.recovered = true;
+			let data = serde_json::to_vec_pretty(&clip).map_err(|e| e.to_string())?;
+			std::fs::write(journal.with_extension("json"), data).map_err(|e| e.to_string())?;
+			Ok(clip)
+		})();
+		match result {
+			Ok(clip) => {
+				tracing::info!("Recovered the recording {} ({} ms).", clip.id, clip.duration_ms);
+				recovered.push(clip);
+			},
+			Err(e) => {
+				tracing::warn!("Could not recover the recording {}: {e}", journal.display());
+				// A file with nothing to keep goes too.
+				if !journal.with_extension("json").exists() {
+					let _ = std::fs::remove_file(&video);
+				}
+			},
+		}
+		let _ = std::fs::remove_file(&journal);
+		let _ = std::fs::remove_file(&pending);
+	}
+	recovered
 }
 
 fn write_clip(
@@ -817,7 +922,9 @@ fn record(
 	};
 	let mut writer = ClipWriter::new(folder, id, facts, audio_layout, &first)?;
 	let path = writer.path.clone();
+	let journal = folder.join(format!("{id}.journal"));
 	let written = (|| {
+		writer.keep_journal(&journal, &summary(id, "manual", facts, 0, 0))?;
 		writer.video(first)?;
 		for sample in samples {
 			match sample {
@@ -827,13 +934,16 @@ fn record(
 		}
 		writer.finish()
 	})();
-	match written {
+	let result = match written {
 		Ok((size, duration_ms, _)) => summarize(folder, id, "manual", facts, size, duration_ms),
 		Err(e) => {
 			let _ = std::fs::remove_file(&path);
 			Err(Reason::of(&e))
 		},
-	}
+	};
+	let _ = std::fs::remove_file(&journal);
+	let _ = std::fs::remove_file(journal.with_extension("pending"));
+	result
 }
 
 #[cfg(test)]
@@ -936,6 +1046,49 @@ mod tests {
 		assert_eq!(dvr.clips().len(), 1);
 		dvr.untap();
 		assert_eq!(dvr.status().reason, Reason::NotStreaming);
+	}
+
+	#[test]
+	fn a_recording_the_host_left_is_recovered() {
+		let folder = tempfile::tempdir().unwrap();
+		let start = Instant::now();
+		let frame = |n: u64| VideoFrame {
+			at: start + Duration::from_millis(n * 1000 / 60),
+			key: n.is_multiple_of(60),
+			data: Arc::from(if n.is_multiple_of(60) { KEY } else { DELTA }),
+		};
+		let id = "rec-1234567890";
+		let mut writer = ClipWriter::new(folder.path(), id, &facts(), None, &frame(0)).unwrap();
+		let journal = folder.path().join(format!("{id}.journal"));
+		writer
+			.keep_journal(&journal, &summary(id, "manual", &facts(), 0, 0))
+			.unwrap();
+		for n in 0..90 {
+			writer.video(frame(n)).unwrap();
+		}
+		// The host stops without the index; what was buffered reaches the disk.
+		drop(writer);
+		assert!(journal.exists());
+		let recovered = recover_folder(folder.path());
+		assert_eq!(recovered.len(), 1);
+		assert!(recovered[0].recovered);
+		assert_eq!(recovered[0].kind, "manual");
+		// 89 whole frames: the last waited for the next one's time.
+		assert!(
+			(1450..=1490).contains(&recovered[0].duration_ms),
+			"{}",
+			recovered[0].duration_ms
+		);
+		assert!(!journal.exists());
+		assert!(!folder.path().join(format!("{id}.pending")).exists());
+		let clips = dvr(folder.path()).clips();
+		assert_eq!(clips, recovered);
+		let size = std::fs::metadata(folder.path().join(format!("{id}.mp4")))
+			.unwrap()
+			.len();
+		assert_eq!(size, clips[0].size_bytes);
+		// A finished recording leaves no journal.
+		assert!(recover_folder(folder.path()).is_empty());
 	}
 
 	#[test]
