@@ -362,6 +362,7 @@ impl LaunchedSession {
 		let audio_layout = audio_ctx.audio_config.stream_config.clone();
 		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
 		let started_with = (video_ctx.clone(), audio_ctx.clone());
+		let dvr = video_ctx.dvr.as_ref().and_then(|tap| tap.dvr());
 
 		// Start video stream — gated, returns VideoStreamHandle.
 		let (video_handle, video_port) = video_stream
@@ -412,6 +413,7 @@ impl LaunchedSession {
 					party,
 					owner_takes_state: context.extensions.party_audio,
 				}),
+			dvr,
 		);
 
 		let sleep_inhibitor = if inhibit_sleep {

@@ -492,6 +492,7 @@ impl ControlStream {
 		guest_links: GuestLinks,
 		quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
 		party: Option<PartyLink>,
+		dvr: Option<Arc<crate::dvr::Dvr>>,
 	) {
 		let Self {
 			stop: stop_session_manager,
@@ -519,6 +520,7 @@ impl ControlStream {
 				commands,
 				quick_suspend,
 				party,
+				dvr,
 			)
 			.await;
 		});
@@ -791,7 +793,10 @@ async fn run_control_loop(
 	commands: Vec<crate::server_commands::ServerCommand>,
 	quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
 	party: Option<PartyLink>,
+	dvr: Option<Arc<crate::dvr::Dvr>>,
 ) {
+	// Stream DVR: its state goes to the client when it changes.
+	let mut dvr_changes = dvr.as_ref().map(|dvr| dvr.subscribe());
 	// Couch Party Audio: the state goes to the clients that take it, when it changes.
 	let mut party_changes = party.as_ref().map(|link| link.party.changes());
 	// Pauses of the game another device caused, for this device.
@@ -986,6 +991,17 @@ async fn run_control_loop(
 			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
 				kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
 				body,
+			});
+		}
+
+		// A change of the DVR (a clip or recording from here or from the native API).
+		if let (Some(dvr), Some(changes)) = (dvr.as_ref(), dvr_changes.as_mut())
+			&& changes.has_changed().unwrap_or(false)
+		{
+			changes.borrow_and_update();
+			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
+				kind: crate::dvr::message::MESSAGE,
+				body: crate::dvr::message::state(0, &dvr.status()),
 			});
 		}
 
@@ -1233,6 +1249,37 @@ async fn run_control_loop(
 						body,
 					} if context.capture_timing => {
 						clock_reply = capture_timing::clock_reply(body, std::time::Instant::now());
+					},
+					ControlMessage::Extension {
+						kind: crate::dvr::message::MESSAGE,
+						body,
+					} if dvr.is_some() => {
+						use crate::dvr::message::{self, Op, Request};
+						if let Some(request) = Request::parse(body) {
+							// A clip takes a while: its answer comes from its own task.
+							let dvr = dvr.clone().expect("checked");
+							let answers = feedback_tx.clone();
+							tokio::spawn(async move {
+								let body = match request.op {
+									Op::Query => message::state(request.id, &dvr.status()),
+									Op::StartRecord => match dvr.start_recording() {
+										Ok(()) => message::state(request.id, &dvr.status()),
+										Err(reason) => message::clip(request.id, &Err(reason)),
+									},
+									Op::SaveClip => {
+										let seconds = (request.seconds > 0).then_some(u32::from(request.seconds));
+										message::clip(request.id, &dvr.save_clip(seconds).await)
+									},
+									Op::StopRecord => message::clip(request.id, &dvr.stop_recording().await),
+								};
+								let _ = answers
+									.send(FeedbackCommand::Extension {
+										kind: message::MESSAGE,
+										body,
+									})
+									.await;
+							});
+						}
 					},
 					ControlMessage::Extension {
 						kind: crate::session::quick_suspend::MESSAGE,

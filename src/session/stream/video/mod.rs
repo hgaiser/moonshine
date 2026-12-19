@@ -566,6 +566,9 @@ pub struct VideoStreamContext {
 	/// The client's measured display, which HDR apps were told to target; it gives the HDR
 	/// metadata of content that declares none.
 	pub display_luminance: Option<ferriscope::DisplayLuminance>,
+
+	/// The DVR's tap on the owner's stream, while the DVR is on.
+	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
 impl VideoStreamContext {

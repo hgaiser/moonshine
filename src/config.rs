@@ -71,6 +71,10 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "is_default_files")]
 	pub files: crate::webserver::files::FilesConfig,
 
+	/// Stream DVR: instant replay and recordings of the game's stream.
+	#[serde(default, skip_serializing_if = "is_default_dvr")]
+	pub dvr: crate::dvr::DvrConfig,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -152,6 +156,10 @@ impl Default for UiConfig {
 
 fn default_inhibit_sleep() -> bool {
 	true
+}
+
+fn is_default_dvr(dvr: &crate::dvr::DvrConfig) -> bool {
+	*dvr == crate::dvr::DvrConfig::default()
 }
 
 fn is_default_files(files: &crate::webserver::files::FilesConfig) -> bool {
@@ -279,6 +287,7 @@ impl Default for Config {
 			allow_sleep: true,
 			allow_restart_shutdown: true,
 			files: Default::default(),
+			dvr: Default::default(),
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

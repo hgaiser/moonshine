@@ -291,6 +291,7 @@ impl Moonshine {
 			gpu,
 			shutdown.clone(),
 		)?;
+		session_manager.set_dvr(moonshine::dvr::Dvr::new(config.dvr.clone()));
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
 		if let Some(path) = &config.stats.socket {
 			moonshine::stats_socket::spawn(path.clone(), &session_manager, shutdown.clone())?;

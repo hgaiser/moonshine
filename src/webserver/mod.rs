@@ -944,6 +944,11 @@ impl Webserver {
 				crate::session::stream::audio::party::VERSION
 			);
 		}
+		if let Some(dvr) = self.session_manager.dvr().await
+			&& dvr.config().enabled
+		{
+			response += &format!("<StreamDvrVersion>{}</StreamDvrVersion>", crate::dvr::message::VERSION);
+		}
 		if self.session_manager.quick_suspend_on().await {
 			response += &format!(
 				"<QuickSuspendVersion>{}</QuickSuspendVersion>",

@@ -6,6 +6,7 @@ pub mod clients;
 pub mod config;
 pub(crate) mod crypto;
 pub mod discovery;
+pub mod dvr;
 pub mod extensions;
 pub mod gpu;
 pub mod hardware_metrics;

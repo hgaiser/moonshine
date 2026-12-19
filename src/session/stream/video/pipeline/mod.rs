@@ -413,6 +413,8 @@ async fn run_packet_consumer(
 	let frame_interval_us = 1_000_000_000 / ctx.fps_millihz.max(1) as u128;
 	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
+	// When the DVR last asked for a keyframe.
+	let mut dvr_asked: Option<std::time::Instant> = None;
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
@@ -464,6 +466,15 @@ async fn run_packet_consumer(
 			// mode message does.
 			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
+		}
+
+		// The DVR keeps the frame as the encoder wrote it, and asks for keyframes to start clips on.
+		if let Some(tap) = &ctx.dvr
+			&& tap.video(frame_context.created_at, packet.key_frame, &packet.data)
+			&& dvr_asked.is_none_or(|asked| asked.elapsed() >= std::time::Duration::from_millis(500))
+		{
+			dvr_asked = Some(std::time::Instant::now());
+			let _ = idr_tx.send(());
 		}
 
 		// GPU hardware time and submit-to-bitstream-ready wall time come from

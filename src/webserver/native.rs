@@ -404,6 +404,14 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, "dvr") => self.native_dvr_status(permissions).await,
+			(Method::POST, "dvr/clip") => self.native_dvr_clip(request, fingerprint, permissions).await,
+			(Method::POST, "dvr/record") => self.native_dvr_record(request, fingerprint, permissions).await,
+			(Method::GET, "dvr/clips") => self.native_dvr_clips(&request, permissions).await,
+			(Method::DELETE, route) if route.starts_with("dvr/clips/") => {
+				let id = route["dvr/clips/".len()..].to_string();
+				self.native_dvr_delete(&id, permissions).await
+			},
 			(Method::GET, "stream/doctor") => self.native_doctor(None, fingerprint, permissions).await,
 			(Method::POST, "stream/doctor/apply") => self.native_doctor(Some(request), fingerprint, permissions).await,
 			(Method::GET, "hub/snapshot") => self.native_hub_snapshot(&request, fingerprint, permissions).await,
@@ -505,6 +513,12 @@ impl Webserver {
 		if self.session_manager.quick_suspend_on().await {
 			features.push("session.quick_suspend");
 		}
+		// Stream DVR: while its setting is on.
+		if let Some(dvr) = self.session_manager.dvr().await
+			&& dvr.config().enabled
+		{
+			features.push("stream.dvr");
+		}
 		// Approve new devices: while pairing is on, for devices the user let do it.
 		if self.pairing_enabled() {
 			features.push("pairing.approve");
@@ -583,6 +597,136 @@ impl Webserver {
 	/// The guests of the running game, for every device that may see the game.
 	/// `GET audio/party`: the caller's mix and the party's members; `POST audio/party` changes
 	/// the caller's own mix and how it hears each member. View or launch.
+	/// The DVR, for a device that may see it.
+	async fn dvr(&self, permissions: Permissions) -> Result<std::sync::Arc<crate::dvr::Dvr>, Refusal> {
+		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not see the stream's clips.",
+			));
+		}
+		self.session_manager
+			.dvr()
+			.await
+			.ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that."))
+	}
+
+	/// The DVR, for a device that streams the game.
+	async fn streaming_dvr(
+		&self,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<std::sync::Arc<crate::dvr::Dvr>, Refusal> {
+		let dvr = self.dvr(permissions).await?;
+		if self.session_manager.stream_role(fingerprint).await.is_none() {
+			return Err(dvr_refusal(crate::dvr::Reason::NotStreaming));
+		}
+		Ok(dvr)
+	}
+
+	/// `GET dvr`.
+	async fn native_dvr_status(&self, permissions: Permissions) -> Result<Response<Full<Bytes>>, Refusal> {
+		let dvr = self.dvr(permissions).await?;
+		let status = tokio::task::spawn_blocking(move || dvr.status())
+			.await
+			.map_err(|_| dvr_refusal(crate::dvr::Reason::IoError))?;
+		Ok(json_response(StatusCode::OK, &status))
+	}
+
+	/// `POST dvr/clip`: save the replay buffer's last seconds.
+	async fn native_dvr_clip(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		let dvr = self.streaming_dvr(fingerprint, permissions).await?;
+		let write = read_body::<ClipRequest>(request).await?;
+		let clip = dvr
+			.save_clip(write.duration_secs.map(u32::from))
+			.await
+			.map_err(dvr_refusal)?;
+		Ok(json_response(StatusCode::OK, &json!({ "clip": clip })))
+	}
+
+	/// `POST dvr/record`: start or stop a recording.
+	async fn native_dvr_record(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		let dvr = self.streaming_dvr(fingerprint, permissions).await?;
+		let write = read_body::<RecordRequest>(request).await?;
+		let clip = match write.action.as_str() {
+			"start" => {
+				dvr.start_recording().map_err(dvr_refusal)?;
+				None
+			},
+			"stop" => Some(dvr.stop_recording().await.map_err(dvr_refusal)?),
+			_ => {
+				return Err(Refusal::new(
+					StatusCode::BAD_REQUEST,
+					"invalid_request",
+					"A recording starts or stops.",
+				));
+			},
+		};
+		Ok(json_response(
+			StatusCode::OK,
+			&json!({ "status": dvr.status(), "clip": clip }),
+		))
+	}
+
+	/// `GET dvr/clips?limit=&cursor=`: the saved clips, newest first.
+	async fn native_dvr_clips(
+		&self,
+		request: &Request<hyper::body::Incoming>,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		let dvr = self.dvr(permissions).await?;
+		let query = request.uri().query().unwrap_or_default();
+		let value = |key: &str| {
+			query
+				.split('&')
+				.find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+				.and_then(|value| value.parse::<usize>().ok())
+		};
+		let limit = value("limit").unwrap_or(50).clamp(1, 200);
+		let offset = value("cursor").unwrap_or(0);
+		let (clips, status) = tokio::task::spawn_blocking(move || (dvr.clips(), dvr.status()))
+			.await
+			.map_err(|_| dvr_refusal(crate::dvr::Reason::IoError))?;
+		let page: Vec<_> = clips.iter().skip(offset).take(limit).collect();
+		let next = (offset + limit < clips.len()).then(|| (offset + limit).to_string());
+		Ok(json_response(
+			StatusCode::OK,
+			&json!({
+				"clips": page,
+				"next_cursor": next,
+				"quota_used_bytes": status.quota_used_bytes,
+				"quota_limit_bytes": status.quota_limit_bytes,
+			}),
+		))
+	}
+
+	/// `DELETE dvr/clips/{id}`.
+	async fn native_dvr_delete(&self, id: &str, permissions: Permissions) -> Result<Response<Full<Bytes>>, Refusal> {
+		let dvr = self.dvr(permissions).await?;
+		if !permissions.allows(Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not delete clips.",
+			));
+		}
+		if !dvr.delete(id) {
+			return Err(Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such clip."));
+		}
+		Ok(json_response(StatusCode::OK, &json!({ "deleted": true })))
+	}
+
 	/// `GET stream/doctor` and `POST stream/doctor/apply`: Stream Doctor 2.0.
 	async fn native_doctor(
 		&self,
@@ -1653,6 +1797,43 @@ fn guest_action(action: &str, body: &[u8]) -> Result<guest_list::Action, Refusal
 			));
 		},
 	})
+}
+
+/// A DVR refusal, by its reason's name.
+fn dvr_refusal(reason: crate::dvr::Reason) -> Refusal {
+	use crate::dvr::Reason;
+	let (status, message) = match reason {
+		Reason::Disabled => (StatusCode::FORBIDDEN, "Stream DVR is off on this PC."),
+		Reason::NotStreaming => (StatusCode::CONFLICT, "This device does not stream a game."),
+		Reason::Pyrowave => (StatusCode::CONFLICT, "A PyroWave stream cannot be clipped."),
+		Reason::NoKeyframeYet => (
+			StatusCode::CONFLICT,
+			"The replay buffer has no picture to start from yet.",
+		),
+		Reason::Busy => (StatusCode::CONFLICT, "The DVR is busy with another clip or recording."),
+		Reason::QuotaExceeded => (StatusCode::CONFLICT, "The clips take all the room they may."),
+		Reason::DiskFull => (StatusCode::INSUFFICIENT_STORAGE, "The disk is full."),
+		Reason::PermissionDenied => (StatusCode::FORBIDDEN, "The PC may not write to the clips folder."),
+		Reason::AudioCodecUnsupported | Reason::IoError | Reason::None => {
+			(StatusCode::INTERNAL_SERVER_ERROR, "The PC failed to write the clip.")
+		},
+	};
+	Refusal::new(status, reason.as_str(), message)
+}
+
+/// `POST dvr/clip`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipRequest {
+	#[serde(default)]
+	duration_secs: Option<u16>,
+}
+
+/// `POST dvr/record`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordRequest {
+	action: String,
 }
 
 /// `POST stream/doctor/apply`.

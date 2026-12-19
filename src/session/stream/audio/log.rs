@@ -21,6 +21,7 @@ pub(crate) fn stream_start(ctx: &AudioStreamContext) {
 		microphone_single_framing: _,
 		codec,
 		redundancy,
+		dvr: _,
 	} = ctx;
 	if let AudioCodec::Pcm(_) = codec {
 		tracing::info!(

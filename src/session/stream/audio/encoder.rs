@@ -21,6 +21,8 @@ pub(crate) struct ClientMix {
 	pub party: Option<Listener>,
 	/// Night mode is on for this client.
 	pub night: Arc<AtomicBool>,
+	/// The DVR's tap, which takes the encoded Opus packets of the owner's stream.
+	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
 /// A client's mix, with the stream's channels.
@@ -28,6 +30,7 @@ struct Processing {
 	party: Option<Listener>,
 	night: NightMode,
 	channels: usize,
+	dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
 impl Processing {
@@ -203,6 +206,8 @@ impl AudioEncoder {
 			party: mix.party,
 			night: NightMode::new(mix.night),
 			channels: stream_config.channels as usize,
+			// A PCM stream is not clipped with its sound.
+			dvr: mix.dvr.filter(|_| matches!(codec, AudioCodec::Opus)),
 		};
 		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
 			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
@@ -427,6 +432,9 @@ impl AudioEncoderInner {
 			) else {
 				break;
 			};
+			if let Some(tap) = &self.processing.dvr {
+				tap.audio(std::time::Instant::now(), &encoded_audio[..encoded_size]);
+			}
 
 			// The header the packet will have. An AEAD packet carries the rollover count in the
 			// SSRC, and authenticates the header.
@@ -667,6 +675,7 @@ mod tests {
 			party: None,
 			night: NightMode::new(Arc::new(AtomicBool::new(false))),
 			channels: 2,
+			dvr: None,
 		};
 		while let Some(size) = source.next(&frame_rx, &recycle_tx, &mut out, &mut processing) {
 			assert!(

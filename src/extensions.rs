@@ -267,6 +267,8 @@ pub struct HostOffers {
 	pub quick_suspend: bool,
 	/// Couch Party Audio (`[stream.audio] party_audio`).
 	pub party_audio: bool,
+	/// Stream DVR (`[dvr] enabled`).
+	pub stream_dvr: bool,
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -295,6 +297,9 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	// messages at its own `/resume`.
 	if offers.party_audio {
 		ids.push(crate::session::stream::audio::party::MESSAGE);
+	}
+	if offers.stream_dvr {
+		ids.push(crate::dvr::message::MESSAGE);
 	}
 	if offers.adaptive_bitrate {
 		ids.push(LINK_NOTICE_MESSAGE);
@@ -420,6 +425,7 @@ mod tests {
 		adaptive_bitrate: true,
 		quick_suspend: false,
 		party_audio: false,
+		stream_dvr: false,
 	};
 
 	#[test]
