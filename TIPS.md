@@ -347,6 +347,20 @@ Night mode makes quiet sounds (such as speech) louder and loud sounds (such as e
 It changes only the stream of the device that turns it on.
 Other devices and the PC are not affected.
 
+### Surround sound on headphones
+
+Nightjar can turn on headphone surround for a stereo stream.
+Then you hear the game's 7.1 sound around you, as from eight speakers.
+
+To use it from the first stream, add this to `config.toml`:
+
+```toml
+[stream.audio]
+headphone_surround = true
+```
+
+Without this setting, the switch applies from the device's next stream.
+
 ### Share folders with clients
 
 #### How to

@@ -66,6 +66,7 @@ const OPUS_PAYLOAD_TYPE: u8 = 97;
 
 mod buffer;
 mod encoder;
+pub(crate) mod headphones;
 mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
@@ -95,6 +96,11 @@ pub struct AudioStreamConfig {
 	/// hears the other devices' microphones, and sets its own mix of the game and their voices
 	/// in Nightjar.
 	pub party_audio: bool,
+
+	/// A stereo stream's session captures 7.1, so each device that streams it in stereo can turn
+	/// headphone surround on in Nightjar. Without it, a launch asks for it with
+	/// `audioHeadphoneSurround=1`.
+	pub headphone_surround: bool,
 }
 
 impl Default for AudioStreamConfig {
@@ -104,6 +110,7 @@ impl Default for AudioStreamConfig {
 			microphone: true,
 			microphone_port: 48001,
 			party_audio: false,
+			headphone_surround: false,
 		}
 	}
 }
@@ -458,10 +465,24 @@ pub(crate) struct AudioStream {
 	party_audio: bool,
 	/// The owner's stream starts with night mode on (`audioNightMode`).
 	pub night_mode: bool,
+	/// The owner's stream starts with headphone surround on (`audioHeadphoneSurround`).
+	pub headphone_surround: bool,
+	/// A stereo session captures 7.1, so its streams can turn headphone surround on
+	/// (`[stream.audio] headphone_surround`, or the owner's launch).
+	pub surround_capture: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
 impl AudioStream {
+	/// The channels the session captures for a stream in `channels`.
+	fn capture_channels(&self, channels: AudioChannels) -> AudioChannels {
+		if (self.surround_capture || self.headphone_surround) && channels == AudioChannels::Stereo {
+			AudioChannels::Surround71
+		} else {
+			channels
+		}
+	}
+
 	/// `session_name` names the PulseAudio socket directory
 	/// (`$XDG_RUNTIME_DIR/<session_name>/pulse`), so two session managers in
 	/// one user session (Moonshine and `moonshine-bench`) do not share it.
@@ -512,6 +533,8 @@ impl AudioStream {
 			microphone_socket,
 			party_audio: config.party_audio,
 			night_mode: false,
+			headphone_surround: false,
+			surround_capture: config.headphone_surround,
 			stop,
 		})
 	}
@@ -524,6 +547,7 @@ impl AudioStream {
 		keys_rx: SessionKeysReceiver,
 		repeats: Arc<AtomicBool>,
 	) -> Result<(StartSignal, AudioHandle, AudioPort), ()> {
+		let capture = self.capture_channels(context.audio_config.channels);
 		log::stream_start(&context);
 
 		// Apply QoS to UDP socket.
@@ -581,9 +605,15 @@ impl AudioStream {
 			},
 			_ => None,
 		};
-		// Night mode: the owner's switch, from its launch.
+		// Night mode and headphone surround: the owner's switches, from its launch.
 		let nights = NightSwitches::default();
-		let owner_night = nights.add(party::OWNER_SLOT, self.night_mode);
+		let owner_night = nights.add(
+			party::OWNER_SLOT,
+			self.night_mode,
+			self.headphone_surround,
+			context.audio_config.channels as u8,
+			capture as u8,
+		);
 		let port = AudioPort {
 			nights,
 			socket: socket.clone(),
@@ -593,6 +623,7 @@ impl AudioStream {
 			microphones,
 			party: party.clone(),
 			_owner_membership: owner_membership,
+			capture_channels: capture,
 		};
 		spawn_handle_audio_packets(
 			packet_rx,
@@ -611,7 +642,7 @@ impl AudioStream {
 		// Spawn PulseServer immediately (no gating — it just mixes audio, no network impact).
 		PulseServer::spawn(
 			self.pulse_socket,
-			context.audio_config.channels,
+			capture,
 			context.packet_duration_ms,
 			frame_tx,
 			frame_recycle_rx,
@@ -663,18 +694,57 @@ pub(crate) struct AudioPort {
 	party: Option<party::Party>,
 	/// The owner is a member of the party while the session runs.
 	_owner_membership: Option<Arc<party::Membership>>,
-	/// Each stream's night mode, by its party slot.
+	/// Each stream's night mode and headphone surround, by its party slot.
 	nights: NightSwitches,
+	/// The channels the session captures: 7.1 for a stereo owner with headphone surround.
+	capture_channels: AudioChannels,
 }
 
-/// The night mode switches of a session's streams, by their party slot (the owner's is
+/// A stream's audio settings, and the channels they work with.
+pub(crate) struct StreamAudio {
+	/// Night mode is on.
+	pub night: AtomicBool,
+	/// Headphone surround is on: 7.1 capture is rendered for headphones.
+	pub headphones: AtomicBool,
+	/// The stream's channels.
+	pub stream_channels: u8,
+	/// The session's capture's channels.
+	pub capture_channels: u8,
+}
+
+impl StreamAudio {
+	/// Stereo settings with night mode `night`, for tests.
+	#[cfg(test)]
+	pub(crate) fn stereo(night: bool) -> Self {
+		Self {
+			night: AtomicBool::new(night),
+			headphones: AtomicBool::new(false),
+			stream_channels: 2,
+			capture_channels: 2,
+		}
+	}
+}
+
+/// The audio settings of a session's streams, by their party slot (the owner's is
 /// [`party::OWNER_SLOT`]).
 #[derive(Clone, Default)]
-pub(crate) struct NightSwitches(Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<AtomicBool>>>>);
+pub(crate) struct NightSwitches(Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<StreamAudio>>>>);
 
 impl NightSwitches {
-	fn add(&self, slot: u32, on: bool) -> Arc<AtomicBool> {
-		let switch = Arc::new(AtomicBool::new(on));
+	fn add(
+		&self,
+		slot: u32,
+		night: bool,
+		headphones: bool,
+		stream_channels: u8,
+		capture_channels: u8,
+	) -> Arc<StreamAudio> {
+		let switch = Arc::new(StreamAudio {
+			night: AtomicBool::new(night),
+			headphones: AtomicBool::new(headphones),
+			stream_channels,
+			capture_channels,
+		});
 		self.0.lock().unwrap().insert(slot, switch.clone());
 		switch
 	}
@@ -684,7 +754,7 @@ impl NightSwitches {
 	}
 
 	/// The switch of the stream in `slot`, while it streams.
-	pub fn get(&self, slot: u32) -> Option<Arc<AtomicBool>> {
+	pub fn get(&self, slot: u32) -> Option<Arc<StreamAudio>> {
 		self.0.lock().unwrap().get(&slot).cloned()
 	}
 }
@@ -772,7 +842,13 @@ impl AudioPort {
 			None,
 		);
 		let (frame_rx, frame_recycle_tx) = self.tee.add();
-		let night = self.nights.add(slot, false);
+		let night = self.nights.add(
+			slot,
+			false,
+			false,
+			owner.audio_config.channels as u8,
+			self.capture_channels as u8,
+		);
 		let (nights, ended) = (self.nights.clone(), stop.clone());
 		tokio::spawn(async move {
 			ended.wait_shutdown_triggered().await;

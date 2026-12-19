@@ -48,6 +48,9 @@ pub struct LaunchExtensions {
 	pub(crate) gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The stream starts with night mode on (`audioNightMode`).
 	pub night_mode: bool,
+	/// The stream starts with headphone surround on, and a stereo stream's session captures 7.1
+	/// (`audioHeadphoneSurround`).
+	pub headphone_surround: bool,
 	/// The share of video FEC (`rlFecPercentage`: `host`, `auto` or a percentage), with the
 	/// client's loss reports for `auto` (control message 0x5539).
 	pub fec: FecChoice,
@@ -118,6 +121,9 @@ impl LaunchExtensions {
 			gamepad: gamepad_choice(params.remove("rlGamepad").as_deref()),
 			night_mode: params
 				.remove("audioNightMode")
+				.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+			headphone_surround: params
+				.remove("audioHeadphoneSurround")
 				.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
 			launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
 			fec: params

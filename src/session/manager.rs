@@ -1258,7 +1258,7 @@ impl SessionManager {
 	}
 
 	/// The night mode switch of the stream of device `caller`, while it streams the running game.
-	pub(crate) async fn night_mode(&self, caller: &str) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+	pub(crate) async fn night_mode(&self, caller: &str) -> Option<Arc<crate::session::stream::audio::StreamAudio>> {
 		use crate::session::stream::audio::party::OWNER_SLOT;
 		let guard = self.inner.lock().await;
 		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
