@@ -1193,8 +1193,24 @@ impl VideoPipelineInner {
 			metadata: None,
 		};
 
+		// Whether the client was away at the last turn.
+		let mut was_away = false;
 		while !stop_session_manager.is_shutdown_triggered() {
 			let mut pending_idr = false;
+
+			// While the client is away, the captures are dropped before the encoder. A client
+			// that comes back starts from a key frame.
+			let away = ctx.away.load(Ordering::Relaxed);
+			if away != was_away {
+				was_away = away;
+				if away {
+					tracing::info!("The client is away; the encoder rests until it is back.");
+				} else {
+					tracing::info!("The client is back; encoding again from a key frame.");
+					encoder.request_idr();
+					pending_idr = true;
+				}
+			}
 
 			// Drain any pending stream-reset requests (client reconnect/resume).
 			//
@@ -1304,7 +1320,7 @@ impl VideoPipelineInner {
 					// No frame received within timeout.
 					// If the client waits for an IDR or a recovery frame, re-encode the
 					// last frame, which the encoder still holds in its input image.
-					if (pending_idr || pending_recovery) && has_encoded {
+					if (pending_idr || pending_recovery) && has_encoded && !away {
 						tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
 						// Use current time as created_at for the re-encoded IDR (no actual frame).
 						let now = std::time::Instant::now();
@@ -1359,6 +1375,9 @@ impl VideoPipelineInner {
 			};
 
 			if let Some(frame) = received_frame {
+				if away {
+					continue;
+				}
 				ctx.counters.captured(frame.info.sequence);
 				if let Some(fps_millihz) = content_rate.frame(std::time::Instant::now()) {
 					match encoder.set_frame_rate(fps_millihz) {
