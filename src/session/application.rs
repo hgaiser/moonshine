@@ -107,6 +107,25 @@ impl ApplicationConfig {
 		// Clients only accept non-negative application IDs.
 		(hasher.finish() as i32) & i32::MAX
 	}
+
+	/// A UUID that stays with the title, as Apollo and Rubylight give their apps: the first 16
+	/// bytes of the SHA-256 of the title, as a version 8 (custom) UUID.
+	pub fn uuid(&self) -> String {
+		use sha2::Digest;
+		let digest = sha2::Sha256::digest(format!("moonshine-app:{}", self.title).as_bytes());
+		let mut bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+		bytes[6] = (bytes[6] & 0x0F) | 0x80;
+		bytes[8] = (bytes[8] & 0x3F) | 0x80;
+		let hex = hex::encode_upper(bytes);
+		format!(
+			"{}-{}-{}-{}-{}",
+			&hex[..8],
+			&hex[8..12],
+			&hex[12..16],
+			&hex[16..20],
+			&hex[20..]
+		)
+	}
 }
 
 use crate::sandbox::{SandboxConfig, SandboxedApplication};
@@ -314,6 +333,21 @@ fn resolve_working_directory(directory: &Path) -> Result<String, ()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn an_app_uuid_stays_with_its_title() {
+		let app = |title: &str| super::ApplicationConfig {
+			title: title.to_string(),
+			..Default::default()
+		};
+		let uuid = app("Steam").uuid();
+		assert_eq!(uuid, app("Steam").uuid());
+		assert_ne!(uuid, app("Desktop").uuid());
+		let parts: Vec<&str> = uuid.split('-').collect();
+		assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+		assert!(parts[2].starts_with('8'));
+		assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'A' | b'B'));
+	}
+
 	use super::{ApplicationConfig, ApplicationContext, make_envs, resolve_working_directory};
 	use std::collections::{BTreeMap, HashMap};
 	use std::path::{Path, PathBuf};

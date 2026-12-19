@@ -586,6 +586,7 @@ impl Webserver {
 			response += format!("<IsHdrSupported>{hdr_supported}</IsHdrSupported>").as_ref();
 			response += format!("<AppTitle>{}</AppTitle>", escape_xml(&application.title)).as_ref();
 			response += format!("<ID>{}</ID>", application.id()).as_ref();
+			response += format!("<UUID>{}</UUID>", application.uuid()).as_ref();
 
 			response += "</App>";
 		}
@@ -780,6 +781,12 @@ impl Webserver {
 			"<currentgame>{}</currentgame>",
 			session_context.clone().map(|s| s.application_id).unwrap_or(0)
 		);
+		let current_uuid = session_context
+			.as_ref()
+			.and_then(|s| self.application_manager.find(s.application_id))
+			.map(|application| application.uuid())
+			.unwrap_or_default();
+		response += &format!("<currentgameuuid>{current_uuid}</currentgameuuid>");
 		response += &format!(
 			"<state>{}</state>",
 			session_context
@@ -933,6 +940,17 @@ impl Webserver {
 				return xml_error(400, &message);
 			},
 		};
+		// A client that knows the app's UUID names it: the UUID wins over the ID.
+		let application_id = params
+			.remove("appuuid")
+			.and_then(|uuid| {
+				self.application_manager
+					.applications()
+					.iter()
+					.find(|application| application.uuid().eq_ignore_ascii_case(uuid.trim()))
+					.map(|application| application.id())
+			})
+			.unwrap_or(application_id);
 
 		let mode = match params.remove("mode") {
 			Some(mode) => mode,
