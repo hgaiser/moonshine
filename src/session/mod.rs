@@ -742,6 +742,11 @@ impl ActiveSession {
 	}
 
 	/// The guest numbered `id` in the guest list, while its streams run.
+	/// The owner's stream's bitrate, as `/serverinfo` and `/bitrate` show and set it.
+	pub(crate) fn http_bitrate(&self) -> crate::session::stream::video::http_bitrate::HttpBitrate {
+		self.controls.video.http_bitrate().clone()
+	}
+
 	pub(crate) fn guest(&self, id: u32) -> Option<Arc<GuestLink>> {
 		self.controls.guests.by_id(id)
 	}

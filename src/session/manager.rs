@@ -1130,6 +1130,23 @@ impl SessionManager {
 	}
 
 	/// Why the host ended the stream of device `fingerprint`, if it did (`/serverinfo`).
+	/// The owner's stream's bitrate: for `caller`'s `/bitrate` when it owns the running session
+	/// (`owner`), and for anyone's `/serverinfo` otherwise.
+	pub(crate) async fn http_bitrate(
+		&self,
+		caller: Option<&str>,
+		owner: bool,
+	) -> Option<crate::session::stream::video::http_bitrate::HttpBitrate> {
+		let guard = self.inner.lock().await;
+		if owner && (caller.is_none() || guard.session_client.as_deref() != caller) {
+			return None;
+		}
+		match guard.session.as_ref() {
+			Some(SessionState::Active(active)) => Some(active.http_bitrate()),
+			_ => None,
+		}
+	}
+
 	pub(crate) async fn last_failure(&self, fingerprint: &str) -> Option<&'static str> {
 		self.inner.lock().await.last_failures.get(fingerprint).copied()
 	}
