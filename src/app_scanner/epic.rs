@@ -310,6 +310,7 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 		applications.push(ApplicationConfig {
 			profile: config.profile.clone(),
 			host_gamepads: false,
+			stream_limits: Default::default(),
 			title,
 			boxart,
 			command,

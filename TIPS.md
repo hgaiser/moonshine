@@ -446,6 +446,30 @@ Other compositors work the same way, for example `["/usr/bin/sway"]`.
 - Leave `steam_integration` off. With it on, only Steam windows get focus and keyboard input.
 - Run the nested compositor as a Wayland client, not as an X11 client. Moonshine gives a Wayland window the resolution of the stream, but it keeps an X11 window at the size the window asks for. The X11 backend of COSMIC asks for 1280x800, so the desktop stays at that size. `COSMIC_BACKEND = "winit"` makes COSMIC use its Wayland backend.
 
+### Limit the stream of one application
+
+#### How to
+
+Add `stream_limits` to the application:
+
+```toml
+[[application]]
+title = "Desktop"
+command = ["/usr/bin/startplasma-wayland"]
+
+[application.stream_limits]
+max_fps = 60             # the highest frame rate
+max_bitrate_kbps = 20000 # the highest video bitrate
+hdr = false              # always SDR
+```
+
+Each limit is optional.
+
+#### Details
+
+Moonshine applies the limits to each client, whatever the client asks for.
+Nightjar shows them under the game as "Overridden on PC for this game".
+
 ## Troubleshooting and tools
 
 ### Debug a failing application

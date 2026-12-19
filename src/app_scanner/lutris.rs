@@ -139,6 +139,7 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 		let application = ApplicationConfig {
 			profile: config.profile.clone(),
 			host_gamepads: false,
+			stream_limits: Default::default(),
 			title: name,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),

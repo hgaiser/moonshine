@@ -78,6 +78,75 @@ pub struct ApplicationConfig {
 	/// the stream's gamepads. Off by default.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub host_gamepads: bool,
+	/// Limits on the application's stream, whatever the client asks for (`[application.stream_limits]`).
+	#[serde(default, skip_serializing_if = "StreamLimits::is_empty")]
+	pub stream_limits: StreamLimits,
+}
+
+/// Limits the PC sets on an application's stream, whatever the client asks for. Nightjar shows
+/// them as the PC's overrides for the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLimits {
+	/// The highest frame rate.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_fps: Option<u32>,
+	/// The highest video bitrate, in kbit/s.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_bitrate_kbps: Option<u32>,
+	/// With `false`, the stream stays SDR, also for a client that asks for HDR.
+	#[serde(default = "allowed", skip_serializing_if = "Clone::clone")]
+	pub hdr: bool,
+}
+
+fn allowed() -> bool {
+	true
+}
+
+impl Default for StreamLimits {
+	fn default() -> Self {
+		Self {
+			max_fps: None,
+			max_bitrate_kbps: None,
+			hdr: true,
+		}
+	}
+}
+
+impl StreamLimits {
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+
+	/// The settings a client cannot change, with Nightjar's names.
+	pub fn locked_keys(&self) -> Vec<&'static str> {
+		let mut keys = Vec::new();
+		if self.max_fps.is_some() {
+			keys.push("fps");
+		}
+		if self.max_bitrate_kbps.is_some() {
+			keys.push("max_bitrate");
+		}
+		if !self.hdr {
+			keys.push("hdr");
+		}
+		keys
+	}
+
+	/// A frame rate in mHz, within the limit.
+	pub fn refresh_rate_millihz(&self, millihz: u32) -> u32 {
+		self.max_fps
+			.map_or(millihz, |max| millihz.min(max.max(1).saturating_mul(1000)))
+	}
+
+	/// A frame rate, within the limit.
+	pub fn fps(&self, fps: u32) -> u32 {
+		self.max_fps.map_or(fps, |max| fps.min(max.max(1)))
+	}
+
+	/// A bitrate in kbit/s, within the limit.
+	pub fn bitrate_kbps(&self, kbps: usize) -> usize {
+		self.max_bitrate_kbps.map_or(kbps, |max| kbps.min(max.max(1) as usize))
+	}
 }
 
 impl Default for ApplicationConfig {
@@ -96,6 +165,7 @@ impl Default for ApplicationConfig {
 			env: BTreeMap::new(),
 			profile: None,
 			host_gamepads: false,
+			stream_limits: StreamLimits::default(),
 		}
 	}
 }
@@ -340,6 +410,34 @@ fn resolve_working_directory(directory: &Path) -> Result<String, ()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn stream_limits() {
+		let parsed: super::ApplicationConfig = toml::from_str(
+			"title = \"Desktop\"\ncommand = [\"x\"]\n[stream_limits]\nmax_fps = 60\nmax_bitrate_kbps = 20000\nhdr = false\n",
+		)
+		.unwrap();
+		let limits = parsed.stream_limits;
+		assert_eq!(limits.locked_keys(), ["fps", "max_bitrate", "hdr"]);
+		assert_eq!(limits.fps(120), 60);
+		assert_eq!(limits.fps(30), 30);
+		assert_eq!(limits.refresh_rate_millihz(119_880), 60_000);
+		assert_eq!(limits.refresh_rate_millihz(59_940), 59_940);
+		assert_eq!(limits.bitrate_kbps(80_000), 20_000);
+		assert_eq!(limits.bitrate_kbps(10_000), 10_000);
+
+		// Without limits, nothing changes, and nothing is written.
+		let plain: super::ApplicationConfig = toml::from_str("title = \"Steam\"\ncommand = [\"x\"]\n").unwrap();
+		assert!(plain.stream_limits.is_empty());
+		assert!(plain.stream_limits.locked_keys().is_empty());
+		assert_eq!(plain.stream_limits.fps(240), 240);
+		assert!(!toml::to_string(&plain).unwrap().contains("stream_limits"));
+		let written = toml::to_string(&parsed).unwrap();
+		assert!(
+			written.contains("max_fps = 60") && written.contains("hdr = false"),
+			"{written}"
+		);
+	}
+
 	#[test]
 	fn an_app_uuid_stays_with_its_title() {
 		let app = |title: &str| super::ApplicationConfig {

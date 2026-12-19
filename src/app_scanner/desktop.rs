@@ -168,6 +168,7 @@ fn parse_desktop_application(
 	Ok(Some(ApplicationConfig {
 		profile: config.profile.clone(),
 		host_gamepads: false,
+		stream_limits: Default::default(),
 		title,
 		boxart,
 		command,

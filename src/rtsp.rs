@@ -444,6 +444,20 @@ impl RtspServer {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
+		// The application's limits, whatever the client asks for.
+		let limits = match self.session_manager.get_session_context().await {
+			Ok(Some(context)) => context.application.stream_limits,
+			_ => Default::default(),
+		};
+		let (fps, bitrate_kbps) = {
+			let (limited_fps, limited_kbps) = (limits.fps(fps), limits.bitrate_kbps(bitrate_kbps));
+			if (limited_fps, limited_kbps) != (fps, bitrate_kbps) {
+				tracing::info!(
+					"The application's limits hold the stream to {limited_fps} fps and {limited_kbps} kb/s (the client asked for {fps} fps and {bitrate_kbps} kb/s)."
+				);
+			}
+			(limited_fps, limited_kbps)
+		};
 		let Some(bitrate) = video_bitrate_bps(bitrate_kbps) else {
 			tracing::warn!("Client video bitrate {bitrate_kbps} kbps overflows bits per second");
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
@@ -480,6 +494,11 @@ impl RtspServer {
 		let dynamic_range: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].dynamicRangeMode").unwrap_or_default();
 		let dynamic_range = VideoDynamicRange::try_from(dynamic_range).unwrap_or_default();
+		let dynamic_range = if limits.hdr {
+			dynamic_range
+		} else {
+			VideoDynamicRange::default()
+		};
 
 		// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`.
 		let hdr_format: u8 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].hdrFormat").unwrap_or(0);
