@@ -1097,6 +1097,14 @@ impl SessionManager {
 	}
 
 	/// Why the host ended the stream of device `fingerprint`, if it did (`/serverinfo`).
+	/// The running session's compositor, for its clipboard.
+	pub(crate) async fn compositor(&self) -> Option<crate::session::compositor::input::CompositorInput> {
+		match self.inner.lock().await.session.as_ref() {
+			Some(SessionState::Active(active)) => Some(active.compositor()),
+			_ => None,
+		}
+	}
+
 	/// The owner's stream's bitrate: for `caller`'s `/bitrate` when it owns the running session
 	/// (`owner`), and for anyone's `/serverinfo` otherwise.
 	pub(crate) async fn http_bitrate(
