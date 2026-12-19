@@ -811,7 +811,7 @@ impl SessionManager {
 			.await
 		{
 			Ok((active, video_start, audio_start)) => {
-				guard.session = Some(SessionState::Active(active));
+				guard.session = Some(SessionState::Active(Box::new(active)));
 				guard.video_start = Some(video_start);
 				guard.audio_start = Some(audio_start);
 				Ok(())
@@ -942,6 +942,7 @@ impl SessionManager {
 			pyrowave_records: false,
 			capture_timing: false,
 			fec_gf16: false,
+			wifi_keep_awake: None,
 			chroma_sampling_type: if request.yuv444 && video_format == VideoFormat::PyroWave {
 				VideoChromaSampling::Yuv444
 			} else {

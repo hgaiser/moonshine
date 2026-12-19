@@ -217,6 +217,12 @@ pub fn describe_lines(launch: &LaunchExtensions, adaptive_bitrate: bool) -> Stri
 	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
 	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
 	lines.push_str("a=x-rl-video.fecGf16:1\n");
+	// Wi-Fi keep-awake datagrams in video gaps, for a client that asks with
+	// `x-rl-video[0].wifiKeepAwake:<ms>`.
+	lines.push_str(&format!(
+		"a=x-rl-video.wifiKeepAwake:{}\n",
+		crate::session::stream::video::keep_awake::VERSION
+	));
 	// Session ciphers, picked with `x-rl-cipher.choice` and `x-rl-audio.aead`.
 	lines.push_str(&format!("a=x-rl-cipher:{}\n", cipher::OFFERED));
 	// PCM beside Opus, at 48 kHz 16-bit, for a client that asks with `x-rl-audio.codec:2`. The
@@ -277,11 +283,13 @@ pub fn serverinfo_fields() -> String {
 		 <LtrAckVersion>1</LtrAckVersion>\
 		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
-		 <PairingPakeVersion>{}</PairingPakeVersion>",
+		 <PairingPakeVersion>{}</PairingPakeVersion>\
+		 <WifiKeepAwakeVersion>{}</WifiKeepAwakeVersion>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
 		cipher::OFFERED,
-		crate::pake::PAKE_VERSION
+		crate::pake::PAKE_VERSION,
+		crate::session::stream::video::keep_awake::VERSION
 	)
 }
 
@@ -314,7 +322,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538\n"
 		);
 		assert!(!describe_lines(&LaunchExtensions::default(), false).contains("0x5538"));
 	}
@@ -326,7 +334,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch, true),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538,0x553C\n"
 		);
 	}
 
