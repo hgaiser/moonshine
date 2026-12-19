@@ -317,6 +317,29 @@ Nightjar then sends files to the transfer folder and takes them from it. The fol
 `max_file_mib` under `[files]` sets the largest file a device can send (4096 MiB by default).
 Moonshine writes an upload to a hidden part file first. It renames the file only when all of it came, and it never replaces a file: a taken name gets a number, for example `photo (2).jpg`.
 
+### Share folders with clients
+
+#### How to
+
+1. Add a `[[files.shared_folder]]` entry to `config.toml` for each folder:
+
+   ```toml
+   [[files.shared_folder]]
+   name = "Music"
+   path = "/home/me/Music"
+   write = false        # true: devices can also upload into it
+   devices = ["Phone"]  # device names or fingerprints; leave it out for every device
+   ```
+
+2. On the Clients page, turn on "Take files from this computer" for the device. For a folder with `write = true`, also turn on "Send files to this computer".
+
+Nightjar then shows the folders, and lets the device browse them and move files.
+
+#### Details
+
+A device cannot leave a shared folder: Moonshine refuses `..` and links that point out of the folder.
+An upload goes into an existing directory, and never replaces a file: a taken name gets a number.
+
 ### Pause the game from a client
 
 #### How to
