@@ -718,6 +718,14 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
+		// Every session has a display of its own at the client's size, as a virtual display.
+		response += &crate::extensions::virtual_display_fields(
+			self.supported_codecs
+				& (crate::healthcheck::CODEC_HEVC_MAIN10
+					| crate::healthcheck::CODEC_AV1_MAIN10
+					| crate::healthcheck::CODEC_PYROWAVE_MAIN10)
+				!= 0,
+		);
 		response += &format!(
 			"<currentgame>{}</currentgame>",
 			session_context.clone().map(|s| s.application_id).unwrap_or(0)
