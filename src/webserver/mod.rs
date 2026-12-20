@@ -992,7 +992,7 @@ impl Webserver {
 
 		match self
 			.session_manager
-			.update_keys(SessionKeyData {
+			.stage_resume_keys(SessionKeyData {
 				remote_input_key,
 				remote_input_key_id,
 			})
@@ -1000,7 +1000,7 @@ impl Webserver {
 		{
 			Ok(()) => {},
 			Err(()) => {
-				let message = "Failed to update session keys".to_string();
+				let message = "Failed to stage resume session keys".to_string();
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
 			},

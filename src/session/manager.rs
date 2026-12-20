@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use crate::ShutdownReason;
 use crate::gpu::GpuContext;
 use crate::session::InitializedSession;
+use crate::session::ResumeAnnounceError;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeys;
@@ -137,9 +138,8 @@ struct SessionManagerInner {
 	/// Shutdown manager for the active session, used to trigger session shutdown upon request.
 	stop: ShutdownManager<SessionShutdownReason>,
 
-	/// Sender for session keys, used to update keys from the webserver in different subsystems.
-	///
-	/// Subsystems that get updated are: video encoder, audio encoder and input handler.
+	/// Sender for session keys, used to publish updated keys to the running video, audio, and
+	/// control streams when RTSP PLAY activates a resume.
 	keys_tx: Option<SessionKeysSender>,
 
 	/// Stream contexts received via RTSP ANNOUNCE, consumed by `start_session`.
@@ -313,7 +313,7 @@ impl SessionManager {
 		audio_stream_context: AudioStreamContext,
 	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
-		match guard.session.as_ref() {
+		match guard.session.as_mut() {
 			Some(SessionState::Launched(_)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				guard.video_stream_context = Some(video_stream_context);
@@ -326,18 +326,26 @@ impl SessionManager {
 			},
 			Some(SessionState::Active(active)) => {
 				// Client is resuming an already-running session (reconnect). The video,
-				// audio, and control streams are still running and re-learn the client's
-				// address from its PINGs (with refreshed keys via `/resume`), so there is
-				// nothing to rebuild — accept the re-ANNOUNCE without storing new contexts,
-				// unless the client wants a stream that the running one is not.
-				if let Some(mismatch) = active.resume_mismatch(&video_stream_context, &audio_stream_context) {
-					tracing::warn!(
-						"A client cannot resume the session: the running stream differs from what it asks for: {mismatch}. Stop the session first."
-					);
-					return Err(());
+				// audio, and control streams keep running and re-learn the client's
+				// address from its PINGs. PLAY applies the keys received via `/resume`,
+				// so accept the re-ANNOUNCE without storing new contexts unless the
+				// client asks for a stream that differs from the running one.
+				match active.resume.announce(&video_stream_context, &audio_stream_context) {
+					Ok(()) => {
+						tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
+						Ok(())
+					},
+					Err(ResumeAnnounceError::NoStagedResume) => {
+						tracing::warn!("SetStreamContext rejected: no staged resume for active session");
+						Err(())
+					},
+					Err(ResumeAnnounceError::Mismatch(mismatch)) => {
+						tracing::warn!(
+							"A client cannot resume the session: the running stream differs from what it asks for: {mismatch}. Stop the session first."
+						);
+						Err(())
+					},
 				}
-				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
-				Ok(())
 			},
 			None => {
 				tracing::warn!("SetStreamContext rejected: no active session");
@@ -508,21 +516,31 @@ impl SessionManager {
 					return Err(());
 				},
 				Some(SessionState::Active(mut active)) => {
-					// A Moonlight client takes the session over from a browser.
-					active.attach_gamestream();
-					// Resume (reconnect): the streams are already running, so PLAY is a
-					// no-op — the client picks up the existing streams once it PINGs.
-					// The reconnecting client is a fresh Moonlight session that expects
-					// frame numbers to start at 1, so reset the video frame counters and
-					// force an IDR; otherwise it sees the running counter as a huge frame
-					// gap and reports a poor connection. The reset fires on the client's
-					// first video PING, once its new address is known.
-					active.reset_video_stream();
+					let result = if let Some(keys_tx) = guard.keys_tx.as_ref() {
+						if let Some(keys) = active.resume.take_announced() {
+							keys_tx.send_replace(keys);
+							// A Moonlight client takes the session over from a browser.
+							active.attach_gamestream();
+							// The reconnecting client is a fresh Moonlight session that expects
+							// frame numbers to start at 1, so reset the video frame counters and
+							// force an IDR; otherwise it sees the running counter as a huge frame
+							// gap and reports a poor connection. The reset fires on the client's
+							// first video PING, once its new address is known.
+							active.reset_video_stream();
+							tracing::info!(
+								"Resuming active session: applying resume keys and resetting video frame counter."
+							);
+							Ok(())
+						} else {
+							tracing::warn!("StartSession rejected: no announced resume for active session");
+							Err(())
+						}
+					} else {
+						tracing::warn!("Active streaming session has no key sender; rejecting PLAY.");
+						Err(())
+					};
 					guard.session = Some(SessionState::Active(active));
-					tracing::info!(
-						"Resuming active session: resetting video frame counter and treating PLAY as no-op."
-					);
-					return Ok(());
+					return result;
 				},
 				None => {
 					tracing::warn!("StartSession rejected: no active session");
@@ -708,27 +726,28 @@ impl SessionManager {
 		Ok(())
 	}
 
-	/// Update the session keys for the active session.
-	pub(crate) async fn update_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
-		let guard = self.inner.lock().await;
+	/// Store keys from `/resume` until RTSP PLAY activates them.
+	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
+	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
+		let mut guard = self.inner.lock().await;
+		let inner = &mut *guard;
 
-		if guard.stop.is_shutdown_triggered() {
-			tracing::warn!("Session is shutting down; rejecting resume key update.");
+		if inner.stop.is_shutdown_triggered() {
+			tracing::warn!("Session is shutting down; rejecting resume.");
 			return Err(());
 		}
 
-		if !matches!(guard.session.as_ref(), Some(SessionState::Active(_))) {
-			tracing::warn!("No active streaming session to update keys for.");
+		let Some(SessionState::Active(active)) = inner.session.as_mut() else {
+			tracing::warn!("No active streaming session to resume.");
 			return Err(());
-		}
+		};
 
-		if let Some(keys_tx) = &guard.keys_tx {
-			keys_tx.send_replace(keys);
-		} else {
+		if inner.keys_tx.is_none() {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
 			return Err(());
 		}
 
+		active.resume.stage(keys);
 		Ok(())
 	}
 }

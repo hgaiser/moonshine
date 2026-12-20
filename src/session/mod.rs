@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -315,7 +316,7 @@ impl LaunchedSession {
 		let video_format = video_ctx.video_format;
 		let audio_layout = audio_ctx.audio_config.stream_config.clone();
 		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
-		let started_with = (video_ctx.clone(), audio_ctx.clone());
+		let resume = ResumeState::new(video_ctx.clone(), audio_ctx.clone());
 
 		// Start video stream — gated, returns VideoStreamHandle.
 		let video_handle = video_stream
@@ -371,7 +372,7 @@ impl LaunchedSession {
 				video_format,
 				audio_layout,
 				ten_bit,
-				started_with,
+				resume,
 				controls,
 				browser: None,
 				attachment: Arc::new(AtomicU64::new(0)),
@@ -395,39 +396,75 @@ pub(crate) struct SessionControls {
 	pub kick_gamestream: Arc<AtomicBool>,
 }
 
-/// Active session state — streams are active.
-pub(crate) struct ActiveSession {
-	context: SessionContext,
-	_application: Application,
-	video_handle: VideoStreamHandle,
-	/// Held while the session is active to keep the host awake; dropped on teardown.
-	#[allow(dead_code)]
-	sleep_inhibitor: Option<SleepInhibitor>,
-	/// The codec of the session's encoder. A client must decode it to join.
-	video_format: VideoFormat,
-	/// The Opus layout of the session's audio. A client must decode it to join.
-	audio_layout: crate::session::stream::audio::OpusStreamConfig,
-	/// Whether the encoder makes 10-bit HDR video. A client must decode it to join.
-	ten_bit: bool,
-	/// The stream settings that the running encoders and packetizers use.
-	started_with: (VideoStreamContext, AudioStreamContext),
-	controls: SessionControls,
-	/// The attached browser, if any.
-	browser: Option<browser::Attachment>,
-	/// Counts attachments; the client of the current one owns the sinks.
-	attachment: Arc<AtomicU64>,
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeAnnounceError {
+	NoStagedResume,
+	Mismatch(String),
 }
 
-impl ActiveSession {
-	pub(crate) fn context(&self) -> &SessionContext {
-		&self.context
+#[derive(Default)]
+enum PendingResume {
+	#[default]
+	None,
+	Staged(SessionKeyData),
+	Announced(SessionKeyData),
+}
+
+/// Tracks the running stream parameters and any resuming client's keys held between
+/// `/resume`, RTSP ANNOUNCE, and RTSP PLAY.
+struct ResumeState {
+	video: VideoStreamContext,
+	audio: AudioStreamContext,
+	pending: PendingResume,
+}
+
+impl ResumeState {
+	fn new(video: VideoStreamContext, audio: AudioStreamContext) -> Self {
+		Self {
+			video,
+			audio,
+			pending: PendingResume::None,
+		}
+	}
+
+	fn stage(&mut self, keys: SessionKeyData) {
+		self.pending = PendingResume::Staged(keys);
+	}
+
+	fn clear(&mut self) {
+		self.pending = PendingResume::None;
+	}
+
+	fn announce(&mut self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Result<(), ResumeAnnounceError> {
+		let keys = match mem::take(&mut self.pending) {
+			PendingResume::Staged(keys) => keys,
+			other => {
+				self.pending = other;
+				return Err(ResumeAnnounceError::NoStagedResume);
+			},
+		};
+		if let Some(mismatch) = self.mismatch(video, audio) {
+			return Err(ResumeAnnounceError::Mismatch(mismatch));
+		}
+		self.pending = PendingResume::Announced(keys);
+		Ok(())
+	}
+
+	fn take_announced(&mut self) -> Option<SessionKeyData> {
+		match mem::take(&mut self.pending) {
+			PendingResume::Announced(keys) => Some(keys),
+			other => {
+				self.pending = other;
+				None
+			},
+		}
 	}
 
 	/// Why a resuming Moonlight client cannot use the running streams, if it cannot. The encoders
 	/// and packetizers keep the settings they started with, and another client (or a browser)
 	/// may have started them.
-	pub(crate) fn resume_mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
-		let (running, running_audio) = &self.started_with;
+	fn mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
+		let (running, running_audio) = (&self.video, &self.audio);
 		let differences = [
 			(running.video_format != video.video_format)
 				.then(|| format!("codec {:?} (asked: {:?})", running.video_format, video.video_format)),
@@ -472,10 +509,184 @@ impl ActiveSession {
 		let differences: Vec<String> = differences.into_iter().flatten().collect();
 		(!differences.is_empty()).then(|| differences.join(", "))
 	}
+}
+
+/// Active session state — streams are active.
+pub(crate) struct ActiveSession {
+	context: SessionContext,
+	_application: Application,
+	video_handle: VideoStreamHandle,
+	/// Held while the session is active to keep the host awake; dropped on teardown.
+	#[allow(dead_code)]
+	sleep_inhibitor: Option<SleepInhibitor>,
+	/// The codec of the session's encoder. A client must decode it to join.
+	video_format: VideoFormat,
+	/// The Opus layout of the session's audio. A client must decode it to join.
+	audio_layout: crate::session::stream::audio::OpusStreamConfig,
+	/// Whether the encoder makes 10-bit HDR video. A client must decode it to join.
+	ten_bit: bool,
+	resume: ResumeState,
+	controls: SessionControls,
+	/// The attached browser, if any.
+	browser: Option<browser::Attachment>,
+	/// Counts attachments; the client of the current one owns the sinks.
+	attachment: Arc<AtomicU64>,
+}
+
+impl ActiveSession {
+	pub(crate) fn context(&self) -> &SessionContext {
+		&self.context
+	}
 
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.
 	/// It fires once the client's first video PING arrives.
 	pub(crate) fn reset_video_stream(&self) {
 		self.video_handle.request_reset();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::audio::AudioConfig;
+	use crate::session::stream::video::{VideoChromaSampling, VideoDynamicRange};
+
+	fn keys(id: i64) -> SessionKeyData {
+		SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: id,
+		}
+	}
+
+	fn stream_contexts(video_format: VideoFormat) -> (VideoStreamContext, AudioStreamContext) {
+		(
+			VideoStreamContext {
+				width: 1920,
+				height: 1080,
+				fps: 60,
+				packet_size: 1392,
+				bitrate: 20_000,
+				minimum_fec_packets: 2,
+				qos: false,
+				video_format,
+				dynamic_range: VideoDynamicRange::Sdr,
+				chroma_sampling_type: VideoChromaSampling::Yuv420,
+				max_reference_frames: 1,
+				full_range: false,
+				encrypt_video: true,
+			},
+			AudioStreamContext {
+				packet_duration_ms: 5,
+				qos: false,
+				audio_config: AudioConfig::default(),
+				encrypt_audio: true,
+			},
+		)
+	}
+
+	#[test]
+	fn announce_without_staged_resume_returns_no_staged_resume() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		let (mismatched_video, mismatched_audio) = stream_contexts(VideoFormat::H264);
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		assert_eq!(
+			resume.announce(&mismatched_video, &mismatched_audio),
+			Err(ResumeAnnounceError::NoStagedResume)
+		);
+
+		resume.stage(keys(1));
+		resume
+			.announce(&video, &audio)
+			.map_err(|_| "first announce should succeed")?;
+		assert_eq!(
+			resume.announce(&mismatched_video, &mismatched_audio),
+			Err(ResumeAnnounceError::NoStagedResume)
+		);
+		assert_eq!(
+			resume
+				.take_announced()
+				.ok_or("announced resume should remain intact")?
+				.remote_input_key_id,
+			1
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn announce_mismatch_clears_staged_resume() {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		let (mismatched_video, mismatched_audio) = stream_contexts(VideoFormat::H264);
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		resume.stage(keys(1));
+		assert!(matches!(
+			resume.announce(&mismatched_video, &mismatched_audio),
+			Err(ResumeAnnounceError::Mismatch(msg)) if msg.contains("codec")
+		));
+		assert!(resume.take_announced().is_none());
+		assert_eq!(
+			resume.announce(&video, &audio),
+			Err(ResumeAnnounceError::NoStagedResume)
+		);
+	}
+
+	#[test]
+	fn resume_requires_announce_before_play() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		resume.stage(keys(1));
+		assert!(resume.take_announced().is_none());
+
+		resume.announce(&video, &audio).map_err(|_| "announce should succeed")?;
+		assert_eq!(
+			resume
+				.take_announced()
+				.ok_or("expected announced keys")?
+				.remote_input_key_id,
+			1
+		);
+		assert!(resume.take_announced().is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn new_resume_resets_announced_state_to_staged() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		resume.stage(keys(1));
+		resume
+			.announce(&video, &audio)
+			.map_err(|_| "first announce should succeed")?;
+
+		resume.stage(keys(2));
+		assert!(resume.take_announced().is_none());
+		resume
+			.announce(&video, &audio)
+			.map_err(|_| "second announce should succeed")?;
+		assert_eq!(
+			resume
+				.take_announced()
+				.ok_or("expected replacement keys")?
+				.remote_input_key_id,
+			2
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn clear_discards_staged_and_announced_resume() -> Result<(), &'static str> {
+		let (video, audio) = stream_contexts(VideoFormat::Av1);
+		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		resume.stage(keys(1));
+		resume.clear();
+		assert_eq!(
+			resume.announce(&video, &audio),
+			Err(ResumeAnnounceError::NoStagedResume)
+		);
+
+		resume.stage(keys(2));
+		resume.announce(&video, &audio).map_err(|_| "announce should succeed")?;
+		resume.clear();
+		assert!(resume.take_announced().is_none());
+		Ok(())
 	}
 }
