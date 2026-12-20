@@ -293,9 +293,43 @@ impl Shared {
 		}
 	}
 
-	fn send_state(&self, inner: &mut Inner) {
+	/// A feature reply carries a request ID and cannot be replaced by the
+	/// next state. Only wait on the feedback thread, without the state lock.
+	fn reply(&self, stop: &OwnedFd, event: &[u8]) {
+		use rustix::event::{PollFd, PollFlags, poll};
+		loop {
+			match uhid::write(&self.fd, event) {
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(e) => return tracing::trace!("Failed to reply to uhid: {e}"),
+				Ok(()) => return,
+			}
+			// A state update can take the available space before we write.
+			// Keep this one reply pending until sent, disconnected or stopped.
+			let mut fds = [
+				PollFd::new(&self.fd, PollFlags::OUT),
+				PollFd::new(stop, PollFlags::empty()),
+			];
+			match poll(&mut fds, None) {
+				Err(rustix::io::Errno::INTR) => continue,
+				Err(_) => return,
+				Ok(_) if !fds[1].revents().is_empty() || fds[0].revents() != PollFlags::OUT => return,
+				Ok(_) => (),
+			}
+		}
+	}
+
+	/// Return true when the latest state must be retried on writable.
+	fn state_blocked(&self, inner: &mut Inner) -> bool {
 		let report = inner.profile.input_report(&inner.state);
-		self.write(&uhid::input2(&report));
+		match uhid::write(&self.fd, &uhid::input2(&report)) {
+			Ok(()) => false,
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+			Err(e) => {
+				tracing::trace!("Failed to write a uhid event: {e}");
+				false
+			},
+		}
 	}
 }
 
@@ -304,7 +338,7 @@ pub(crate) struct VirtualPad {
 	shared: Arc<Shared>,
 	phys: String,
 	input_nodes: bool,
-	/// Dropping this wakes and stops the thread.
+	/// A byte requests a state retry. Closing the pipe stops the thread.
 	stop: Option<OwnedFd>,
 	thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -344,7 +378,8 @@ impl VirtualPad {
 			fd,
 			inner: Mutex::new(Inner { profile, state }),
 		});
-		let (stop_rx, stop_tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+		let (stop_rx, stop_tx) =
+			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)?;
 		let thread = std::thread::Builder::new().name("virtual-pad".into()).spawn({
 			let shared = shared.clone();
 			move || run(&shared, &stop_rx, period, battery_period, &on_feedback)
@@ -367,7 +402,14 @@ impl VirtualPad {
 		if inner.state == before {
 			return;
 		}
-		self.shared.send_state(&mut inner);
+		if self.shared.state_blocked(&mut inner)
+			&& inner.profile.period().is_none()
+			&& let Some(wake) = &self.stop
+		{
+			// Xbox has no periodic report to correct a dropped release. Wake the
+			// feedback thread. A full pipe already contains a wakeup.
+			let _ = rustix::io::write(wake, &[1u8]);
+		}
 		if (inner.state.battery_state, inner.state.battery_percent) != (before.battery_state, before.battery_percent)
 			&& let Some(report) = inner.profile.battery_report(&inner.state)
 		{
@@ -420,6 +462,7 @@ fn run(
 ) {
 	use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+	let mut retry = false;
 	let mut next_report = period.map(|p| Instant::now() + p);
 	let mut next_battery = battery_period.map(|_| Instant::now());
 	loop {
@@ -430,7 +473,12 @@ fn run(
 				tv_nsec: left.subsec_nanos() as _,
 			}
 		});
-		let mut fds = [PollFd::new(&shared.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+		let events = if retry {
+			PollFlags::IN | PollFlags::OUT
+		} else {
+			PollFlags::IN
+		};
+		let mut fds = [PollFd::new(&shared.fd, events), PollFd::new(stop, PollFlags::IN)];
 		match poll(&mut fds, timeout.as_ref()) {
 			Ok(_) | Err(rustix::io::Errno::INTR) => {},
 			Err(e) => {
@@ -438,30 +486,38 @@ fn run(
 				return;
 			},
 		}
-		if !fds[1].revents().is_empty() {
+		let wake = fds[1].revents();
+		if wake.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
 			return;
 		}
-		if !fds[0].revents().is_empty() {
-			loop {
-				match uhid::read(&shared.fd) {
-					Ok(Some(event)) => {
-						for feedback in handle(shared, event) {
-							on_feedback(feedback);
-						}
-					},
-					Ok(None) => break,
-					Err(e) => {
-						tracing::warn!("Failed to read a uhid event: {e}");
-						return;
-					},
-				}
+		if wake.contains(PollFlags::IN) {
+			let _ = rustix::io::read(stop, &mut [0u8; 256]);
+			retry = true;
+		}
+		if fds[0].revents().contains(PollFlags::OUT) {
+			retry = shared.state_blocked(&mut shared.lock());
+		}
+		if !(fds[0].revents() & !PollFlags::OUT).is_empty() {
+			// Recheck shutdown and report deadlines even when a broker
+			// continuously supplies requests. Poll is level-triggered.
+			match uhid::read(&shared.fd) {
+				Ok(Some(event)) => {
+					for feedback in handle(shared, event, stop) {
+						on_feedback(feedback);
+					}
+				},
+				Ok(None) => (),
+				Err(e) => {
+					tracing::warn!("Failed to read a uhid event: {e}");
+					return;
+				},
 			}
 		}
 		if let (Some(at), Some(period)) = (next_report, period)
 			&& Instant::now() >= at
 		{
 			let mut inner = shared.lock();
-			shared.send_state(&mut inner);
+			shared.state_blocked(&mut inner);
 			if let (Some(at), Some(battery_period)) = (next_battery, battery_period)
 				&& Instant::now() >= at
 				&& let Some(report) = inner.profile.battery_report(&inner.state)
@@ -476,7 +532,7 @@ fn run(
 }
 
 /// Answer one kernel event. Returns the feedback for the client.
-fn handle(shared: &Shared, event: uhid::Event) -> Vec<Feedback> {
+fn handle(shared: &Shared, event: uhid::Event, stop: &OwnedFd) -> Vec<Feedback> {
 	let mut reaction = Reaction::default();
 	match event {
 		uhid::Event::Output(report) => {
@@ -486,21 +542,23 @@ fn handle(shared: &Shared, event: uhid::Event) -> Vec<Feedback> {
 		uhid::Event::GetReport { id, number } => {
 			let report = shared.lock().profile.feature_report(number);
 			tracing::trace!(number, known = report.is_some(), "Feature report requested.");
-			shared.write(&uhid::get_report_reply(id, report.as_deref().ok_or(EINVAL)));
+			shared.reply(stop, &uhid::get_report_reply(id, report.as_deref().ok_or(EINVAL)));
 		},
 		uhid::Event::SetReport { id, number, mut data } => {
 			if number != 0 && data.first() != Some(&number) {
 				data.insert(0, number);
 			}
-			let inner = &mut *shared.lock();
-			inner.profile.output_report(&data, &inner.state, &mut reaction);
-			shared.write(&uhid::set_report_reply(id, 0));
+			{
+				let inner = &mut *shared.lock();
+				inner.profile.output_report(&data, &inner.state, &mut reaction);
+			}
+			shared.reply(stop, &uhid::set_report_reply(id, 0));
 		},
 		uhid::Event::Start => tracing::trace!("uhid device started."),
 		uhid::Event::Open | uhid::Event::Close | uhid::Event::Stop | uhid::Event::Other(_) => {},
 	}
 	for reply in &reaction.replies {
-		shared.write(&uhid::input2(reply));
+		shared.reply(stop, &uhid::input2(reply));
 	}
 	reaction.feedback
 }
@@ -508,6 +566,76 @@ fn handle(shared: &Shared, event: uhid::Event) -> Vec<Feedback> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn xbox_release_survives_a_stalled_broker() {
+		use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+		let (fd, peer) = socketpair(
+			AddressFamily::UNIX,
+			SocketType::SEQPACKET,
+			SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+			None,
+		)
+		.unwrap();
+		let profile = ProfileKind::XboxOne.profile([0; 6]);
+		let shared = Arc::new(Shared {
+			fd,
+			inner: Mutex::new(Inner {
+				profile,
+				state: PadState::default(),
+			}),
+		});
+		let (rx, tx) =
+			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+		let thread = std::thread::spawn({
+			let shared = shared.clone();
+			move || run(&shared, &rx, None, None, &|_| {})
+		});
+		let pad = VirtualPad {
+			shared,
+			phys: String::new(),
+			input_nodes: true,
+			stop: Some(tx),
+			thread: Some(thread),
+		};
+		pad.update(|s| s.buttons = buttons::A);
+		let mut report = [0; 17];
+		report[0] = 1;
+		report[14] = 1;
+		let held = uhid::input2(&report);
+		loop {
+			if let Err(e) = uhid::write(&pad.shared.fd, &held) {
+				assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+				break;
+			}
+		}
+		// Ask for a feature report while the outbound socket is full.
+		let mut query = vec![0; uhid::EVENT_SIZE];
+		query[..4].copy_from_slice(&9u32.to_ne_bytes()); // UHID_GET_REPORT
+		query[4..8].copy_from_slice(&123u32.to_ne_bytes());
+		uhid::write(&peer, &query).unwrap();
+		std::thread::sleep(Duration::from_millis(1100));
+		pad.update(|s| s.buttons = 0);
+		let (mut released, mut replied) = (false, false);
+		let until = Instant::now() + Duration::from_secs(2);
+		let mut buf = vec![0; uhid::EVENT_SIZE];
+		while Instant::now() < until {
+			match rustix::io::read(&peer, &mut buf) {
+				Ok(n) if n == buf.len() => {
+					let kind = u32::from_ne_bytes(buf[..4].try_into().unwrap());
+					released |= kind == 12 && buf[20] == 0;
+					replied |= kind == 10 && buf[4..8] == 123u32.to_ne_bytes();
+					if released && replied {
+						return;
+					}
+				},
+				Ok(_) => (),
+				Err(rustix::io::Errno::AGAIN) => std::thread::sleep(Duration::from_millis(1)),
+				Err(e) => panic!("{e}"),
+			}
+		}
+		panic!("after draining: released={released}, replied={replied}");
+	}
 
 	#[test]
 	fn hat_follows_the_dpad() {

@@ -92,11 +92,16 @@ impl UinputProxy {
 				"the session name {session_name:?} is not valid in a device name"
 			));
 		}
-		let cuse = open("/dev/cuse", libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK)
-			.map_err(|e| format!("open /dev/cuse: {e}"))?;
-		init(&cuse, &name)?;
-		let node = PathBuf::from(format!("/dev/{name}"));
-		wait_for_node(&node)?;
+		let (cuse, node, broker) = if let Some(socket) = std::env::var_os("MOONSHINE_CUSE_SOCKET") {
+			brokered_channel(Path::new(&socket)).map_err(|e| format!("CUSE channel: {e}"))?
+		} else {
+			let cuse = open("/dev/cuse", libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK)
+				.map_err(|e| format!("open /dev/cuse: {e}"))?;
+			init(&cuse, &name)?;
+			let node = PathBuf::from(format!("/dev/{name}"));
+			wait_for_node(&node)?;
+			(cuse, node, None)
+		};
 
 		let (stop_rx, stop_tx) =
 			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|e| format!("create a pipe: {e}"))?;
@@ -116,6 +121,7 @@ impl UinputProxy {
 			waiters: HashMap::new(),
 			next_token: 0,
 			polled: HashSet::new(),
+			broker,
 		};
 		let thread = std::thread::Builder::new()
 			.name("uinput-proxy".to_string())
@@ -141,6 +147,87 @@ impl Drop for UinputProxy {
 			let _ = thread.join();
 		}
 	}
+}
+
+/// Send a duplicate of the creating handle so the host can identify the device
+/// with UI_GET_SYSNAME. Never block the proxy thread on a stalled broker.
+fn announce_device(socket: &std::os::unix::net::UnixStream, device: &OwnedFd) -> io::Result<()> {
+	use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+	use std::os::fd::AsFd;
+	let rights = [device.as_fd()];
+	let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+	let mut control = SendAncillaryBuffer::new(&mut space);
+	if !control.push(SendAncillaryMessage::ScmRights(&rights)) {
+		return Err(io::ErrorKind::InvalidInput.into());
+	}
+	if sendmsg(
+		socket,
+		&[std::io::IoSlice::new(&[1])],
+		&mut control,
+		SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+	)? != 1
+	{
+		return Err(io::ErrorKind::WriteZero.into());
+	}
+	Ok(())
+}
+
+/// Containers can receive an already initialized channel without access to /dev/cuse.
+/// The host sends a single fd and a 32-digit hex suffix after the node is ready.
+fn brokered_channel(path: &Path) -> io::Result<(OwnedFd, PathBuf, Option<std::os::unix::net::UnixStream>)> {
+	use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+	use std::io::{IoSliceMut, Read};
+	use std::mem::MaybeUninit;
+	use std::os::unix::fs::FileTypeExt;
+	use std::os::unix::net::UnixListener;
+
+	// A host service can connect to the private container socket even when
+	// policy forbids the reverse. Never unlink an existing listener on bind failure.
+	let listener = UnixListener::bind(path)?;
+	let connection = (|| {
+		listener.set_nonblocking(true)?;
+		if !wait_readable(listener.as_raw_fd(), NODE_TIMEOUT) {
+			return Err(io::ErrorKind::TimedOut.into());
+		}
+		listener.accept()
+	})();
+	std::fs::remove_file(path)?;
+	let (mut socket, _) = connection?;
+	socket.set_read_timeout(Some(NODE_TIMEOUT))?;
+	let mut id = [0; 32];
+	let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+	let mut control = RecvAncillaryBuffer::new(&mut space);
+	let msg = recvmsg(
+		&socket,
+		&mut [IoSliceMut::new(&mut id)],
+		&mut control,
+		RecvFlags::CMSG_CLOEXEC,
+	)?;
+	if msg
+		.flags
+		.intersects(rustix::net::ReturnFlags::CTRUNC | rustix::net::ReturnFlags::TRUNC)
+	{
+		return Err(io::ErrorKind::InvalidData.into());
+	}
+	let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next() else {
+		return Err(io::ErrorKind::InvalidData.into());
+	};
+	let fd = rights.next().ok_or(io::ErrorKind::InvalidData)?;
+	let stat = rustix::fs::fstat(&fd)?;
+	if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::CharacterDevice
+		|| !rustix::fs::fcntl_getfl(&fd)?.contains(rustix::fs::OFlags::NONBLOCK)
+	{
+		return Err(io::ErrorKind::InvalidData.into());
+	}
+	socket.read_exact(&mut id[msg.bytes..])?;
+	if !id.iter().all(u8::is_ascii_hexdigit) || rights.next().is_some() {
+		return Err(io::ErrorKind::InvalidData.into());
+	}
+	let node = PathBuf::from(format!("/dev/input/{PROXY_PREFIX}{}", String::from_utf8_lossy(&id)));
+	if !node.symlink_metadata()?.file_type().is_char_device() {
+		return Err(io::ErrorKind::InvalidData.into());
+	}
+	Ok((fd, node, Some(socket)))
 }
 
 fn open(path: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -288,6 +375,25 @@ struct Server {
 	next_token: u64,
 	/// The notification handles of the polls that wait.
 	polled: HashSet<u64>,
+	broker: Option<std::os::unix::net::UnixStream>,
+}
+
+// An unread SCM_RIGHTS message or a slow broker can keep the uinput
+// file open. End the device explicitly even if the peer still holds it.
+fn destroy_device(fd: RawFd) {
+	// SAFETY: UI_DEV_DESTROY has no pointer argument. Also safe after an
+	// application's own destroy or when the file never created a device.
+	unsafe { libc::ioctl(fd, ioc(0, UI_DEV_DESTROY_NR, 0) as _, 0) };
+}
+
+impl Drop for Server {
+	fn drop(&mut self) {
+		if self.broker.is_some() {
+			for file in self.files.values() {
+				destroy_device(file.as_raw_fd());
+			}
+		}
+	}
 }
 
 impl Server {
@@ -425,8 +531,11 @@ impl Server {
 				let _ = reply(&self.cuse, unique, -libc::EBADF, &[]);
 			}
 		}
-		// Closing the real file destroys the devices that it created.
-		self.files.remove(&fh);
+		if let Some(file) = self.files.remove(&fh)
+			&& self.broker.is_some()
+		{
+			destroy_device(file.as_raw_fd());
+		}
 		tracing::debug!(fh, "uinput proxy: release.");
 		reply(&self.cuse, unique, 0, &[])
 	}
@@ -503,6 +612,12 @@ impl Server {
 				return reply(&self.cuse, unique, -errno(), &[]);
 			}
 			if nr == UI_DEV_CREATE_NR {
+				if let Some(socket) = &self.broker
+					&& announce_device(socket, &self.files[&fh]).is_err()
+				{
+					destroy_device(fd);
+					return reply(&self.cuse, unique, -libc::EIO, &[]);
+				}
 				let mut name = [0u8; 64];
 				// SAFETY: a buffer of the size in the ioctl number.
 				unsafe { libc::ioctl(fd, UI_GET_SYSNAME_64 as _, name.as_mut_ptr()) };
@@ -627,6 +742,44 @@ fn ioctl_reply(cuse: &OwnedFd, unique: u64, result: i32, out: &[u8]) -> io::Resu
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn disconnected_broker_rejects_device_announcement() {
+		let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+		drop(peer);
+		let fd = std::fs::File::open("/dev/null").unwrap().into();
+		assert!(announce_device(&local, &fd).is_err());
+	}
+
+	#[test]
+	fn channel_requires_a_descriptor() {
+		use std::io::Write;
+		let dir = std::env::temp_dir();
+		let path = dir.join(uuid::Uuid::new_v4().simple().to_string());
+		let peer = path.clone();
+		let sender = std::thread::spawn(move || {
+			let mut client = (0..100)
+				.find_map(|_| {
+					std::thread::sleep(Duration::from_millis(5));
+					std::os::unix::net::UnixStream::connect(&peer).ok()
+				})
+				.unwrap();
+			client.write_all(&[b'a'; 32]).unwrap();
+		});
+		let err = brokered_channel(&path).unwrap_err();
+		sender.join().unwrap();
+		assert!(!path.exists());
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+	}
+
+	#[test]
+	fn channel_preserves_an_existing_socket() {
+		let path = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+		let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+		let err = brokered_channel(&path).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+		std::fs::remove_file(path).unwrap();
+	}
 
 	#[test]
 	fn ioctl_numbers() {

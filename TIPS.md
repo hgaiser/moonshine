@@ -162,8 +162,15 @@ These parts work together:
 Limits:
 
 - When you run Moonshine yourself (not as the service), your user must be in the `moonshine` group. Then the desktop's games also get the stream's gamepads.
-- Without access to `/dev/cuse` (the `moonshine` group and the `cuse` kernel module), applications in the sandbox cannot create input devices, and Steam Input cannot make its virtual controllers. Moonshine logs a warning.
+- Without a broker or access to `/dev/cuse` (the `moonshine` group and the `cuse` kernel module), applications in the sandbox cannot create input devices, and Steam Input cannot make its virtual controllers. Moonshine logs a warning.
 - The sandbox is not a security boundary. The application still has your files and your session bus.
+
+### Optional controller brokers
+
+A container manager can provide either of these Unix sockets. Leave both variables unset to use the local devices. Use a private directory per instance and keep the sockets out of the application sandbox. Only a trusted host service should have access. Socket paths do not distinguish controllers in sysfs. Use distinct session names on a shared host or isolate the visible device nodes and their sysfs entries.
+
+- `MOONSHINE_UHID_SOCKET`: Moonshine connects to a `SOCK_SEQPACKET` listener for each virtual pad. Each packet carries one Linux `struct uhid_event`. The broker creates the pad and makes its device nodes available to Moonshine.
+- `MOONSHINE_CUSE_SOCKET`: Moonshine listens on a stream socket when the sandbox starts. The broker connects and sends one initialized, nonblocking CUSE descriptor with `SCM_RIGHTS` and 32 ASCII hex digits identifying the ready node at `/dev/input/moonshine-uinput-<digits>`. After each successful `UI_DEV_CREATE`, Moonshine sends byte `0x01` and a duplicate of the creating uinput descriptor. The broker can query `UI_GET_SYSNAME` to identify the nodes and must close its duplicate promptly. Moonshine still needs the real `/dev/uinput`.
 
 ### Requirements of the sandbox
 

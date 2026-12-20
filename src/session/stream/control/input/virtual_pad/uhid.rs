@@ -74,8 +74,24 @@ pub(super) enum Event {
 	Other(u32),
 }
 
-/// Open `/dev/uhid`. Each open file is one device.
+fn connect_broker(path: &Path) -> std::io::Result<OwnedFd> {
+	use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+	let fd = socket_with(
+		AddressFamily::UNIX,
+		SocketType::SEQPACKET,
+		SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+		None,
+	)?;
+	connect(&fd, &SocketAddrUnix::new(path)?)?;
+	Ok(fd)
+}
+
+/// Each pad uses one UHID device or one broker connection.
+/// A seqpacket socket preserves the kernel protocol’s one-event-per-write framing.
 pub(super) fn open() -> std::io::Result<OwnedFd> {
+	if let Some(path) = std::env::var_os("MOONSHINE_UHID_SOCKET") {
+		return connect_broker(Path::new(&path));
+	}
 	Ok(rustix::fs::open(
 		"/dev/uhid",
 		OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -96,6 +112,7 @@ pub(super) fn write(fd: &OwnedFd, event: &[u8]) -> std::io::Result<()> {
 pub(super) fn read(fd: &OwnedFd) -> std::io::Result<Option<Event>> {
 	let mut buffer = vec![0u8; EVENT_SIZE];
 	match rustix::io::read(fd, &mut buffer) {
+		Ok(0) => Err(std::io::ErrorKind::UnexpectedEof.into()),
 		Ok(n) => Ok(Some(parse(&buffer[..n]))),
 		Err(rustix::io::Errno::AGAIN) => Ok(None),
 		Err(e) => Err(e.into()),
@@ -266,6 +283,30 @@ fn node_name(path: &Path, prefix: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn broker_preserves_event_boundaries_and_reports_disconnect() {
+		use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("pad");
+		assert!(connect_broker(&path).is_err());
+		let listener = net::socket(AddressFamily::UNIX, SocketType::SEQPACKET, None).unwrap();
+		net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+		net::listen(&listener, 1).unwrap();
+		let pad = connect_broker(&path).unwrap();
+		let peer = net::accept(&listener).unwrap();
+		drop(listener);
+		assert!(read(&pad).unwrap().is_none());
+		let packet = destroy();
+		write(&pad, &packet).unwrap();
+		write(&pad, &packet).unwrap();
+		let mut buf = vec![0; 2 * EVENT_SIZE];
+		for _ in 0..2 {
+			assert_eq!(rustix::io::read(&peer, &mut buf).unwrap(), EVENT_SIZE);
+			assert_eq!(&buf[..EVENT_SIZE], &packet[..]);
+		}
+		drop(peer);
+		assert!(matches!(read(&pad),Err(e) if e.kind()==std::io::ErrorKind::UnexpectedEof));
+	}
 
 	#[test]
 	fn event_size_matches_the_kernel() {

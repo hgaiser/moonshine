@@ -1137,6 +1137,24 @@ fn check_uinput(report: &mut HealthReport) {
 
 fn check_uhid(report: &mut HealthReport) {
 	let start = Instant::now();
+	if let Some(path) = std::env::var_os("MOONSHINE_UHID_SOCKET") {
+		use std::os::unix::fs::FileTypeExt;
+		// Connecting here would allocate a pad on the host.
+		if std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+			report.add_passed(
+				"uhid",
+				"Broker socket present".into(),
+				start.elapsed().as_millis() as u64,
+			);
+		} else {
+			report.add_warn(
+				"uhid",
+				format!("No broker socket at {path:?}"),
+				start.elapsed().as_millis() as u64,
+			);
+		}
+		return;
+	}
 	match std::fs::OpenOptions::new().write(true).open("/dev/uhid") {
 		Ok(_fd) => {
 			report.add_passed("uhid", "Writable".into(), start.elapsed().as_millis() as u64);
