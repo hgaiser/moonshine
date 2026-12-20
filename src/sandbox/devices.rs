@@ -23,7 +23,9 @@
 //!   uinput proxy for the devices that the application creates;
 //! - removed nodes still go: the task also watches `/dev` and `/dev/input` with inotify, and
 //!   removes a node from the sandbox when it is deleted. Otherwise the sandbox would keep the old
-//!   node, which opens whatever device gets its device number next;
+//!   node, which opens whatever device gets its device number next. Where that watch is not
+//!   allowed (a mandatory access control policy can refuse it), a node that comes back under the
+//!   same name still replaces the old one: the task knows it by its new inode;
 //! - without udevd's database (`/run/udev`) either, a node is ready once Moonshine may open it,
 //!   which udevd's rules allow (see [`node_ready`]);
 //! - the computer's own controllers (`host_gamepads`) and the host's new nodes directly in `/dev`
@@ -116,12 +118,16 @@ impl DeviceTask {
 					tag,
 					helper,
 					host_gamepads,
+					inodes: bound
+						.iter()
+						.filter_map(|node| Some((node.clone(), inode(node)?)))
+						.collect(),
 					bound: bound.into_iter().collect(),
 					added: BTreeSet::new(),
 					expected: HashMap::new(),
 					announcements: thread_announcements,
 				}
-				.run(&monitor, &deletions, &stop_rx, &wake_rx)
+				.run(&monitor, &deletions, &stop_rx, &wake_rx);
 			})
 			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))?;
 		Ok(Self {
@@ -155,6 +161,9 @@ struct Task {
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
 	added: BTreeSet<String>,
+	/// The host inode of each node in `bound` and `added`, when it was bound. A node of the same
+	/// name with another inode is a new device: the sandbox still has the deleted node.
+	inodes: HashMap<String, u64>,
 	/// Announced nodes that wait for udevd, with the time they were announced.
 	expected: HashMap<String, Instant>,
 	announcements: Arc<Announcements>,
@@ -286,6 +295,7 @@ impl Task {
 
 	fn remove(&mut self, node: &str) {
 		self.expected.remove(node);
+		self.inodes.remove(node);
 		// `|`, not `||`: remove it from both sets.
 		if self.added.remove(node) | self.bound.remove(node) {
 			request(&self.helper, &format!("remove {node}"));
@@ -305,14 +315,37 @@ impl Task {
 	}
 
 	fn add(&mut self, node: &str) {
+		let current = inode(node);
 		if self.added.contains(node) || self.bound.contains(node) {
-			return;
+			// The node was deleted and made again (a pad that went away and came back under the
+			// same name), and the deletion was missed: the sandbox still has the deleted node, and
+			// the application must see the new one appear.
+			if !is_replaced(self.inodes.get(node).copied(), current) {
+				return;
+			}
+			tracing::debug!(node, "A device node of the sandbox was replaced on the host.");
+			self.remove(node);
 		}
 		if request(&self.helper, &format!("add {node}")) {
 			tracing::debug!(node, "Added a device node to the sandbox.");
 			self.added.insert(node.to_string());
+			if let Some(current) = current {
+				self.inodes.insert(node.to_string(), current);
+			}
 		}
 	}
+}
+
+/// The host inode of a node. devtmpfs does not reuse inode numbers, so a node made again has
+/// another one.
+fn inode(node: &str) -> Option<u64> {
+	rustix::fs::stat(node).ok().map(|stat| stat.st_ino)
+}
+
+/// Whether a node bound with inode `bound` now has inode `current`, so is another node. Unknown
+/// inodes are not a replacement.
+fn is_replaced(bound: Option<u64>, current: Option<u64>) -> bool {
+	matches!((bound, current), (Some(bound), Some(current)) if bound != current)
 }
 
 /// Whether a node is ready to bind, with the group and mode that udevd's rules give it: udevd has
@@ -349,7 +382,10 @@ impl Deletions {
 				Ok(wd) => {
 					watched.insert(wd, (*folder).to_string());
 				},
-				Err(e) => tracing::debug!("Cannot watch {folder}: {e}"),
+				Err(e) => tracing::warn!(
+					"Cannot watch {folder} for deleted device nodes, so the sandbox notices them only \
+					 when a node of the same name comes back: {e}"
+				),
 			}
 		}
 		Ok(Self { fd, folders: watched })
@@ -572,6 +608,28 @@ fn open_monitor() -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_node_with_another_inode_is_replaced() {
+		assert!(is_replaced(Some(7), Some(8)));
+		assert!(!is_replaced(Some(7), Some(7)));
+		assert!(!is_replaced(None, Some(8)));
+		assert!(!is_replaced(Some(7), None));
+	}
+
+	#[test]
+	fn a_file_made_again_has_another_inode() {
+		let temporary = tempfile::tempdir().unwrap();
+		let file = temporary.path().join("event7");
+		let file_name = file.to_string_lossy().into_owned();
+		std::fs::write(&file, b"").unwrap();
+		let before = inode(&file_name);
+		// Keep the old inode alive, as the sandbox's mount does, so it cannot be reused.
+		let _held = std::fs::File::open(&file).unwrap();
+		std::fs::remove_file(&file).unwrap();
+		std::fs::write(&file, b"").unwrap();
+		assert!(is_replaced(before, inode(&file_name)));
+	}
 
 	#[test]
 	fn deleted_files_are_reported_with_their_folder() {
