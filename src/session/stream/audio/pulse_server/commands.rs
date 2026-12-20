@@ -6,8 +6,8 @@ use pulseaudio::protocol::{self as pulse, ClientInfoList};
 use crate::session::stream::audio::buffer::PlaybackBuffer;
 use crate::session::stream::audio::microphone::MICROPHONE_RATE;
 use crate::session::stream::audio::pulse_server::{
-	Client, ClientWriter, Error, PlaybackStream, RecordStream, SINK_NAME, SOURCE_INDEX, SOURCE_NAME, ServerState,
-	StreamState, microphone_spec, pop_missing,
+	Client, ClientWriter, Error, PlaybackStream, RecordStream, SINK_INDEX, SINK_NAME, SOURCE_INDEX, SOURCE_NAME,
+	ServerState, StreamState, microphone_spec, pop_missing,
 };
 use crate::session::stream::audio::record::RecordBuffer;
 use crate::session::stream::audio::{AudioChannels, log};
@@ -481,7 +481,7 @@ pub(super) fn handle_command(
 		pulse::Command::LookupSink(name) => {
 			let sink_name = CString::new(SINK_NAME).unwrap();
 			if name == sink_name {
-				write_reply(client, seq, &pulse::LookupReply(1), client.protocol_version)?;
+				write_reply(client, seq, &pulse::LookupReply(SINK_INDEX), client.protocol_version)?;
 			} else {
 				pulse::write_error(
 					&mut ClientWriter(&mut client.outgoing),
@@ -987,7 +987,7 @@ fn sink_input_info_from_stream(stream: &PlaybackStream, client_id: u32) -> pulse
 		index: stream.stream_index,
 		name: CString::new(format!("stream-{}", stream.stream_index)).unwrap(),
 		client_index: Some(client_id),
-		sink_index: 1,
+		sink_index: SINK_INDEX,
 		sample_spec,
 		cvolume: linear_to_cvolume(&stream.volume),
 		muted: stream.muted,

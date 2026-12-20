@@ -35,8 +35,13 @@ const SINK_NAME: &str = "moonshine";
 /// The source that plays the client's microphone.
 const SOURCE_NAME: &str = "moonshine-microphone";
 
-/// The source's index (sources and sinks are numbered apart).
-const SOURCE_INDEX: u32 = 1;
+/// The sink's index.
+const SINK_INDEX: u32 = 1;
+
+/// The source's index. PulseAudio numbers sources and sinks apart, but PipeWire's pulse server
+/// gives every object its own index, and Steam's audio settings list sinks and sources by index:
+/// with the same index as the sink, the microphone takes the sink's place in that list.
+const SOURCE_INDEX: u32 = 2;
 
 /// Pre-allocated zero-volume slice for muted streams (up to 8 channels).
 const ZERO_VOL: [f32; 8] = [0.0; 8];
@@ -324,7 +329,7 @@ impl PulseServer {
 
 		let sink_spec = SinkSpec::new(sink_channels);
 
-		let mut dummy_sink = pulse::SinkInfo::new_dummy(1);
+		let mut dummy_sink = pulse::SinkInfo::new_dummy(SINK_INDEX);
 		dummy_sink.name = sink_name.clone();
 		dummy_sink.description = Some(std::ffi::CString::new("Moonshine virtual output").unwrap());
 		dummy_sink.sample_spec = sink_spec.as_pulse_spec();
@@ -861,6 +866,12 @@ mod tests {
 
 	use super::*;
 	use crate::session::stream::audio::microphone::MicrophonePacket;
+
+	#[test]
+	fn the_sink_and_the_microphone_have_distinct_indices() {
+		// Steam lists sinks and sources by index, so a shared index hides the sink.
+		assert_ne!(SOURCE_INDEX, SINK_INDEX);
+	}
 
 	/// A real PulseAudio client records the microphone: `parecord` (skipped when it is not
 	/// installed) records a tone that arrives as Opus packets, and the client learns that an
