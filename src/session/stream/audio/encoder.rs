@@ -62,7 +62,7 @@ impl Processing {
 	}
 }
 use crate::session::stream::audio::pcm::{AudioCodec, PcmPacketizer};
-use crate::session::stream::audio::pulse_server::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
+use crate::session::stream::audio::{AudioFrame, DEFAULT_CLOCK_RATE_HZ};
 
 const NR_DATA_SHARDS: usize = 4;
 const NR_PARITY_SHARDS: usize = 2;
@@ -95,7 +95,7 @@ struct AudioRtpClock {
 
 impl AudioRtpClock {
 	fn new(packet_duration_ms: u32) -> Self {
-		// Match PulseServer's fallback when an unsupported duration is received.
+		// Match the audio clock's fallback when an unsupported duration is received.
 		let packet_duration_ms = match packet_duration_ms {
 			5 | 10 => packet_duration_ms,
 			_ => 1000 / DEFAULT_CLOCK_RATE_HZ,
@@ -168,7 +168,7 @@ impl PayloadSource {
 			let mut frame = match frame_rx.recv() {
 				Ok(frame) => frame,
 				Err(_) => {
-					tracing::debug!("PulseServer channel closed.");
+					tracing::debug!("The audio clock's channel closed.");
 					return None;
 				},
 			};
@@ -751,7 +751,7 @@ mod tests {
 	}
 
 	#[test]
-	fn unsupported_packet_duration_matches_pulse_server_fallback() {
+	fn unsupported_packet_duration_matches_the_clock_fallback() {
 		let mut clock = AudioRtpClock::new(0);
 		assert_eq!(clock.next_timestamp(), 0);
 		assert_eq!(clock.next_timestamp(), 5);

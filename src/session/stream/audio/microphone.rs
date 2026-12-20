@@ -1,8 +1,8 @@
 //! The client's microphone, for the apps in the session.
 //!
-//! The client sends Opus packets (mono, 48 kHz), each with a sequence number. The pulse server
+//! The client sends Opus packets (mono, 48 kHz), each with a sequence number. The audio clock
 //! decodes them and keeps the audio in a small jitter buffer; each clock tick takes one tick of it
-//! (silence when there is none) and gives it to the apps' record streams. Whether an app records
+//! (silence when there is none) and gives it to the session's microphone source. Whether an app records
 //! goes back to the client, so that it opens the microphone only then.
 
 use std::collections::VecDeque;

@@ -333,6 +333,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 		check_dirs(&mut report, config);
 	}
 	check_sandbox(&mut report);
+	check_audio_server(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -956,6 +957,28 @@ const ISOLATION_RULE_PATHS: &[&str] = &[
 /// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
 /// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
 /// `moonshine` group that rule gives them to.
+/// Each session runs a PipeWire and a WirePlumber of its own: the applications' audio server.
+fn check_audio_server(report: &mut HealthReport) {
+	let start = Instant::now();
+	match crate::session::stream::audio::pipewire::daemon::check_wireplumber() {
+		Ok((major, minor, patch)) => report.add_passed(
+			"Audio server",
+			format!("pipewire and WirePlumber {major}.{minor}.{patch} are installed"),
+			start.elapsed().as_millis() as u64,
+		),
+		Err(e) => report.add_failed(
+			"Audio server",
+			format!(
+				"  {e}. Each session runs its own pipewire and wireplumber (0.5 or later) for the applications' audio.\n  \
+				 Debian/Ubuntu: `sudo apt install pipewire wireplumber`\n  \
+				 Fedora: `sudo dnf install pipewire wireplumber`\n  \
+				 Arch: `sudo pacman -S pipewire wireplumber`"
+			),
+			start.elapsed().as_millis() as u64,
+		),
+	}
+}
+
 fn check_sandbox(report: &mut HealthReport) {
 	let start = Instant::now();
 	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;

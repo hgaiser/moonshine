@@ -1,12 +1,9 @@
-use std::ffi::CStr;
 use std::fmt;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_shutdown::ShutdownManager;
-use pulseaudio::protocol as pulse;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
 use tokio::net::UdpSocket;
@@ -22,7 +19,7 @@ use self::encoder::AudioEncoder;
 use self::microphone::Microphone;
 pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
 pub(crate) use self::pcm::AudioCodec;
-use self::pulse_server::PulseServer;
+use self::pipewire::PipeWireAudio;
 use self::redundancy::Repeater;
 
 /// Where the audio stream sends its packets.
@@ -64,7 +61,6 @@ const RTP_HEADER_SIZE: usize = 12;
 /// The RTP payload type of Opus (and PCM) data packets; FEC packets have another type.
 const OPUS_PAYLOAD_TYPE: u8 = 97;
 
-mod buffer;
 pub(crate) mod couch_mirror;
 mod encoder;
 pub(crate) mod headphones;
@@ -74,8 +70,7 @@ pub(crate) mod microphone_stream;
 mod night;
 pub(crate) mod party;
 pub(crate) mod pcm;
-mod pulse_server;
-mod record;
+pub(crate) mod pipewire;
 mod redundancy;
 mod tee;
 
@@ -162,107 +157,23 @@ impl AudioChannels {
 			Self::Stereo
 		})
 	}
-
-	pub fn map(&self) -> pulse::ChannelMap {
-		match self {
-			AudioChannels::Surround51 => pulse::ChannelMap::new([
-				pulse::ChannelPosition::FrontLeft,
-				pulse::ChannelPosition::FrontRight,
-				pulse::ChannelPosition::FrontCenter,
-				pulse::ChannelPosition::Lfe,
-				pulse::ChannelPosition::RearLeft,
-				pulse::ChannelPosition::RearRight,
-			]),
-			AudioChannels::Surround71 => pulse::ChannelMap::new([
-				pulse::ChannelPosition::FrontLeft,
-				pulse::ChannelPosition::FrontRight,
-				pulse::ChannelPosition::FrontCenter,
-				pulse::ChannelPosition::Lfe,
-				pulse::ChannelPosition::RearLeft,
-				pulse::ChannelPosition::RearRight,
-				pulse::ChannelPosition::SideLeft,
-				pulse::ChannelPosition::SideRight,
-			]),
-			AudioChannels::Surround714 => pulse::ChannelMap::new([
-				pulse::ChannelPosition::FrontLeft,
-				pulse::ChannelPosition::FrontRight,
-				pulse::ChannelPosition::FrontCenter,
-				pulse::ChannelPosition::Lfe,
-				pulse::ChannelPosition::RearLeft,
-				pulse::ChannelPosition::RearRight,
-				pulse::ChannelPosition::SideLeft,
-				pulse::ChannelPosition::SideRight,
-				pulse::ChannelPosition::TopFrontLeft,
-				pulse::ChannelPosition::TopFrontRight,
-				pulse::ChannelPosition::TopRearLeft,
-				pulse::ChannelPosition::TopRearRight,
-			]),
-			AudioChannels::Stereo => pulse::ChannelMap::stereo(),
-		}
-	}
-
-	pub fn map_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"front-left,front-right,front-center,lfe,rear-left,rear-right",
-			AudioChannels::Surround71 => {
-				c"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right"
-			},
-			AudioChannels::Surround714 => {
-				c"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right,top-front-left,top-front-right,top-rear-left,top-rear-right"
-			},
-			AudioChannels::Stereo => c"front-left,front-right",
-		}
-	}
-
-	pub fn port_as_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"Surround 5.1 Output",
-			AudioChannels::Surround71 => c"Surround 7.1 Output",
-			AudioChannels::Surround714 => c"Surround 7.1.4 Output",
-			AudioChannels::Stereo => c"Stereo Output",
-		}
-	}
-
-	pub fn count_as_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"6",
-			AudioChannels::Surround71 => c"8",
-			AudioChannels::Surround714 => c"12",
-			AudioChannels::Stereo => c"2",
-		}
-	}
 }
 
-/// The rate the sink runs at, and the one the encoder expects. Streams at any other rate are
-/// resampled to it.
+/// The rate the sink runs at, and the one the encoder expects. PipeWire resamples streams at any
+/// other rate to it.
 pub(crate) const SINK_SAMPLE_RATE: u32 = 48_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SinkSpec {
-	/// Format / Encoding of individual samples.
-	pub format: pulse::SampleFormat,
-	/// Number of independent channels.
-	pub channels: AudioChannels,
-	/// Number of samples per second (and per channel).
-	pub sample_rate: u32,
-}
+/// The audio clock's tick rate when the client asks for no supported packet duration: 5 ms frames.
+/// Packets of 10 ms tick at 100 Hz.
+pub(crate) const DEFAULT_CLOCK_RATE_HZ: u32 = 200;
 
-impl SinkSpec {
-	pub fn new(channels: AudioChannels) -> Self {
-		Self {
-			format: pulse::SampleFormat::Float32Le,
-			channels,
-			sample_rate: SINK_SAMPLE_RATE,
-		}
-	}
+/// A buffer of interleaved f32 samples ready for Opus encoding.
+pub(crate) struct AudioFrame {
+	/// Interleaved f32 samples for the negotiated channel count.
+	pub buf: Vec<f32>,
 
-	pub fn as_pulse_spec(&self) -> pulse::SampleSpec {
-		pulse::SampleSpec {
-			format: self.format,
-			channels: self.channels as u8,
-			sample_rate: self.sample_rate,
-		}
-	}
+	/// Capture timestamp in milliseconds since the audio clock started.
+	pub capture_ts_ms: u64,
 }
 
 /// Opus multistream configuration for a specific channel layout.
@@ -433,7 +344,7 @@ impl AudioStreamContext {
 		match self.codec {
 			AudioCodec::Opus => match self.packet_duration_ms {
 				5 | 10 => self.packet_duration_ms * 1000,
-				_ => 1_000_000 / pulse_server::DEFAULT_CLOCK_RATE_HZ,
+				_ => 1_000_000 / DEFAULT_CLOCK_RATE_HZ,
 			},
 			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
 		}
@@ -457,8 +368,12 @@ impl AudioStreamContext {
 }
 
 pub(crate) struct AudioStream {
-	pulse_socket: UnixListener,
+	/// The session's own PipeWire: the applications' audio server.
+	pipewire: PipeWireAudio,
+	/// The socket of PipeWire's PulseAudio server, for PulseAudio applications.
 	pub pulse_socket_path: PathBuf,
+	/// The PipeWire socket, for native PipeWire and ALSA applications.
+	pub pipewire_socket_path: PathBuf,
 	udp_socket: tokio::net::UdpSocket,
 	microphone: bool,
 	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
@@ -477,20 +392,21 @@ pub(crate) struct AudioStream {
 impl AudioStream {
 	/// The channels the session captures for a stream in `channels`.
 	fn capture_channels(&self, channels: AudioChannels) -> AudioChannels {
-		if (self.surround_capture || self.headphone_surround) && channels == AudioChannels::Stereo {
-			AudioChannels::Surround71
-		} else {
-			channels
-		}
+		capture_channels(self.surround_capture || self.headphone_surround, channels)
 	}
 
-	/// `session_name` names the PulseAudio socket directory
-	/// (`$XDG_RUNTIME_DIR/<session_name>/pulse`), so two session managers in
-	/// one user session (Moonshine and `moonshine-bench`) do not share it.
+	/// `session_name` names the folder of the audio sockets (`$XDG_RUNTIME_DIR/<session_name>`), so
+	/// two session managers in one user session (Moonshine and `moonshine-bench`) do not share it.
+	///
+	/// The audio server starts here, before the application: some applications look for a sink
+	/// only when they start. `channels` are the session's, from the launch, and
+	/// `headphone_surround` is the owner's launch setting.
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
 		session_name: &str,
+		channels: AudioChannels,
+		headphone_surround: bool,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
@@ -507,34 +423,37 @@ impl AudioStream {
 			false => None,
 		};
 
-		// Create the socket directory for the PulseAudio server.
-		let pulse_socket_dir = dirs::runtime_dir()
-			.ok_or_else(|| tracing::error!("Failed to get runtime directory for PulseAudio socket"))?
-			.join(session_name)
-			.join("pulse");
-		std::fs::create_dir_all(&pulse_socket_dir)
-			.map_err(|e| tracing::error!("Failed to create pulse socket directory: {e}"))?;
-		let pulse_socket_path = pulse_socket_dir.join("native");
+		let session_dir = dirs::runtime_dir()
+			.ok_or_else(|| tracing::error!("Failed to get runtime directory for the audio sockets"))?
+			.join(session_name);
+		let capture = capture_channels(config.headphone_surround || headphone_surround, channels);
 
-		// Remove any stale socket file from a previous session.
-		let _ = std::fs::remove_file(&pulse_socket_path);
-
-		// Bind the PulseAudio socket before launching the application so that
-		// the app can connect as soon as it starts.
-		let pulse_socket = UnixListener::bind(&pulse_socket_path)
-			.map_err(|e| tracing::error!("Failed to bind PulseAudio socket: {e}"))?;
-
-		tracing::debug!("Listening for audio messages on {}", pulse_socket_path.display());
+		let pipewire = {
+			let (dir, stop) = (session_dir.clone(), stop.clone());
+			let microphone = config.microphone;
+			tokio::task::spawn_blocking(move || PipeWireAudio::start(&dir, capture, microphone, stop))
+				.await
+				.map_err(|e| e.to_string())
+				.and_then(|result| result)
+				.map_err(|e| {
+					tracing::error!(
+						"The session's PipeWire did not start: {e}. Moonshine needs pipewire and wireplumber 0.5 or later; run `moonshine --healthcheck`."
+					)
+				})?
+		};
+		tracing::info!("The session's own PipeWire runs at {}.", pipewire.socket().display());
+		let (pulse_socket_path, pipewire_socket_path) = (pipewire.pulse_socket(), pipewire.socket());
 
 		Ok(AudioStream {
-			pulse_socket,
+			pipewire,
 			pulse_socket_path,
+			pipewire_socket_path,
 			udp_socket,
 			microphone: config.microphone,
 			microphone_socket,
 			party_audio: config.party_audio,
 			night_mode: false,
-			headphone_surround: false,
+			headphone_surround,
 			surround_capture: config.headphone_surround,
 			stop,
 		})
@@ -640,22 +559,23 @@ impl AudioStream {
 			repeats,
 		);
 
-		// Create frame channels for PulseServer and encoder communication.
+		// Create frame channels for the audio clock and encoder communication.
 		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
 
-		// Spawn PulseServer immediately (no gating — it just mixes audio, no network impact).
-		PulseServer::spawn(
-			self.pulse_socket,
-			capture,
-			context.packet_duration_ms,
-			frame_tx,
-			frame_recycle_rx,
-			port.tee.clone(),
-			microphone,
-			self.stop.clone(),
-		)
-		.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?;
+		// Start the audio server's clock immediately (no gating — it just mixes audio, no network
+		// impact).
+		self.pipewire
+			.run(
+				capture,
+				context.packet_duration_ms,
+				frame_tx,
+				frame_recycle_rx,
+				port.tee.clone(),
+				microphone,
+				self.stop.clone(),
+			)
+			.map_err(|e| tracing::error!("Failed to start the session's PipeWire clock: {e}"))?;
 
 		// Spawn audio encoder — gated behind start.
 		AudioEncoder::spawn(
@@ -682,6 +602,16 @@ impl AudioStream {
 		)?;
 
 		Ok((start, handle, port))
+	}
+}
+
+/// The channels a session captures for a stream in `channels`: 7.1 for a stereo stream with
+/// headphone surround.
+fn capture_channels(surround: bool, channels: AudioChannels) -> AudioChannels {
+	if surround && channels == AudioChannels::Stereo {
+		AudioChannels::Surround71
+	} else {
+		channels
 	}
 }
 
@@ -824,7 +754,7 @@ impl AudioPort {
 	}
 
 	/// Start a guest's encoder and sender, on the session's sound. A guest gets the owner's layout
-	/// and packet duration, which the PulseAudio server mixes for; its encryption is its own. They
+	/// and packet duration, which the audio clock ticks for; its encryption is its own. They
 	/// wait for the returned start signal.
 	pub fn start_guest(
 		&self,
@@ -992,7 +922,6 @@ mod tests {
 			"12,12,0,0,1,2,3,4,5,6,7,8,9,10,11"
 		);
 		assert_eq!(AudioChannels::try_from(12), Ok(AudioChannels::Surround714));
-		assert_eq!(AudioChannels::Surround714.map().num_channels(), 12);
 	}
 
 	#[test]

@@ -1285,7 +1285,7 @@ impl Webserver {
 		};
 
 		// TODO: localAudioPlayMode (host_audio) is not yet supported with the
-		// per-session PulseServer approach.
+		// per-session PipeWire approach.
 
 		let surround_audio_info: u32 = params
 			.remove("surroundAudioInfo")

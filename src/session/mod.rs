@@ -170,7 +170,7 @@ impl SessionState {
 /// Initialized session state — components created, compositor and app not yet started.
 pub(crate) struct InitializedSession {
 	context: SessionContext,
-	/// Names the application's systemd unit and the PulseAudio socket directory
+	/// Names the application's systemd unit and the audio socket directory
 	/// (see `SessionManager::new`).
 	session_name: String,
 	compositor: Compositor,
@@ -213,9 +213,16 @@ impl InitializedSession {
 			..CompositorContext::from(&context)
 		};
 		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
-		let mut audio = AudioStream::new(audio_config, address.clone(), &session_name, stop.clone()).await?;
+		let mut audio = AudioStream::new(
+			audio_config,
+			address.clone(),
+			&session_name,
+			context.audio_channels,
+			context.extensions.headphone_surround,
+			stop.clone(),
+		)
+		.await?;
 		audio.night_mode = context.extensions.night_mode;
-		audio.headphone_surround = context.extensions.headphone_surround;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -276,11 +283,13 @@ impl InitializedSession {
 		let launched_compositor = compositor.launch()?;
 		let ready = launched_compositor.ready();
 		let pulse_socket_path = audio.pulse_socket_path.clone();
+		let pipewire_socket_path = audio.pipewire_socket_path.clone();
 
 		let application = Application::spawn(
 			context.application.clone(),
 			ApplicationContext {
 				pulse_socket_path,
+				pipewire_socket_path,
 				xdisplay: ready.xdisplay,
 				wayland_display: ready.wayland_display.clone(),
 				compositor_env: ready.env.clone(),

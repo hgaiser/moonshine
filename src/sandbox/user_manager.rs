@@ -11,7 +11,7 @@
 //!   this needs a delegated cgroup (`Delegate=yes` in Moonshine's service);
 //! - with a target of Moonshine's own instead of `default.target`, so that it does not start the
 //!   desktop's user services. PipeWire is masked: it would take the audio of the games, which
-//!   must go to Moonshine's PulseAudio server.
+//!   must go to the session's own PipeWire (bound into the private runtime folder).
 //!
 //! The init (PID 1 of the sandbox) starts the manager before the application, and waits until it
 //! is ready. When the application exits, the init stops it with every other process. When the
