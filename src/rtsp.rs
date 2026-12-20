@@ -17,6 +17,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoDynamicRange;
@@ -160,51 +161,11 @@ impl RtspServer {
 
 	#[allow(clippy::result_unit_err)]
 	pub fn description(&self) -> String {
-		// This is a very simple SDP description, the minimal that Moonlight requires.
-		// TODO: Fill this based on server settings.
-		// TODO: Use:
-		//       "a=x-ss-general.featureFlags: <FEATURE FLAGS>"
-		//       "x-nv-video[0].refPicInvalidation=1"
-		//       "a=rtpmap:98 AV1/90000" (For AV1 support)
-		//       "a=fmtp:97 surround-params=<SURROUND PARAMS>"
-		//       "<AUDIO STREAM MAPPING>"
-		let mut result = String::new();
+		self.description_for_surround_params(None)
+	}
 
-		result.push_str(&format!("a=x-ss-general.featureFlags:{}\n", self.capabilities()));
-		result.push_str(&format!(
-			"a=x-ss-general.encryptionSupported:{}\n",
-			self.encryption_flags_supported()
-		));
-		result.push_str("sprop-parameter-sets=AAAAAU\n");
-		result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
-		result.push_str("a=rtpmap:98 AV1/90000\n");
-		result.push_str("a=fmtp:96 packetization-mode=1\n");
-
-		// Emit surround-params for each Opus configuration.
-		// Moonlight selects the appropriate config at ANNOUNCE based on channel count and quality.
-		// Values are packed as single digits with no separators, matching moonlight-common-c's
-		// parseOpusConfigFromParamString() which reads one digit character at a time.
-		for (i, config) in ALL_AUDIO_CONFIGS.iter().enumerate() {
-			// GFE advertises an incorrect mapping for normal quality surround configurations,
-			// rotating LFE (index 3) to the end. Moonlight undoes this rotation after parsing.
-			// We must apply the same rotation for normal quality 5.1 and 7.1 configs.
-			let mut mapping = config.mapping;
-			let is_normal_surround = i == 2 || i == 4; // SURROUND51 or SURROUND71
-			if is_normal_surround && config.channels >= AudioChannels::Surround51 {
-				mapping[3..config.channels as usize].rotate_left(1);
-			}
-
-			let mut params = format!(
-				"{}{}{}",
-				config.channels as usize, config.streams, config.coupled_streams
-			);
-			for &m in mapping.iter().take(config.channels as usize) {
-				params.push_str(&format!("{}", m));
-			}
-			result.push_str(&format!("a=fmtp:97 surround-params={}\n", params));
-		}
-
-		result
+	fn description_for_surround_params(&self, surround_params: Option<SurroundParams>) -> String {
+		format_sdp_description(self.capabilities(), self.encryption_flags_supported(), surround_params)
 	}
 
 	fn handle_options_request(
@@ -295,7 +256,14 @@ impl RtspServer {
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let description = self.description();
+		let surround_params = self
+			.session_manager
+			.get_session_context()
+			.await
+			.ok()
+			.flatten()
+			.and_then(|ctx| ctx.surround_params);
+		let description = self.description_for_surround_params(surround_params);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -481,20 +449,22 @@ impl RtspServer {
 		let audio_quality: u8 =
 			get_optional_sdp_attribute(&sdp_session, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
 
+		let session_ctx = self.session_manager.get_session_context().await.ok().flatten();
 		let (channels, channel_mask) = if surround_enable != 0 {
 			let audio_channels = AudioChannels::from_wire_or_stereo(surround_channels);
 
 			(audio_channels, surround_mask)
 		} else {
 			// Fall back to the values from the HTTP launch request.
-			let ctx = self.session_manager.get_session_context().await;
-			match ctx {
-				Ok(Some(session_ctx)) => (session_ctx.audio_channels, session_ctx.audio_channel_mask),
-				_ => (AudioChannels::Stereo, 0x3),
+			match session_ctx.as_ref() {
+				Some(session_ctx) => (session_ctx.audio_channels, session_ctx.audio_channel_mask),
+				None => (AudioChannels::Stereo, 0x3),
 			}
 		};
+		let surround_params = session_ctx.and_then(|ctx| ctx.surround_params);
 		let high_quality = audio_quality != 0;
-		let audio_config = AudioConfig::from_channels(channels, channel_mask, high_quality);
+		let audio_config =
+			AudioConfig::from_channels_with_surround_params(channels, channel_mask, high_quality, surround_params);
 
 		tracing::debug!(
 			"Audio config: {} channels, mask=0x{:x}, high_quality={}, config={:?}",
@@ -655,6 +625,51 @@ impl RtspServer {
 	}
 }
 
+fn format_sdp_description(
+	capabilities: u8,
+	encryption_flags_supported: u8,
+	surround_params: Option<SurroundParams>,
+) -> String {
+	// This is a very simple SDP description, the minimal that Moonlight requires.
+	let mut result = String::new();
+
+	result.push_str(&format!("a=x-ss-general.featureFlags:{capabilities}\n"));
+	result.push_str(&format!(
+		"a=x-ss-general.encryptionSupported:{encryption_flags_supported}\n"
+	));
+	result.push_str("sprop-parameter-sets=AAAAAU\n");
+	result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
+	result.push_str("a=rtpmap:98 AV1/90000\n");
+	result.push_str("a=fmtp:96 packetization-mode=1\n");
+
+	// Emit surround-params for each Opus configuration.
+	// Moonlight selects the appropriate config at ANNOUNCE based on channel count and quality.
+	// Values are packed as single digits with no separators, matching moonlight-common-c's
+	// parseOpusConfigFromParamString() which reads one digit character at a time.
+	for (i, config) in ALL_AUDIO_CONFIGS.iter().enumerate() {
+		let (streams, coupled_streams, mut mapping) = match surround_params {
+			Some(sp) if sp.channels == config.channels => (sp.streams, sp.coupled_streams, sp.mapping),
+			_ => (config.streams, config.coupled_streams, config.mapping),
+		};
+
+		// GFE advertises an incorrect mapping for normal quality surround configurations,
+		// rotating LFE (index 3) to the end. Moonlight undoes this rotation after parsing.
+		// We must apply the same rotation for normal quality 5.1 and 7.1 configs.
+		let is_normal_surround = i == 2 || i == 4; // SURROUND51 or SURROUND71
+		if is_normal_surround && config.channels >= AudioChannels::Surround51 {
+			mapping[3..config.channels as usize].rotate_left(1);
+		}
+
+		let mut params = format!("{}{}{}", config.channels as usize, streams, coupled_streams);
+		for &m in mapping.iter().take(config.channels as usize) {
+			params.push_str(&format!("{m}"));
+		}
+		result.push_str(&format!("a=fmtp:97 surround-params={params}\n"));
+	}
+
+	result
+}
+
 fn rtsp_response(
 	cseq: i32,
 	version: rtsp_types::Version,
@@ -754,5 +769,40 @@ mod tests {
 		assert_eq!(reference_frames(0, 120), 16);
 		assert_eq!(reference_frames(0, 10), 4);
 		assert_eq!(reference_frames(3, 60), 3);
+	}
+
+	#[test]
+	fn describe_advertises_negotiated_51_surround_params_for_moonlight() {
+		// Default (no surroundParams): emits standard normal (rotated) and high-quality (6 uncoupled).
+		let default_sdp = format_sdp_description(3, 5, None);
+		let default_51: Vec<&str> = default_sdp
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|val| val.starts_with('6'))
+			.collect();
+		assert_eq!(default_51, vec!["642014235", "660012345"]);
+
+		// With webOS surroundParams=642014523:
+		// 1st 6-ch entry (normal quality) is GFE-rotated so moonlight-common-c un-rotates to [0,1,4,5,2,3].
+		// 2nd 6-ch entry (high quality) is unrotated so moonlight-common-c parses [0,1,4,5,2,3] directly.
+		let sp = SurroundParams::parse("642014523").unwrap();
+		let sdp = format_sdp_description(3, 5, Some(sp));
+		let negotiated_51: Vec<&str> = sdp
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|val| val.starts_with('6'))
+			.collect();
+		assert_eq!(negotiated_51, vec!["642014235", "642014523"]);
+
+		// Simulate moonlight-common-c parseOpusConfigurations() on the 2nd (high-quality) entry:
+		let hq_bytes = negotiated_51[1].as_bytes();
+		let hq_channels = hq_bytes[0] - b'0';
+		let hq_streams = hq_bytes[1] - b'0';
+		let hq_coupled = hq_bytes[2] - b'0';
+		let hq_mapping: Vec<u8> = hq_bytes[3..].iter().map(|b| b - b'0').collect();
+		assert_eq!(hq_channels, 6);
+		assert_eq!(hq_streams, 4);
+		assert_eq!(hq_coupled, 2);
+		assert_eq!(hq_mapping, vec![0, 1, 4, 5, 2, 3]);
 	}
 }
