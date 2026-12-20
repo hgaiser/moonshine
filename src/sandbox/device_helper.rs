@@ -305,12 +305,33 @@ impl DeviceHelper {
 		let Ok(tasks) = read_dir_at(&self.host_proc, &format!("{pid}/task")) else {
 			return children;
 		};
+		let mut supported = false;
 		for task in tasks {
 			if let Ok(text) = read_at(&self.host_proc, &format!("{pid}/task/{task}/children")) {
+				supported = true;
 				children.extend(text.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
 			}
 		}
+		if !supported {
+			// Kernels without CONFIG_PROC_CHILDREN (Unraid, for one) have no `children` file: find
+			// the children by the parent of each process instead.
+			children = self.children_by_ppid(pid);
+		}
 		children
+	}
+
+	/// The processes whose parent is `pid`, from the `ppid` field of each `<pid>/stat`.
+	fn children_by_ppid(&self, pid: i32) -> Vec<i32> {
+		let Ok(entries) = read_dir_at(&self.host_proc, ".") else {
+			return Vec::new();
+		};
+		entries
+			.iter()
+			.filter_map(|entry| entry.parse::<i32>().ok())
+			.filter(|&child| {
+				read_at(&self.host_proc, &format!("{child}/stat")).is_ok_and(|stat| parent_of(&stat) == Some(pid))
+			})
+			.collect()
 	}
 }
 
@@ -388,6 +409,13 @@ fn openat(dir: &OwnedFd, path: &str, flags: libc::c_int) -> io::Result<OwnedFd> 
 	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// The parent pid in the text of `/proc/<pid>/stat`. The command name (field 2) is in parentheses
+/// and can hold spaces and `)`, so the fields are counted from its last `)`: state, then ppid.
+fn parent_of(stat: &str) -> Option<i32> {
+	let rest = &stat[stat.rfind(')')? + 1..];
+	rest.split_whitespace().nth(1)?.parse().ok()
+}
+
 fn read_at(dir: &OwnedFd, path: &str) -> io::Result<String> {
 	let fd = openat(dir, path, libc::O_RDONLY)?;
 	let mut file = std::fs::File::from(fd);
@@ -429,6 +457,14 @@ fn read_dir_at(dir: &OwnedFd, path: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn parent_of_stat() {
+		assert_eq!(parent_of("353 (steam) S 313 353 1 0 -1"), Some(313));
+		// A command name with spaces and parentheses.
+		assert_eq!(parent_of("42 (a b) (c)) R 7 42 1 0"), Some(7));
+		assert_eq!(parent_of("garbage"), None);
+	}
 
 	#[test]
 	fn requests_are_parsed() {

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+- Pass gamepads into nested containers, such as Steam's runtime, on kernels built without `CONFIG_PROC_CHILDREN` (Unraid, for one). Games there saw no gamepad.
 
 ## [v0.22.0] - 07-12-2026
 
