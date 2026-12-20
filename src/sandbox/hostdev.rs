@@ -8,6 +8,10 @@
 //! - The `hidraw` nodes of gamepads: Moonshine's pads of other sessions, and the computer's own
 //!   controllers unless the application has `host_gamepads`.
 //!
+//! It also leaves out the entries that Moonshine itself cannot look up: bwrap could not bind them,
+//! and one such entry would stop the whole sandbox from starting. A mandatory access control policy
+//! that confines Moonshine, for example in a container, can hide most of `/dev` from it.
+//!
 //! Folders (`/dev/dri`, `/dev/snd`, `/dev/bus/usb`, ...) are bound as folders, so their hotplug
 //! works. A new node directly in `/dev` (for example a `hidraw` or `ttyACM` node of a device that is
 //! plugged in later) comes through the device task, with the same rules.
@@ -56,14 +60,27 @@ pub(super) fn initial_entries(host_gamepads: bool) -> Vec<Entry> {
 				}
 				return Some(Entry::Symlink(path.clone(), std::fs::read_link(&path).ok()?));
 			}
-			if file_type.is_dir() {
-				return (!OWN_ENTRIES.contains(&name.as_str())).then_some(Entry::Bind(path));
-			}
-			(!is_hidden(&name, host_gamepads)).then_some(Entry::Bind(path))
+			let wanted = if file_type.is_dir() {
+				!OWN_ENTRIES.contains(&name.as_str())
+			} else {
+				!is_hidden(&name, host_gamepads)
+			};
+			(wanted && can_look_up(&path)).then_some(Entry::Bind(path))
 		})
 		.collect();
 	result.sort_by(|a, b| entry_path(a).cmp(entry_path(b)));
 	result
+}
+
+/// Whether Moonshine can look up `path`, as bwrap does before it binds it.
+fn can_look_up(path: &Path) -> bool {
+	match path.symlink_metadata() {
+		Ok(_) => true,
+		Err(e) => {
+			tracing::debug!("The sandbox does not get {}: {e}.", path.display());
+			false
+		},
+	}
 }
 
 fn entry_path(entry: &Entry) -> &Path {
@@ -289,6 +306,22 @@ mod tests {
 		assert!(is_hidden("null", false));
 		assert!(!is_hidden("ttyACM0", false));
 		assert!(!is_hidden("nvidia0", false));
+	}
+
+	#[test]
+	fn entries_that_cannot_be_looked_up_are_left_out() {
+		use std::os::unix::fs::PermissionsExt;
+		let folder = tempfile::tempdir().unwrap();
+		let locked = folder.path().join("locked");
+		std::fs::create_dir(&locked).unwrap();
+		std::fs::write(locked.join("node"), b"").unwrap();
+		assert!(can_look_up(&locked.join("node")));
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+		// root looks up anything.
+		let root = rustix::process::geteuid().is_root();
+		assert_eq!(can_look_up(&locked.join("node")), root);
+		assert!(!can_look_up(&folder.path().join("missing")));
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 	}
 
 	#[test]
