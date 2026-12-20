@@ -688,7 +688,7 @@ async fn run_benchmark(
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
 		CompositorConfig::default(),
-		// Ports, unit name and PulseAudio socket of its own, so a benchmark does
+		// Ports, unit name and PipeWire of its own, so a benchmark does
 		// not disturb a Moonshine server (and its session) of the same user.
 		VideoStreamConfig {
 			port: 0,

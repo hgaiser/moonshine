@@ -647,8 +647,8 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 	Some((cgroup, manager))
 }
 
-/// The private runtime folder: the session's folder (its audio sockets) and the compositor's
-/// Wayland socket stay. The desktop's other sockets (PipeWire, PulseAudio, the user manager) do
+/// The private runtime folder: the session's folder (its PipeWire) and the compositor's Wayland
+/// socket stay. The desktop's other sockets (PipeWire, PulseAudio, the user manager) do
 /// not: a game's audio must not reach the desktop's speakers.
 ///
 /// The desktop's session bus stays. With a user manager, it is at [`user_manager::HOST_BUS`], for
@@ -670,6 +670,14 @@ fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> 
 	binds.retain(|path| path.starts_with(&dir) && path.exists());
 	binds.sort();
 	let mut binds: Vec<(PathBuf, PathBuf)> = binds.into_iter().map(|path| (path.clone(), path)).collect();
+	// The session's PipeWire, also at the standard places, for clients that do not read
+	// `PIPEWIRE_REMOTE` or `PULSE_SERVER` (such as Steam's container).
+	for entry in ["pipewire-0", "pulse"] {
+		let source = dir.join(spec.session_name).join(entry);
+		if source.exists() {
+			binds.push((source, dir.join(entry)));
+		}
+	}
 	let bus = dir.join("bus");
 	match manager {
 		Some(manager) if manager.fallback_bus.is_some() => binds.push((bus, dir.join(user_manager::HOST_BUS))),
@@ -1170,9 +1178,10 @@ mod tests {
 	fn the_runtime_folder_is_private_without_a_user_manager() {
 		let runtime = tempfile::tempdir().unwrap();
 		let dir = runtime.path();
-		for entry in ["moonshine", "pipewire-0", "pulse"] {
+		for entry in ["moonshine", "moonshine/pulse", "pipewire-0", "pulse"] {
 			std::fs::create_dir(dir.join(entry)).unwrap();
 		}
+		std::fs::write(dir.join("moonshine/pipewire-0"), b"").unwrap();
 		for entry in ["wayland-1", "wayland-1.lock", "bus"] {
 			std::fs::write(dir.join(entry), b"").unwrap();
 		}
@@ -1195,7 +1204,9 @@ mod tests {
 				same("moonshine"),
 				same("wayland-1"),
 				same("wayland-1.lock"),
-				same("bus")
+				(dir.join("moonshine/pipewire-0"), dir.join("pipewire-0")),
+				(dir.join("moonshine/pulse"), dir.join("pulse")),
+				same("bus"),
 			]
 		);
 	}

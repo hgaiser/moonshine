@@ -183,8 +183,8 @@ pub enum SessionShutdownReason {
 	VideoEncoderStopped,
 	/// Audio packet handler stopped unexpectedly.
 	AudioPacketHandlerStopped,
-	/// PulseAudio server stopped unexpectedly.
-	PulseServerStopped,
+	/// The session's PipeWire stopped unexpectedly.
+	AudioServerStopped,
 	/// Audio encoder stopped unexpectedly.
 	AudioEncoderStopped,
 	/// Control stream stopped unexpectedly.
@@ -206,7 +206,7 @@ struct SessionManagerInner {
 	/// The Vulkan objects every session shares (see `crate::gpu`).
 	gpu: GpuContext,
 
-	/// Names the sessions' systemd unit and PulseAudio socket directory.
+	/// Names the sessions' systemd unit and audio socket directory.
 	session_name: String,
 
 	/// Configuration for the video stream.
@@ -384,8 +384,8 @@ pub struct SessionManager {
 
 impl SessionManager {
 	/// `session_name` names the application's transient systemd unit
-	/// (`<session_name>-session.service`) and the PulseAudio socket directory
-	/// (`$XDG_RUNTIME_DIR/<session_name>/pulse`). The server uses `"moonshine"`.
+	/// (`<session_name>-session.service`) and the folder of the session's PipeWire
+	/// (`$XDG_RUNTIME_DIR/<session_name>`). The server uses `"moonshine"`.
 	/// Another session manager in the same user session, such as
 	/// `moonshine-bench`, needs a name of its own: starting a session stops a
 	/// leftover unit of the same name and replaces the socket, which would end

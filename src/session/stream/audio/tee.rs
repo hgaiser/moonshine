@@ -1,6 +1,6 @@
 //! The session's sound for every guest's encoder.
 //!
-//! The PulseAudio server mixes the session's sound once and hands each frame to the owner's
+//! The audio clock takes the session's mixed sound once and hands each frame to the owner's
 //! encoder. Before it does, it gives a copy to each guest's encoder through the tee. A guest whose
 //! encoder is behind misses the frame, as the owner's would; nobody waits for it.
 
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
-use super::pulse_server::AudioFrame;
+use super::AudioFrame;
 
 /// How many frames a guest's encoder may have waiting.
 const DEPTH: usize = 3;

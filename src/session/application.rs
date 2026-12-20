@@ -207,8 +207,10 @@ const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
 /// Runtime context required to launch an application.
 pub(crate) struct ApplicationContext {
-	/// Path to the PulseAudio socket created by the audio stream.
+	/// The socket of the session's PipeWire PulseAudio server.
 	pub pulse_socket_path: PathBuf,
+	/// The socket of the session's PipeWire.
+	pub pipewire_socket_path: PathBuf,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -354,13 +356,15 @@ fn make_envs(
 				.ok_or_else(|| tracing::error!("Failed to get parent directory of PulseAudio socket."))?
 				.to_string_lossy()
 		),
+		// Native PipeWire clients (and ALSA, through the PipeWire ALSA plugin) connect to the
+		// session's PipeWire, also outside a sandbox.
+		format!("PIPEWIRE_REMOTE={}", context.pipewire_socket_path.display()),
 		format!("DISPLAY=:{}", context.xdisplay),
 		format!("WAYLAND_DISPLAY={}", context.wayland_display),
-		// Force Proton to use winepulse.drv instead of winepipewire.drv,
-		// so it respects PULSE_SERVER and routes audio through Moonshine.
+		// Proton and SDL go through the session's PipeWire PulseAudio server, the path that is
+		// tested most. Proton's winepipewire.drv and SDL's PipeWire backend also reach the session's
+		// PipeWire through PIPEWIRE_REMOTE. SDL2 reads SDL_AUDIODRIVER, SDL3 reads SDL_AUDIO_DRIVER.
 		"PROTON_USE_PIPEWIRE=0".to_string(),
-		// The same for SDL, which prefers PipeWire: its PulseAudio backend follows PULSE_SERVER.
-		// SDL2 reads SDL_AUDIODRIVER, SDL3 reads SDL_AUDIO_DRIVER.
 		"SDL_AUDIODRIVER=pulseaudio".to_string(),
 		"SDL_AUDIO_DRIVER=pulseaudio".to_string(),
 	];
@@ -497,6 +501,7 @@ mod tests {
 	fn test_context() -> ApplicationContext {
 		ApplicationContext {
 			pulse_socket_path: PathBuf::from("/run/user/1000/moonshine/pulse/native"),
+			pipewire_socket_path: PathBuf::from("/run/user/1000/moonshine/pipewire-0"),
 			xdisplay: 0,
 			wayland_display: "wayland-1".to_string(),
 			compositor_env: Vec::new(),

@@ -69,9 +69,13 @@ overrides:
       - libstdc++6
       - libgcc-s1
       - libwayland-client0
+      - libpipewire-0.3-0t64 | libpipewire-0.3-0
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      - pipewire
+      - wireplumber
   rpm:
     depends:
       - glibc
@@ -81,6 +85,10 @@ overrides:
       - libstdc++
       - libgcc
       - libwayland-client
+      - pipewire-libs
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      - pipewire
+      - wireplumber

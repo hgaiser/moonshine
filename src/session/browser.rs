@@ -328,7 +328,7 @@ async fn run_browser_client(
 	}
 }
 
-/// The next microphone state, or never when the session has no microphone (or the pulse server
+/// The next microphone state, or never when the session has no microphone (or the audio clock
 /// stopped).
 async fn microphone_changed(wanted: &mut Option<watch::Receiver<Option<String>>>) -> Option<Option<String>> {
 	if let Some(receiver) = wanted
