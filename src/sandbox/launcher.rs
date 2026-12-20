@@ -210,9 +210,7 @@ impl SandboxedApplication {
 			profile_home: spec.profile_home.clone(),
 			working_directory: spec.working_directory.clone(),
 			steam_helpers: spec.steam_integration,
-			private_runtime: user_manager
-				.as_ref()
-				.map(|(_, manager)| private_runtime(manager, &spec)),
+			private_runtime: private_runtime(user_manager.as_ref().map(|(_, manager)| manager), &spec),
 			x11_sockets: x11_sockets(),
 			x11_locks: x11_locks(),
 		};
@@ -461,7 +459,7 @@ pub(super) struct MountPlan {
 	pub working_directory: Option<String>,
 	/// Whether to add Moonshine's `steamos-session-select` in [`STEAM_HELPERS`].
 	pub steam_helpers: bool,
-	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
+	/// A private `$XDG_RUNTIME_DIR`, so that the application cannot reach the desktop's sockets.
 	pub private_runtime: Option<PrivateRuntime>,
 	/// The host's X11 sockets, bound in the sandbox's own `/tmp/.X11-unix`.
 	pub x11_sockets: Vec<PathBuf>,
@@ -474,10 +472,9 @@ pub(super) struct MountPlan {
 #[derive(Debug, Default)]
 pub(super) struct PrivateRuntime {
 	pub dir: PathBuf,
-	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
-	pub binds: Vec<PathBuf>,
-	/// The desktop's session bus, kept at [`user_manager::HOST_BUS`].
-	pub host_bus: Option<PathBuf>,
+	/// The host's entries to keep, each with its place in the sandbox: the session's folder, the
+	/// compositor's Wayland socket and the desktop's session bus.
+	pub binds: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The bwrap arguments, without the command.
@@ -531,11 +528,8 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
-		for path in &runtime.binds {
-			push(&[&"--bind", path, path]);
-		}
-		if let Some(bus) = &runtime.host_bus {
-			push(&[&"--bind", bus, &runtime.dir.join(user_manager::HOST_BUS)]);
+		for (source, target) in &runtime.binds {
+			push(&[&"--bind", source, target]);
 		}
 	}
 	if plan.steam_helpers {
@@ -596,11 +590,7 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
 		return None;
 	};
-	let runtime_dir = env_value(&spec.envs, "XDG_RUNTIME_DIR")
-		.map(PathBuf::from)
-		.or_else(dirs::runtime_dir)
-		.filter(|dir| dir.is_absolute());
-	let Some(runtime_dir) = runtime_dir else {
+	let Some(runtime_dir) = runtime_dir(spec) else {
 		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
 		return None;
 	};
@@ -620,24 +610,45 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 	Some((cgroup, manager))
 }
 
-/// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
-/// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
-/// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
-fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateRuntime {
-	let dir = Path::new(&manager.runtime_dir);
+/// The private runtime folder: the session's folder (its audio sockets) and the compositor's
+/// Wayland socket stay. The desktop's other sockets (PipeWire, PulseAudio, the user manager) do
+/// not: a game's audio must not reach the desktop's speakers.
+///
+/// The desktop's session bus stays. With a user manager, it is at [`user_manager::HOST_BUS`], for
+/// when the manager does not get ready. Without one, it is at its own place, where
+/// `DBUS_SESSION_BUS_ADDRESS` points.
+///
+/// `None` when `$XDG_RUNTIME_DIR` is not known: the application then sees the host's.
+fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> Option<PrivateRuntime> {
+	let dir = match manager {
+		Some(manager) => PathBuf::from(&manager.runtime_dir),
+		None => runtime_dir(spec)?,
+	};
 	let mut binds = vec![dir.join(spec.session_name)];
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
 		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
 		binds.push(socket);
 	}
-	binds.retain(|path| path.starts_with(dir) && path.exists());
+	binds.retain(|path| path.starts_with(&dir) && path.exists());
 	binds.sort();
-	PrivateRuntime {
-		dir: dir.to_path_buf(),
-		binds,
-		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
+	let mut binds: Vec<(PathBuf, PathBuf)> = binds.into_iter().map(|path| (path.clone(), path)).collect();
+	let bus = dir.join("bus");
+	match manager {
+		Some(manager) if manager.fallback_bus.is_some() => binds.push((bus, dir.join(user_manager::HOST_BUS))),
+		Some(_) => {},
+		None if bus.exists() => binds.push((bus.clone(), bus)),
+		None => {},
 	}
+	Some(PrivateRuntime { dir, binds })
+}
+
+/// The application's `$XDG_RUNTIME_DIR`, when it is absolute.
+fn runtime_dir(spec: &LaunchSpec<'_>) -> Option<PathBuf> {
+	env_value(&spec.envs, "XDG_RUNTIME_DIR")
+		.map(PathBuf::from)
+		.or_else(dirs::runtime_dir)
+		.filter(|dir| dir.is_absolute())
 }
 
 /// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
@@ -993,8 +1004,11 @@ mod tests {
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: "/run/user/1000".into(),
-				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
-				host_bus: Some("/run/user/1000/bus".into()),
+				binds: vec![
+					("/run/user/1000/moonshine".into(), "/run/user/1000/moonshine".into()),
+					("/run/user/1000/wayland-1".into(), "/run/user/1000/wayland-1".into()),
+					("/run/user/1000/bus".into(), "/run/user/1000/.moonshine-host-bus".into()),
+				],
 			}),
 			..Default::default()
 		};
@@ -1016,6 +1030,60 @@ mod tests {
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("/run/user") < pos("/run/user/1000"));
 		assert!(pos("/run/user/1000") < pos("/run/user/1000/wayland-1"));
+	}
+
+	/// A launch spec with `envs`, for the session `moonshine`.
+	fn spec_with_envs(sandbox: &SandboxConfig, envs: Vec<String>) -> LaunchSpec<'_> {
+		LaunchSpec {
+			sandbox,
+			name: "app",
+			session_name: "moonshine",
+			command: &[],
+			envs,
+			working_directory: None,
+			pre_commands: &[],
+			post_commands: &[],
+			stdout: &None,
+			stderr: &None,
+			host_gamepads: false,
+			steam_integration: false,
+			launch_timeout: Duration::from_secs(1),
+			profile_home: None,
+		}
+	}
+
+	#[test]
+	fn the_runtime_folder_is_private_without_a_user_manager() {
+		let runtime = tempfile::tempdir().unwrap();
+		let dir = runtime.path();
+		for entry in ["moonshine", "pipewire-0", "pulse"] {
+			std::fs::create_dir(dir.join(entry)).unwrap();
+		}
+		for entry in ["wayland-1", "wayland-1.lock", "bus"] {
+			std::fs::write(dir.join(entry), b"").unwrap();
+		}
+		let sandbox = SandboxConfig::default();
+		let spec = spec_with_envs(
+			&sandbox,
+			vec![
+				format!("XDG_RUNTIME_DIR={}", dir.display()),
+				"WAYLAND_DISPLAY=wayland-1".into(),
+			],
+		);
+
+		let private = private_runtime(None, &spec).unwrap();
+
+		assert_eq!(private.dir, dir);
+		let same = |name: &str| (dir.join(name), dir.join(name));
+		assert_eq!(
+			private.binds,
+			vec![
+				same("moonshine"),
+				same("wayland-1"),
+				same("wayland-1.lock"),
+				same("bus")
+			]
+		);
 	}
 
 	#[test]
