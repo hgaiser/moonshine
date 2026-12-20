@@ -698,6 +698,7 @@ async fn run_benchmark(
 			port: 0,
 			microphone: false,
 			microphone_port: 0,
+			..Default::default()
 		},
 		ControlStreamConfig {
 			port: 0,
@@ -732,6 +733,7 @@ async fn run_benchmark(
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
 			ciphers: Default::default(),
+			ids: moonshine::session::stream::client_ids::ClientIds::generate(),
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
@@ -802,7 +804,10 @@ async fn run_benchmark(
 		fec_choice: Default::default(),
 		acknowledged_references: false,
 		fec_percent: Default::default(),
+		away: Default::default(),
 		display_luminance: None,
+		dvr: None,
+		wifi_keep_awake: None,
 	};
 
 	let audio_ctx = AudioStreamContext {
@@ -813,6 +818,7 @@ async fn run_benchmark(
 		microphone_single_framing: false,
 		codec: Default::default(),
 		redundancy: false,
+		dvr: None,
 	};
 
 	tracing::info!("Setting stream contexts...");

@@ -541,13 +541,6 @@ impl ResumeState {
 		}
 	}
 
-	/// End the Moonlight client's stream gracefully; the app keeps running.
-	pub(crate) fn end_gamestream_stream(&self) {
-		self.controls
-			.kick_gamestream
-			.store(true, std::sync::atomic::Ordering::Relaxed);
-	}
-
 	/// Why a resuming Moonlight client cannot use the running streams, if it cannot. The encoders
 	/// and packetizers keep the settings they started with, and another client (or a browser)
 	/// may have started them.
@@ -631,6 +624,13 @@ pub(crate) struct ActiveSession {
 impl ActiveSession {
 	pub(crate) fn context(&self) -> &SessionContext {
 		&self.context
+	}
+
+	/// End the Moonlight client's stream gracefully; the app keeps running.
+	pub(crate) fn end_gamestream_stream(&self) {
+		self.controls
+			.kick_gamestream
+			.store(true, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	/// Whether the owner's device is connected to the control stream.
@@ -934,12 +934,32 @@ mod tests {
 				max_reference_frames: 1,
 				full_range: false,
 				encrypt_video: true,
+				fps_millihz: 60_000,
+				hlg: false,
+				pyrowave_records: false,
+				capture_timing: false,
+				fec_gf16: false,
+				launch_bitrate_kbps: 20,
+				audio_bitrate: None,
+				audio_repeat_bps: None,
+				counters: Default::default(),
+				fec_choice: Default::default(),
+				acknowledged_references: false,
+				fec_percent: Default::default(),
+				away: Default::default(),
+				display_luminance: None,
+				dvr: None,
+				wifi_keep_awake: None,
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,
 				qos: false,
 				audio_config: AudioConfig::default(),
 				encrypt_audio: true,
+				microphone_single_framing: false,
+				codec: Default::default(),
+				redundancy: false,
+				dvr: None,
 			},
 		)
 	}

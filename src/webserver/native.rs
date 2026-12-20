@@ -2031,6 +2031,7 @@ mod tests {
 				keys: crate::session::SessionKeys::new(vec![0; 16], 1),
 				audio_channels: Default::default(),
 				audio_channel_mask: 0,
+				surround_params: None,
 				hdr: false,
 				extensions: Default::default(),
 			},
