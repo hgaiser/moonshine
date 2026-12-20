@@ -493,7 +493,8 @@ impl PulseServer {
 	}
 
 	fn recv(&mut self, client_token: mio::Token) -> Result<(), Error> {
-		let result = (|| -> Result<(), Error> {
+		// Whether the client closed the connection.
+		let result = (|| -> Result<bool, Error> {
 			let client = self.clients.get_mut(&client_token).unwrap();
 
 			let mut read_size = 8192;
@@ -504,12 +505,18 @@ impl PulseServer {
 				let n = match client.socket.read(&mut client.incoming[off..]) {
 					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 						client.incoming.truncate(off);
-						return Ok(());
+						return Ok(false);
 					},
 					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
 
 				client.incoming.truncate(off + n);
+				if n == 0 {
+					// The client closed the connection after the poll that reported it readable.
+					// Reading again gives 0 bytes forever: the audio would stop, and the session
+					// could not shut down because the encoder waits for this thread.
+					return Ok(true);
+				}
 
 				loop {
 					if client.incoming.len() < pulse::DESCRIPTOR_SIZE {
@@ -578,12 +585,14 @@ impl PulseServer {
 			}
 		})();
 
-		if result.is_ok() {
-			self.flush_client(client_token);
+		match result {
+			Ok(true) => self.remove_client(client_token),
+			Ok(false) => self.flush_client(client_token),
+			Err(_) => (),
 		}
 		self.update_microphone_wanted();
 
-		result
+		result.map(|_| ())
 	}
 
 	/// Tell the client whether an app records: one has a record stream that is not corked.
@@ -861,6 +870,58 @@ mod tests {
 
 	use super::*;
 	use crate::session::stream::audio::microphone::MicrophonePacket;
+
+	/// Clients that close the connection while the server reads their data must not stop the audio
+	/// or keep the server from shutting down.
+	#[test]
+	fn clients_that_close_during_a_read_do_not_hang_the_server() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("native");
+		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
+		let stop = ShutdownManager::new();
+		PulseServer::spawn(
+			listener,
+			AudioChannels::Stereo,
+			5,
+			frame_tx,
+			frame_recycle_rx,
+			None,
+			stop.clone(),
+		)
+		.unwrap();
+
+		// The start of a 2 MiB packet that never gets complete.
+		let mut descriptor = [0u8; pulse::DESCRIPTOR_SIZE];
+		descriptor[..4].copy_from_slice(&(2u32 << 20).to_be_bytes());
+		for round in 0..400 {
+			let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+			client.write_all(&descriptor).unwrap();
+			for _ in 0..1 + round % 40 {
+				client.write_all(&[0; 4096]).unwrap();
+			}
+			drop(client);
+
+			// Skip the frames that were queued already.
+			while frame_rx.try_recv().is_ok() {}
+			assert!(
+				frame_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+				"the audio stopped after client {round}"
+			);
+		}
+
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		loop {
+			match frame_rx.recv_timeout(Duration::from_secs(5)) {
+				Ok(_) => (),
+				Err(e) => {
+					assert_eq!(e, crossbeam_channel::RecvTimeoutError::Disconnected);
+					break;
+				},
+			}
+		}
+	}
 
 	/// A real PulseAudio client records the microphone: `parecord` (skipped when it is not
 	/// installed) records a tone that arrives as Opus packets, and the client learns that an

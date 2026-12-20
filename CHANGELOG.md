@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+- Drop a PulseAudio client that closes its connection while the server reads from it. The server looped forever: audio stopped, no new client could connect, and the session did not shut down.
 
 ## [v0.22.0] - 07-12-2026
 
