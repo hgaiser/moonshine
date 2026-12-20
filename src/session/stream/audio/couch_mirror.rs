@@ -442,7 +442,6 @@ mod tests {
 			frame_recycle_rx,
 			AudioTee::default(),
 			None,
-			stop.clone(),
 		)
 		.unwrap();
 

@@ -1,23 +1,25 @@
-//! Moonshine's side of the session's PipeWire: the sink and the microphone, as Moonshine's own
-//! streams.
+//! Moonshine's side of the session's PipeWire: the sink, the microphone and the audio clock.
 //!
 //! - The sink is a capture stream with `media.class = Audio/Sink`. WirePlumber makes it the
-//!   default sink, and links the applications' playback streams to it. Its samples go to the
-//!   [`SampleRing`] that Moonshine's clock reads.
+//!   default sink, and links the applications' playback streams to it.
+//! - The sink is also the graph's driver: Moonshine's clock (a timer on this thread, one tick per
+//!   audio packet) starts each graph cycle, with a quantum of one tick. The cycle's mix goes to the
+//!   encoder as one frame. So the session has one clock, as with a sound card, and no buffer
+//!   between PipeWire and the encoder. A tick without a cycle (no application plays) sends silence.
 //! - The microphone is a playback stream with `media.class = Audio/Source`. WirePlumber makes it
-//!   the default source. It plays the client's microphone, from the ring that the clock fills.
-//! - The registry tells which application records from the microphone, so that the client opens
-//!   its microphone only then.
+//!   the default source. Each tick gives it one tick of the client's microphone.
+//! - An application records while the microphone stream runs (an application reads from it). The
+//!   registry names that application. Then the client opens its microphone.
 //!
 //! One thread runs the daemons and this client. Moonshine connects by the socket's path: its own
 //! `$XDG_RUNTIME_DIR` is the desktop's, so a default connection would create the sink on the
 //! desktop's PipeWire.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Once, mpsc};
-use std::time::Duration;
+use std::sync::{Once, mpsc};
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use pipewire as pw;
@@ -27,7 +29,9 @@ use pw::spa;
 use super::daemon::{Daemons, Layout};
 use super::ring::SampleRing;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::audio::{AudioChannels, SINK_SAMPLE_RATE};
+use crate::session::stream::audio::microphone::{MICROPHONE_RATE, Microphone};
+use crate::session::stream::audio::tee::AudioTee;
+use crate::session::stream::audio::{AudioChannels, AudioFrame, DEFAULT_CLOCK_RATE_HZ, SINK_SAMPLE_RATE};
 
 /// The sink's node name. The default sink in the session's metadata names it.
 pub(super) const SINK_NAME: &str = "moonshine";
@@ -35,30 +39,31 @@ pub(super) const SINK_NAME: &str = "moonshine";
 /// The microphone's node name.
 pub(super) const SOURCE_NAME: &str = "moonshine-microphone";
 
-/// The quantum that Moonshine's streams ask for: 5 ms.
-const QUANTUM: u32 = 240;
+/// The microphone's quantum: 5 ms. It runs on PipeWire's timer, not on Moonshine's clock.
+const SOURCE_QUANTUM: usize = 240;
 
 /// How often the thread checks that the daemons still run.
 const DAEMON_CHECK: Duration = Duration::from_secs(1);
 
-/// What the clock and the PipeWire thread share.
-pub(super) struct Shared {
-	/// The sink's samples, in the session's capture layout.
-	pub sink: Mutex<SampleRing>,
-	/// The client's microphone, mono.
-	pub microphone: Mutex<SampleRing>,
-	/// The application that records from the microphone, if one does.
-	pub recording: Mutex<Option<String>>,
+/// The session's audio, from the stream's start: where the frames go.
+pub(super) struct Output {
+	pub channels: AudioChannels,
+	pub packet_duration_ms: u32,
+	pub frame_tx: crossbeam_channel::Sender<AudioFrame>,
+	pub frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
+	pub tee: AudioTee,
+	pub microphone: Option<Microphone>,
 }
 
 /// What the session tells the PipeWire thread.
 enum Command {
-	/// Create the sink again with these channels.
-	Channels(AudioChannels),
+	/// The stream started: send the frames to the encoder.
+	Run(Box<Output>),
 	Quit,
 }
 
-/// The PipeWire thread. Dropping it stops the client and the daemons.
+/// The PipeWire thread. Dropping it stops the client and the daemons, unless it runs the session's
+/// audio: then it stops with the session.
 pub(super) struct ClientThread {
 	commands: pw::channel::Sender<Command>,
 	thread: Option<std::thread::JoinHandle<()>>,
@@ -71,7 +76,6 @@ impl ClientThread {
 		layout: Layout,
 		channels: AudioChannels,
 		microphone: bool,
-		shared: Arc<Shared>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		timeout: Duration,
 	) -> Result<Self, String> {
@@ -79,7 +83,7 @@ impl ClientThread {
 		let (ready_tx, ready_rx) = mpsc::channel();
 		let thread = std::thread::Builder::new()
 			.name("pipewire".to_string())
-			.spawn(move || run(layout, channels, microphone, shared, stop, commands_rx, ready_tx))
+			.spawn(move || run(layout, channels, microphone, stop, commands_rx, ready_tx))
 			.map_err(|e| format!("cannot start the PipeWire thread: {e}"))?;
 		let client = Self {
 			commands,
@@ -96,16 +100,21 @@ impl ClientThread {
 		}
 	}
 
-	/// Create the sink again with `channels`, when they changed.
-	pub fn set_channels(&self, channels: AudioChannels) {
-		let _ = self.commands.send(Command::Channels(channels));
+	/// Send the session's audio to `output`. The thread then runs until the session stops.
+	pub fn run(mut self, output: Output) -> Result<(), String> {
+		self.commands
+			.send(Command::Run(Box::new(output)))
+			.map_err(|_| "the PipeWire thread stopped".to_string())?;
+		// Detached: the thread stops when the session stops.
+		self.thread.take();
+		Ok(())
 	}
 }
 
 impl Drop for ClientThread {
 	fn drop(&mut self) {
-		let _ = self.commands.send(Command::Quit);
 		if let Some(thread) = self.thread.take() {
+			let _ = self.commands.send(Command::Quit);
 			let _ = thread.join();
 		}
 	}
@@ -148,17 +157,112 @@ impl Graph {
 	}
 }
 
+/// Whether the client's microphone is wanted, and for which application: only while the
+/// microphone stream runs (an application reads from it, and is not paused).
+fn wanted(streaming: bool, linked: Option<String>) -> Option<String> {
+	streaming.then(|| linked.unwrap_or_else(|| "An application".to_string()))
+}
+
+/// The ticks per second for `packet_duration_ms`.
+fn clock_rate_hz(packet_duration_ms: u32) -> u32 {
+	match packet_duration_ms {
+		5 | 10 => 1000 / packet_duration_ms,
+		_ => DEFAULT_CLOCK_RATE_HZ,
+	}
+}
+
+/// The frames that the encoders get: one per tick.
+struct Frames {
+	output: Output,
+	/// The samples of one tick, in all channels.
+	samples: usize,
+	/// Samples of a cycle that did not fill a frame (when the quantum is not one tick).
+	pending: Vec<f32>,
+	spare: Option<AudioFrame>,
+	epoch: Instant,
+	/// A frame went out since the last tick.
+	sent: bool,
+	/// The encoder is gone.
+	closed: bool,
+}
+
+impl Frames {
+	fn new(output: Output) -> Self {
+		let samples = (SINK_SAMPLE_RATE / clock_rate_hz(output.packet_duration_ms)) as usize * output.channels as usize;
+		Self {
+			output,
+			samples,
+			pending: Vec::with_capacity(samples * 2),
+			spare: None,
+			epoch: Instant::now(),
+			sent: false,
+			closed: false,
+		}
+	}
+
+	/// A cycle's mix.
+	fn push(&mut self, samples: &[f32]) {
+		self.pending.extend_from_slice(samples);
+		while self.pending.len() >= self.samples {
+			let mut frame = self.frame();
+			frame.buf.copy_from_slice(&self.pending[..self.samples]);
+			self.pending.drain(..self.samples);
+			self.send(frame);
+		}
+		// Never more than a frame waits: the oldest samples go.
+		if self.pending.len() > self.samples {
+			let excess = self.pending.len() - self.samples;
+			self.pending.drain(..excess);
+		}
+	}
+
+	/// A tick: silence, when no cycle sent a frame since the last tick.
+	fn tick(&mut self) {
+		if !self.sent {
+			let mut frame = self.frame();
+			frame.buf.fill(0.0);
+			self.send(frame);
+		}
+		self.sent = false;
+	}
+
+	fn frame(&mut self) -> AudioFrame {
+		let mut frame = self
+			.output
+			.frame_recycle_rx
+			.try_recv()
+			.ok()
+			.or_else(|| self.spare.take())
+			.unwrap_or(AudioFrame {
+				buf: Vec::new(),
+				capture_ts_ms: 0,
+			});
+		frame.buf.resize(self.samples, 0.0);
+		frame
+	}
+
+	fn send(&mut self, mut frame: AudioFrame) {
+		frame.capture_ts_ms = self.epoch.elapsed().as_millis() as u64;
+		self.sent = true;
+		// The guests' encoders get a copy first; the owner's gets the frame itself.
+		self.output.tee.copy(&frame);
+		match self.output.frame_tx.try_send(frame) {
+			Ok(()) => {},
+			Err(crossbeam_channel::TrySendError::Full(frame)) => self.spare = Some(frame),
+			Err(crossbeam_channel::TrySendError::Disconnected(_)) => self.closed = true,
+		}
+	}
+}
+
 pub(crate) fn init() {
 	static INIT: Once = Once::new();
 	INIT.call_once(pw::init);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run(
 	layout: Layout,
 	channels: AudioChannels,
 	microphone: bool,
-	shared: Arc<Shared>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	commands: pw::channel::Receiver<Command>,
 	ready_tx: mpsc::Sender<Result<(), String>>,
@@ -171,16 +275,41 @@ fn run(
 			return;
 		},
 	};
-	if let Err(e) = serve(
-		&layout, channels, microphone, &shared, &stop, commands, &ready_tx, &daemons,
-	) {
+	if let Err(e) = serve(&layout, channels, microphone, &stop, commands, &ready_tx, &daemons) {
 		// Before the sink was ready, the error goes to the session, which then does not start.
 		if ready_tx.send(Err(e.clone())).is_err() {
 			tracing::error!("Moonshine's PipeWire stopped: {e}");
 			let _ = stop.trigger_shutdown(SessionShutdownReason::AudioServerStopped);
 		}
 	}
+	tracing::debug!("Moonshine's PipeWire stopped.");
 	drop(daemons);
+}
+
+/// The loop's state that the callbacks share. All of it lives on the PipeWire thread.
+struct State {
+	core: pw::core::CoreRc,
+	/// The sink, and the samples of one tick it was created for.
+	sink: RefCell<Option<SinkStream>>,
+	frames: RefCell<Option<Frames>>,
+	microphone: RefCell<Option<Microphone>>,
+	microphone_ring: RefCell<SampleRing>,
+	/// The microphone stream runs.
+	microphone_streaming: Cell<bool>,
+	/// The clock's ticks per second: the timer of this rate ticks, the other one does nothing.
+	clock_hz: Cell<u32>,
+	/// The application linked to the microphone.
+	microphone_linked: RefCell<Option<String>>,
+	failure: RefCell<Option<String>>,
+}
+
+impl State {
+	fn fail(&self, main_loop: &pw::main_loop::MainLoopWeak, failure: String) {
+		self.failure.borrow_mut().get_or_insert(failure);
+		if let Some(main_loop) = main_loop.upgrade() {
+			main_loop.quit();
+		}
+	}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,7 +317,6 @@ fn serve(
 	layout: &Layout,
 	channels: AudioChannels,
 	microphone: bool,
-	shared: &Arc<Shared>,
 	stop: &ShutdownManager<SessionShutdownReason>,
 	commands: pw::channel::Receiver<Command>,
 	ready_tx: &mpsc::Sender<Result<(), String>>,
@@ -204,23 +332,32 @@ fn serve(
 		}))
 		.map_err(|e| format!("cannot connect to {}: {e}", layout.socket().display()))?;
 
-	// The error that stopped the loop.
-	let failure: Rc<RefCell<Option<String>>> = Rc::default();
-	let ready = Rc::new(std::cell::Cell::new(false));
+	let default_tick = (SINK_SAMPLE_RATE / DEFAULT_CLOCK_RATE_HZ) as usize;
+	let state = Rc::new(State {
+		core: core.clone(),
+		sink: RefCell::new(None),
+		frames: RefCell::new(None),
+		microphone: RefCell::new(None),
+		microphone_ring: RefCell::new(SampleRing::new(
+			1,
+			default_tick + SOURCE_QUANTUM,
+			default_tick * 4 + SOURCE_QUANTUM,
+		)),
+		microphone_streaming: Cell::new(false),
+		clock_hz: Cell::new(DEFAULT_CLOCK_RATE_HZ),
+		microphone_linked: RefCell::new(None),
+		failure: RefCell::new(None),
+	});
+	let ready = Rc::new(Cell::new(false));
 
 	let _core_listener = core
 		.add_listener_local()
 		.error({
 			let main_loop = main_loop.downgrade();
-			let failure = failure.clone();
+			let state = state.clone();
 			move |id, _seq, _res, message| {
 				if id == pw::core::PW_ID_CORE {
-					failure
-						.borrow_mut()
-						.get_or_insert_with(|| format!("PipeWire: {message}"));
-					if let Some(main_loop) = main_loop.upgrade() {
-						main_loop.quit();
-					}
+					state.fail(&main_loop, format!("PipeWire: {message}"));
 				} else {
 					tracing::debug!("PipeWire error on object {id}: {message}");
 				}
@@ -236,12 +373,12 @@ fn serve(
 	let metadata: Rc<RefCell<Option<(pw::metadata::Metadata, pw::metadata::MetadataListener)>>> = Rc::default();
 	let update = {
 		let graph = graph.clone();
-		let shared = shared.clone();
+		let state = state.clone();
 		let ready = ready.clone();
 		let ready_tx = ready_tx.clone();
 		move || {
 			let graph = graph.borrow();
-			*shared.recording.lock().unwrap() = graph.recording();
+			*state.microphone_linked.borrow_mut() = graph.recording();
 			if !ready.get() && graph.ready(microphone) {
 				ready.set(true);
 				let _ = ready_tx.send(Ok(()));
@@ -323,40 +460,91 @@ fn serve(
 		})
 		.register();
 
-	let sink = Rc::new(RefCell::new(Some(
-		sink_stream(&core, channels, shared.clone()).map_err(|e| format!("cannot create the sink: {e}"))?,
-	)));
+	*state.sink.borrow_mut() =
+		Some(sink_stream(&state, channels, default_tick).map_err(|e| format!("cannot create the sink: {e}"))?);
 	let _source = match microphone {
-		true => Some(source_stream(&core, shared.clone()).map_err(|e| format!("cannot create the microphone: {e}"))?),
+		true => Some(source_stream(&state).map_err(|e| format!("cannot create the microphone: {e}"))?),
 		false => None,
 	};
 
+	// Moonshine's clock. It runs from the start, so that an application that plays before the
+	// stream starts is not stuck: its sound goes nowhere until then. One timer for each packet
+	// duration: the stream's start picks one.
+	let tick = |hz: u32| {
+		let main_loop = main_loop.downgrade();
+		let state = state.clone();
+		let stop = stop.clone();
+		move |_| {
+			if state.clock_hz.get() != hz {
+				return;
+			}
+			if stop.is_shutdown_triggered() || state.frames.borrow().as_ref().is_some_and(|f| f.closed) {
+				if let Some(main_loop) = main_loop.upgrade() {
+					main_loop.quit();
+				}
+				return;
+			}
+			if let Some(frames) = state.frames.borrow_mut().as_mut() {
+				frames.tick();
+			}
+			if let Some(microphone) = state.microphone.borrow_mut().as_mut() {
+				let mut samples = vec![0.0; (MICROPHONE_RATE / hz) as usize];
+				microphone.read(&mut samples);
+				state.microphone_ring.borrow_mut().push(&samples);
+				microphone.set_wanted(wanted(
+					state.microphone_streaming.get(),
+					state.microphone_linked.borrow().clone(),
+				));
+			}
+			// One graph cycle. It fails while no application is linked: the stream does not run.
+			if let Some((stream, _, _, _)) = state.sink.borrow().as_ref() {
+				let _ = stream.trigger_process();
+			}
+		}
+	};
+	let period = |hz: u32| Duration::from_nanos(1_000_000_000 / u64::from(hz));
+	let clocks: Vec<_> = [200, 100]
+		.into_iter()
+		.map(|hz| {
+			let timer = main_loop.loop_().add_timer(tick(hz));
+			timer.update_timer(Some(period(hz)), Some(period(hz)));
+			timer
+		})
+		.collect();
+
 	let _commands = commands.attach(main_loop.loop_(), {
 		let main_loop = main_loop.downgrade();
-		let core = core.clone();
-		let shared = shared.clone();
-		let sink = sink.clone();
-		let failure = failure.clone();
+		let state = state.clone();
 		move |command| match command {
-			Command::Channels(channels) => {
-				let current = sink.borrow().as_ref().map(|(_, _, channels)| *channels);
-				if current == Some(channels) {
-					return;
+			Command::Run(output) => {
+				let hz = clock_rate_hz(output.packet_duration_ms);
+				let tick = (SINK_SAMPLE_RATE / hz) as usize;
+				let channels = output.channels;
+				let current = state.sink.borrow().as_ref().map(|(_, _, c, t)| (*c, *t));
+				if current != Some((channels, tick)) {
+					tracing::info!(
+						"Moonshine's PipeWire sink now has {} channels and {tick} frames per tick.",
+						channels as u8
+					);
+					// The old stream goes first: the new one takes its name.
+					state.sink.borrow_mut().take();
+					match sink_stream(&state, channels, tick) {
+						Ok(stream) => *state.sink.borrow_mut() = Some(stream),
+						Err(e) => {
+							state.fail(&main_loop, format!("cannot create the sink: {e}"));
+							return;
+						},
+					}
 				}
-				tracing::info!("Moonshine's PipeWire sink now has {} channels.", channels as u8);
-				// The old stream goes first: the new one takes its name.
-				sink.borrow_mut().take();
-				match sink_stream(&core, channels, shared.clone()) {
-					Ok(stream) => *sink.borrow_mut() = Some(stream),
-					Err(e) => {
-						failure
-							.borrow_mut()
-							.get_or_insert_with(|| format!("cannot create the sink: {e}"));
-						if let Some(main_loop) = main_loop.upgrade() {
-							main_loop.quit();
-						}
-					},
-				}
+				let microphone_tick = (MICROPHONE_RATE / hz) as usize;
+				state
+					.microphone_ring
+					.borrow_mut()
+					.set_limits(microphone_tick + SOURCE_QUANTUM, microphone_tick * 4 + SOURCE_QUANTUM);
+				let mut output = *output;
+				*state.microphone.borrow_mut() = output.microphone.take();
+				*state.frames.borrow_mut() = Some(Frames::new(output));
+				state.clock_hz.set(hz);
 			},
 			Command::Quit => {
 				if let Some(main_loop) = main_loop.upgrade() {
@@ -369,34 +557,35 @@ fn serve(
 	let daemon_check = main_loop.loop_().add_timer({
 		let main_loop = main_loop.downgrade();
 		let daemons = daemons.clone();
-		let failure = failure.clone();
+		let state = state.clone();
 		move |_| {
 			if let Some(exited) = daemons.borrow_mut().exited() {
-				failure.borrow_mut().get_or_insert(exited);
-				if let Some(main_loop) = main_loop.upgrade() {
-					main_loop.quit();
-				}
+				state.fail(&main_loop, exited);
 			}
 		}
 	});
 	daemon_check.update_timer(Some(DAEMON_CHECK), Some(DAEMON_CHECK));
 
 	main_loop.run();
+	drop(clocks);
 
+	// The streams go before the core.
+	state.sink.borrow_mut().take();
 	if stop.is_shutdown_triggered() {
 		return Ok(());
 	}
-	match failure.borrow_mut().take() {
+	match state.failure.borrow_mut().take() {
 		Some(failure) => Err(failure),
 		None => Ok(()),
 	}
 }
 
-/// A stream, its listener and the channels it has.
+/// The sink, its listener, its channels and its frames per tick.
 type SinkStream = (
 	pw::stream::StreamRc,
 	pw::stream::StreamListener<Vec<f32>>,
 	AudioChannels,
+	usize,
 );
 
 /// The SPA positions of `channels`, in the order of the Opus channel mappings.
@@ -471,14 +660,12 @@ pub(crate) fn format_pod(positions: &[u32]) -> Vec<u8> {
 	.into_inner()
 }
 
-fn sink_stream(core: &pw::core::CoreRc, channels: AudioChannels, shared: Arc<Shared>) -> Result<SinkStream, pw::Error> {
+/// The sink: the graph's driver, with a quantum of `tick` frames. Each cycle's mix goes to the
+/// encoder.
+fn sink_stream(state: &Rc<State>, channels: AudioChannels, tick: usize) -> Result<SinkStream, pw::Error> {
 	let count = channels as u8 as usize;
-	{
-		let mut ring = shared.sink.lock().unwrap();
-		ring.reset(count);
-	}
 	let stream = pw::stream::StreamRc::new(
-		core.clone(),
+		state.core.clone(),
 		SINK_NAME,
 		properties! {
 			*pw::keys::MEDIA_TYPE => "Audio",
@@ -486,12 +673,17 @@ fn sink_stream(core: &pw::core::CoreRc, channels: AudioChannels, shared: Arc<Sha
 			*pw::keys::MEDIA_CLASS => "Audio/Sink",
 			*pw::keys::NODE_NAME => SINK_NAME,
 			*pw::keys::NODE_DESCRIPTION => "Moonshine",
-			*pw::keys::NODE_LATENCY => format!("{QUANTUM}/{SINK_SAMPLE_RATE}"),
+			*pw::keys::NODE_LATENCY => format!("{tick}/{SINK_SAMPLE_RATE}"),
+			"node.force-quantum" => tick.to_string(),
+			"node.force-rate" => SINK_SAMPLE_RATE.to_string(),
+			// Above PipeWire's own timer (20000), so that it drives the applications linked to it.
+			"priority.driver" => "30000",
 			*pw::keys::AUDIO_CHANNELS => count.to_string(),
 			"audio.position" => position_names(channels),
 			"priority.session" => "2000",
 		},
 	)?;
+	let weak = Rc::downgrade(state);
 	let listener = stream
 		.add_local_listener_with_user_data(Vec::<f32>::new())
 		.process(move |stream, samples| {
@@ -509,9 +701,11 @@ fn sink_stream(core: &pw::core::CoreRc, channels: AudioChannels, shared: Arc<Sha
 			};
 			samples.clear();
 			samples.extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
-			let mut ring = shared.sink.lock().unwrap();
-			if ring.channels() == count {
-				ring.push(samples);
+			let Some(state) = weak.upgrade() else { return };
+			if let Some(frames) = state.frames.borrow_mut().as_mut()
+				&& frames.output.channels == channels
+			{
+				frames.push(samples);
 			}
 		})
 		.register()?;
@@ -520,18 +714,16 @@ fn sink_stream(core: &pw::core::CoreRc, channels: AudioChannels, shared: Arc<Sha
 	stream.connect(
 		spa::utils::Direction::Input,
 		None,
-		pw::stream::StreamFlags::MAP_BUFFERS,
+		pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::DRIVER,
 		&mut params,
 	)?;
-	Ok((stream, listener, channels))
+	Ok((stream, listener, channels, tick))
 }
 
-fn source_stream(
-	core: &pw::core::CoreRc,
-	shared: Arc<Shared>,
-) -> Result<(pw::stream::StreamRc, pw::stream::StreamListener<Vec<f32>>), pw::Error> {
+/// The microphone: it plays the client's microphone from the ring that the clock fills.
+fn source_stream(state: &Rc<State>) -> Result<(pw::stream::StreamRc, pw::stream::StreamListener<Vec<f32>>), pw::Error> {
 	let stream = pw::stream::StreamRc::new(
-		core.clone(),
+		state.core.clone(),
 		SOURCE_NAME,
 		properties! {
 			*pw::keys::MEDIA_TYPE => "Audio",
@@ -539,14 +731,23 @@ fn source_stream(
 			*pw::keys::MEDIA_CLASS => "Audio/Source",
 			*pw::keys::NODE_NAME => SOURCE_NAME,
 			*pw::keys::NODE_DESCRIPTION => "Moonshine client microphone",
-			*pw::keys::NODE_LATENCY => format!("{QUANTUM}/{SINK_SAMPLE_RATE}"),
+			*pw::keys::NODE_LATENCY => format!("{SOURCE_QUANTUM}/{SINK_SAMPLE_RATE}"),
 			*pw::keys::AUDIO_CHANNELS => "1",
 			"audio.position" => "MONO",
 			"priority.session" => "2000",
 		},
 	)?;
+	let process_state = Rc::downgrade(state);
+	let state_changed = Rc::downgrade(state);
 	let listener = stream
 		.add_local_listener_with_user_data(Vec::<f32>::new())
+		.state_changed(move |_, _, _old, new| {
+			if let Some(state) = state_changed.upgrade() {
+				state
+					.microphone_streaming
+					.set(matches!(new, pw::stream::StreamState::Streaming));
+			}
+		})
 		.process(move |stream, samples| {
 			let Some(mut buffer) = stream.dequeue_buffer() else {
 				return;
@@ -558,12 +759,15 @@ fn source_stream(
 			let Some(bytes) = data.data() else { return };
 			let capacity = bytes.len() / 4;
 			let frames = if requested == 0 {
-				capacity.min(QUANTUM as usize)
+				capacity.min(SOURCE_QUANTUM)
 			} else {
 				requested.min(capacity)
 			};
 			samples.resize(frames, 0.0);
-			shared.microphone.lock().unwrap().pop(samples);
+			match process_state.upgrade() {
+				Some(state) => state.microphone_ring.borrow_mut().pop(samples),
+				None => samples.fill(0.0),
+			}
 			for (out, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(samples.iter()) {
 				out.copy_from_slice(&sample.to_le_bytes());
 			}
@@ -612,6 +816,13 @@ mod tests {
 		assert_eq!(graph.recording(), None);
 		graph.links.insert(11, (1, 2));
 		assert_eq!(graph.recording(), Some("Discord".into()));
+	}
+
+	#[test]
+	fn the_microphone_is_wanted_only_while_its_stream_runs() {
+		assert_eq!(wanted(false, Some("Discord".into())), None);
+		assert_eq!(wanted(true, Some("Discord".into())).as_deref(), Some("Discord"));
+		assert_eq!(wanted(true, None).as_deref(), Some("An application"));
 	}
 
 	#[test]

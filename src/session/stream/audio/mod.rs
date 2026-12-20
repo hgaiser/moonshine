@@ -573,7 +573,6 @@ impl AudioStream {
 				frame_recycle_rx,
 				port.tee.clone(),
 				microphone,
-				self.stop.clone(),
 			)
 			.map_err(|e| tracing::error!("Failed to start the session's PipeWire clock: {e}"))?;
 
