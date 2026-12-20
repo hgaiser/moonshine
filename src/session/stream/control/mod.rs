@@ -451,7 +451,6 @@ impl ControlStream {
 		);
 
 		let host_config = HostConfig {
-			address: Some(socket_address),
 			peer_count: 128,
 			channel_limit: 0x30,
 			// Roaming datagrams share the port with ENet.
@@ -459,7 +458,8 @@ impl ControlStream {
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
+		let host =
+			Host::bind(socket_address, host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 

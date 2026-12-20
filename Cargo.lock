@@ -1336,7 +1336,9 @@ dependencies = [
 
 [[package]]
 name = "ferriscope"
-version = "0.5.1"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b387b29d6076171c1b956a163adc1be031c78a6affe262086494de5cfdbb355a"
 dependencies = [
  "bitflags",
  "ferriscope-smithay",
@@ -2905,7 +2907,9 @@ dependencies = [
 
 [[package]]
 name = "pixelforge"
-version = "0.15.0"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -4293,7 +4297,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-enet"
-version = "0.1.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "517ea672644477df014755d79b42a2226035cb2943ace19d431656ab6a02faf9"
 dependencies = [
  "socket2",
  "thiserror 2.0.19",

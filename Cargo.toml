@@ -40,7 +40,7 @@ dasp_sample = "0.11.0"
 dirs = "6.0.0"
 fec-rs = { version = "0.1.0", features = ["parallel"] }
 reed-solomon-simd = "3.1"
-ferriscope = { version = "0.5.1", default-features = false }
+ferriscope = { version = "0.6.0", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gethostname = "1.1.0"
 hex = "0.4.3"
@@ -61,7 +61,7 @@ network-interface = "2.0.5"
 notify-rust = "4.17.0"
 open = "5.3.5"
 opus = "0.3.1"
-pixelforge = { version = "0.15.0", features = ["dmabuf", "pyrowave"] }
+pixelforge = { version = "0.16.0", features = ["dmabuf", "pyrowave"] }
 percent-encoding = "2.3.2"
 pulseaudio = "0.3.1"
 rcgen = "0.14.8"
@@ -98,7 +98,7 @@ steamlocate = "2.1.0"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "tracing"] }
-tokio-enet = "0.1.0"
+tokio-enet = "0.2.0"
 tokio-rustls = "0.26.4"
 toml = "1.1.2"
 toml_edit = { version = "0.25.13", optional = true }
@@ -121,11 +121,3 @@ tempfile = "3.27.0"
 # Building the FEC encoder cache at the start of a stream takes about 30 s without optimizations.
 [profile.dev.package.fec-rs]
 opt-level = 3
-
-# Nightjar support needs changes to ferriscope and tokio-enet that are not released yet. The branch
-# builds with the sibling worktrees `../ferriscope-nightjar` and `../tokio-enet-nightjar` (branch
-# `nightjar` of each).
-[patch.crates-io]
-ferriscope = { path = "../ferriscope-nightjar" }
-tokio-enet = { path = "../tokio-enet-nightjar" }
-pixelforge = { path = "../pixelforge-nightjar" }
