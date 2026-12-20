@@ -179,11 +179,14 @@ struct SessionManagerInner {
 }
 
 impl SessionManagerInner {
-	fn reset_session(&mut self) {
+	/// Forget the session. Returns the session itself: dropping it stops the application, which
+	/// can take as long as the sandbox's stop timeout, so drop it after the lock is released.
+	#[must_use = "dropping the session can block; drop it after releasing the lock"]
+	fn reset_session(&mut self) -> Option<SessionState> {
 		if let Some(handle) = self.stop_watcher.take() {
 			handle.abort();
 		}
-		self.session = None;
+		let session = self.session.take();
 		self.keys_tx = None;
 		self.video_stream_context = None;
 		self.audio_stream_context = None;
@@ -192,6 +195,7 @@ impl SessionManagerInner {
 		self.session_client = None;
 		self.session_started = None;
 		self.stop = ShutdownManager::new();
+		session
 	}
 }
 
@@ -489,7 +493,9 @@ impl SessionManager {
 			},
 			Err(()) => {
 				let mut guard = self.inner.lock().await;
-				guard.reset_session();
+				let session = guard.reset_session();
+				drop(guard);
+				drop(session);
 				tracing::warn!("Failed to launch session, waiting for new session.");
 				Err(())
 			},
@@ -578,7 +584,9 @@ impl SessionManager {
 				Ok(())
 			},
 			Err(()) => {
-				guard.reset_session();
+				let session = guard.reset_session();
+				drop(guard);
+				drop(session);
 				tracing::error!("Failed to start session streams.");
 				Err(())
 			},
@@ -587,7 +595,7 @@ impl SessionManager {
 
 	/// Stop the session and return to Uninitialized state.
 	pub async fn stop_session(&self) -> Result<(), ()> {
-		let (stop, shutdown) = {
+		let (stop, shutdown, session) = {
 			let mut guard = self.inner.lock().await;
 			match guard.session {
 				Some(_) => {},
@@ -596,10 +604,12 @@ impl SessionManager {
 			let stop = guard.stop.clone();
 			let shutdown = guard.shutdown.clone();
 
-			// Drop session first, which drops the Application.
-			guard.reset_session();
-			(stop, shutdown)
+			let session = guard.reset_session();
+			(stop, shutdown, session)
 		};
+		// Drop the session first, which drops the Application. This can take as long as the
+		// sandbox's stop timeout, so do it without the lock.
+		drop(session);
 
 		// Then trigger shutdown of the compositor & streams.
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
@@ -790,11 +800,13 @@ fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut S
 		// `reset_session` aborts the watchdog's handle, and this task is the
 		// watchdog: detach the handle first, or the abort would cancel the wait
 		// below.
-		{
+		let session = {
 			let mut guard = inner.lock().await;
 			drop(guard.stop_watcher.take());
-			guard.reset_session();
-		}
+			guard.reset_session()
+		};
+		// Dropping the session can take as long as the sandbox's stop timeout: do it without the lock.
+		drop(session);
 
 		// Then wait for the session to shut down.
 		let timeout = std::time::Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);

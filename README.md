@@ -217,7 +217,7 @@ Moonshine runs each application in a sandbox made with [bubblewrap](https://gith
 
 - A game sees only the gamepads of its own stream, not the computer's own controllers (unless the application has `host_gamepads = true`).
 - With the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either. Steam Input's virtual controllers stay in the stream too.
-- Stopping a stream stops every process of the application, also processes that run in the background.
+- Stopping a stream stops every process of the application, also processes that run in the background. They get 5 seconds to exit (SIGTERM), then Moonshine kills them.
 - Applications can have a `profile`.
 - When systemd is installed, each sandbox gets its own systemd user manager and session bus, in a private `$XDG_RUNTIME_DIR`. Applications that run `systemctl --user`, such as `start-cosmic`, then work, and they do not change your desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service (the packaged `moonshine@.service` has them); without them, Moonshine logs a warning and the applications use the desktop's session bus.
 
@@ -227,6 +227,15 @@ More device nodes for the applications, if the sandbox hides them:
 [sandbox]
 devices = ["/dev/uhid"]
 ```
+
+More time for the applications to exit when a stream stops, for example for a game that saves when it exits:
+
+```toml
+[sandbox]
+stop_timeout_secs = 30
+```
+
+Moonlight and the control panel wait for the application to exit before they can start the next stream.
 
 Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
 See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
