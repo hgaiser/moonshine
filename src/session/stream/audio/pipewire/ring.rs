@@ -1,10 +1,9 @@
-//! The samples between PipeWire's graph and Moonshine's clock.
+//! The client's microphone, between Moonshine's clock and PipeWire's graph.
 //!
-//! The graph gives the sink's samples in its own quanta, and only while an application plays.
-//! Moonshine's clock takes one tick of samples at a time, also during silence. The ring holds the
-//! difference: it waits for one tick and one quantum before it gives samples, so that a quantum that
-//! comes a little late does not cut the sound. When the graph stops, the ring empties, and each tick
-//! gets silence.
+//! The clock gives one tick of the microphone at a time. The microphone stream runs on PipeWire's
+//! own timer (it is not linked to the sink that Moonshine's clock drives), and takes its own
+//! quanta. The ring holds the difference: it waits for one tick and one quantum before it gives
+//! samples, so that a tick that comes a little late does not cut the sound.
 
 use std::collections::VecDeque;
 
@@ -28,17 +27,6 @@ impl SampleRing {
 			max_frames,
 			primed: false,
 		}
-	}
-
-	pub fn channels(&self) -> usize {
-		self.channels
-	}
-
-	/// Start again with another layout, and drop the samples.
-	pub fn reset(&mut self, channels: usize) {
-		self.samples.clear();
-		self.channels = channels;
-		self.primed = false;
 	}
 
 	/// Change how many frames the ring waits for, and how many it holds.
@@ -134,16 +122,5 @@ mod tests {
 		let mut out = frames(10, 9.0);
 		ring.pop(&mut out);
 		assert!(out.iter().all(|&s| s == 2.0));
-	}
-
-	#[test]
-	fn a_reset_drops_the_samples_and_changes_the_layout() {
-		let mut ring = SampleRing::new(2, 1, 30);
-		ring.push(&frames(5, 1.0));
-		ring.reset(6);
-		assert_eq!(ring.channels(), 6);
-		let mut out = vec![9.0; 6];
-		ring.pop(&mut out);
-		assert!(out.iter().all(|&s| s == 0.0));
 	}
 }
