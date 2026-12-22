@@ -438,7 +438,8 @@ impl AudioConfig {
 	}
 
 	/// Select the appropriate OpusStreamConfig based on channel count and quality,
-	/// honoring a client-supplied `surroundParams` layout when its channel count matches.
+	/// honoring matching `surroundParams` only for surround sound.
+	/// Moonlight always decodes stereo as one coupled stream.
 	pub fn from_channels_with_surround_params(
 		channels: AudioChannels,
 		channel_mask: u32,
@@ -447,6 +448,7 @@ impl AudioConfig {
 	) -> Self {
 		let mut config = Self::from_channels(channels, channel_mask, high_quality);
 		if let Some(sp) = surround_params
+			&& channels != AudioChannels::Stereo
 			&& sp.channels == channels
 		{
 			config.stream_config.streams = sp.streams;
@@ -817,5 +819,15 @@ mod tests {
 		let sp = SurroundParams::parse("642014523").unwrap();
 		let stereo = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
 		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
+	}
+
+	#[test]
+	fn audio_config_ignores_stereo_surround_params_override() {
+		let sp = SurroundParams::parse("22001").unwrap();
+		for (high_quality, expected) in [(false, OPUS_STEREO), (true, OPUS_HIGH_STEREO)] {
+			let config =
+				AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, high_quality, Some(sp));
+			assert_eq!(config.stream_config, expected);
+		}
 	}
 }

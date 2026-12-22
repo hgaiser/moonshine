@@ -648,7 +648,9 @@ fn format_sdp_description(
 	// parseOpusConfigFromParamString() which reads one digit character at a time.
 	for (i, config) in ALL_AUDIO_CONFIGS.iter().enumerate() {
 		let (streams, coupled_streams, mut mapping) = match surround_params {
-			Some(sp) if sp.channels == config.channels => (sp.streams, sp.coupled_streams, sp.mapping),
+			Some(sp) if config.channels != AudioChannels::Stereo && sp.channels == config.channels => {
+				(sp.streams, sp.coupled_streams, sp.mapping)
+			},
 			_ => (config.streams, config.coupled_streams, config.mapping),
 		};
 
@@ -804,5 +806,14 @@ mod tests {
 		assert_eq!(hq_streams, 4);
 		assert_eq!(hq_coupled, 2);
 		assert_eq!(hq_mapping, vec![0, 1, 4, 5, 2, 3]);
+	}
+
+	#[test]
+	fn describe_ignores_stereo_surround_params_override() {
+		let sp = SurroundParams::parse("22001").unwrap();
+		assert_eq!(
+			format_sdp_description(3, 5, Some(sp)),
+			format_sdp_description(3, 5, None)
+		);
 	}
 }
