@@ -1,4 +1,13 @@
+use tokio::sync::mpsc;
+
 use crate::session::stream::control::ControlMessageType;
+
+/// Queue a burst for the next ENet service call instead of waiting up to 10 ms per command.
+/// Limit each turn to one channel capacity so producers can't starve input or shutdown.
+pub(super) fn pending_batch(rx: &mut mpsc::Receiver<FeedbackCommand>) -> impl Iterator<Item = FeedbackCommand> {
+	let limit = rx.max_capacity();
+	std::iter::from_fn(|| rx.try_recv().ok()).take(limit)
+}
 
 #[derive(Debug)]
 pub(crate) enum FeedbackCommand {
@@ -190,6 +199,37 @@ impl TriggerEffectCommand {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn feedback_batch_yields_even_when_producers_refill_the_channel() {
+		let (tx, mut rx) = mpsc::channel(2);
+		let rumble = |strength| {
+			FeedbackCommand::Rumble(RumbleCommand {
+				id: 0,
+				low_frequency: strength,
+				high_frequency: strength,
+			})
+		};
+		tx.blocking_send(rumble(100)).unwrap();
+		tx.blocking_send(rumble(0)).unwrap();
+
+		{
+			let mut batch = pending_batch(&mut rx);
+			assert_eq!(batch.next().unwrap().as_packet(), rumble(100).as_packet());
+			tx.blocking_send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+				id: 0,
+				report_rate: 100,
+				motion_type: 1,
+			}))
+			.unwrap();
+			assert_eq!(batch.next().unwrap().as_packet(), rumble(0).as_packet());
+			assert!(batch.next().is_none());
+		}
+
+		let mut next = pending_batch(&mut rx);
+		assert!(matches!(next.next(), Some(FeedbackCommand::EnableMotionEvent(_))));
+		assert!(next.next().is_none());
+	}
 
 	#[test]
 	fn rumble_triggers_packet() {

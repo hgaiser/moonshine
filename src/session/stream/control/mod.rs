@@ -543,10 +543,8 @@ async fn run_control_loop(
 			sequence_number += 1;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
+		for command in feedback::pending_batch(&mut feedback_rx) {
+			let Some(peer_id) = connected_peer else { continue };
 			tracing::debug!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let key = context.keys_rx.borrow().remote_input_key.clone();
