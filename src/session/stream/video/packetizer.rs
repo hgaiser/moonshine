@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
 
-use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
+use crate::session::stream::video::shard_batch::ShardBatch;
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
@@ -209,7 +209,7 @@ impl Packetizer {
 	/// Packetize an encoded frame into a batch of network-ready shards.
 	///
 	/// Returns a `ShardBatch` containing all data + parity shards packed
-	/// contiguously in a single allocation per block.
+	/// contiguously in a single allocation per frame.
 	#[allow(clippy::too_many_arguments)]
 	pub fn packetize(
 		&mut self,
@@ -277,25 +277,29 @@ impl Packetizer {
 
 		tracing::trace!("Sending {nr_blocks} blocks of video data.");
 
-		// Accumulate all blocks into a single batch.
-		let mut all_shards = ShardBatch::empty();
+		// Count parity before allocating so each block can be written in its final position.
+		let blocks = (0..nr_blocks).map(|block_index| {
+			let start = block_index * shards_per_block + block_index.min(larger_blocks);
+			let data = shards_per_block + usize::from(block_index < larger_blocks);
+			let (parity, percentage) = fec_parameters(data, fec_percentage, minimum_fec_packets);
+			(start..start + data, parity, percentage)
+		});
+		let total_parity: usize = blocks.clone().map(|(_, parity, _)| parity).sum();
 
-		let mut total_alloc_us = 0u128;
+		let t_alloc = Instant::now();
+		let mut all_shards = ShardBatch::new(nr_data_shards + total_parity, prefix_size + requested_shard_size);
+		let total_alloc_us = t_alloc.elapsed().as_micros();
 		let mut total_data_write_us = 0u128;
 		let mut total_fec_encoder_us = 0u128;
 		let mut total_fec_compute_us = 0u128;
 		let mut total_fec_headers_us = 0u128;
-		let mut total_extend_us = 0u128;
 
-		for block_index in 0..nr_blocks {
-			let start = block_index * shards_per_block + block_index.min(larger_blocks);
-			let end = start + shards_per_block + usize::from(block_index < larger_blocks);
-
-			let nr_data_shards = end - start;
-			assert!(nr_data_shards != 0);
-
-			let (nr_parity_shards, fec_percentage) =
-				fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets);
+		let mut offset = 0;
+		for (block_index, (data, nr_parity_shards, fec_percentage)) in blocks.enumerate() {
+			let nr_data_shards = data.len();
+			let total_shards = nr_data_shards + nr_parity_shards;
+			let mut shard_buf = all_shards.block_mut(offset, total_shards, prefix_size);
+			offset += total_shards;
 
 			let t_fec_encoder = Instant::now();
 			let encoder = if nr_parity_shards > 0 {
@@ -309,16 +313,10 @@ impl Packetizer {
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
 			);
 
-			// Single allocation for all shards in this block (data + parity), zeroed.
-			let total_shards = nr_data_shards + nr_parity_shards;
-			let t_alloc = Instant::now();
-			let mut shard_buf = ShardBuf::new(total_shards, requested_shard_size, prefix_size);
-			total_alloc_us += t_alloc.elapsed().as_micros();
-
 			let t_data_write = Instant::now();
 
 			// Write data shards directly into the flat buffer.
-			for (block_shard_index, data_shard_index) in (start..end).enumerate() {
+			for (block_shard_index, data_shard_index) in data.enumerate() {
 				let payload_start = data_shard_index * requested_shard_payload_size;
 				let payload_len = requested_shard_payload_size.min(packet_data_len - payload_start);
 
@@ -359,8 +357,6 @@ impl Packetizer {
 
 				*sequence_number += 1;
 			}
-
-			// Parity shards are already zeroed from ShardBuf::new().
 
 			total_data_write_us += t_data_write.elapsed().as_micros();
 
@@ -427,16 +423,11 @@ impl Packetizer {
 					prefix[16..32].copy_from_slice(&tag);
 				}
 			}
-
-			let t_extend = Instant::now();
-			all_shards.extend(shard_buf.into_batch());
-			total_extend_us += t_extend.elapsed().as_micros();
-
-			tracing::trace!("Finished sending frame {frame_number}.");
 		}
 
+		tracing::trace!("Finished sending frame {frame_number}.");
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us} extend_us={total_extend_us}",
+			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
 		Ok(all_shards)
@@ -520,6 +511,38 @@ mod tests {
 				.copied()
 				.collect();
 			assert!(sent[VIDEO_FRAME_HEADER_SIZE..] == data[..], "{shards} data packets");
+		}
+	}
+
+	#[test]
+	fn encrypted_blocks_match_plaintext_including_parity() {
+		// Uneven blocks with different parity counts and a short final payload.
+		let mut data = frame(221);
+		data.pop();
+		let mut encrypted = packetizer();
+		encrypted.encrypt = true;
+		let plain = packetizer()
+			.packetize(&data, FrameType::Key, 80, 2, 20, 7, &mut 0, 0, 0)
+			.unwrap();
+		let batch = encrypted
+			.packetize(&data, FrameType::Key, 80, 2, 20, 7, &mut 0, 0, 0)
+			.unwrap();
+
+		assert_eq!(plain.shard_count(), (111 + 23) + (110 + 22));
+		assert_eq!(batch.shard_count(), plain.shard_count());
+		assert_eq!(batch.shard_size(), ENC_PREFIX_SIZE + plain.shard_size());
+		let cipher = Aes128Gcm::new_from_slice(&[0x42; 16]).unwrap();
+		let expected = plain.as_bytes().chunks_exact(plain.shard_size());
+		let packets = batch.as_bytes().chunks_exact(batch.shard_size());
+		for (index, (packet, expected)) in packets.zip(expected).enumerate() {
+			let (prefix, ciphertext) = packet.split_at(ENC_PREFIX_SIZE);
+			assert_eq!(prefix[..8], (index as u64).to_le_bytes());
+			assert_eq!(prefix[12..16], 7u32.to_le_bytes());
+			let mut shard = ciphertext.to_vec();
+			cipher
+				.decrypt_in_place_detached((&prefix[..12]).into(), b"", &mut shard, (&prefix[16..]).into())
+				.unwrap();
+			assert_eq!(shard, expected);
 		}
 	}
 
