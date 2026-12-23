@@ -39,6 +39,7 @@ pub(crate) mod input;
 pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
 pub(crate) mod phase_lock;
+pub(crate) mod repeat_input;
 mod roaming;
 pub(crate) mod text_field;
 
@@ -445,8 +446,8 @@ impl ControlStream {
 		let host_config = HostConfig {
 			peer_count: 128,
 			channel_limit: 0x30,
-			// Roaming datagrams share the port with ENet.
-			intercept: Some(roaming::is_roaming),
+			// Roaming and direct input datagrams share the port with ENet.
+			intercept: Some(|datagram| roaming::is_roaming(datagram) || repeat_input::is_direct_input(datagram)),
 			..Default::default()
 		};
 
@@ -581,8 +582,8 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 enum GuestEvent {
 	/// The guest started its streams.
 	Started,
-	/// The guest's input, for its input handler.
-	Input(Vec<u8>),
+	/// The guest's input events, for its input handler.
+	Input(Vec<Vec<u8>>),
 	Other,
 }
 
@@ -631,7 +632,11 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			}
 			return GuestEvent::Started;
 		},
-		ControlMessage::InputData(event) => return GuestEvent::Input(event.to_vec()),
+		ControlMessage::InputData(event) => return GuestEvent::Input(vec![event.to_vec()]),
+		ControlMessage::Extension {
+			kind: repeat_input::INPUT_REPEAT_MESSAGE,
+			body,
+		} => return GuestEvent::Input(guest.repeat_input.message(body)),
 		ControlMessage::Extension { kind, body } => {
 			guest.rate.handle(kind, body);
 		},
@@ -794,6 +799,8 @@ async fn run_control_loop(
 
 	// Moves the session when the client's address changes.
 	let mut roaming = roaming::Roaming::new();
+	// Input that the client repeats until it is confirmed.
+	let mut repeat_input = repeat_input::RepeatInput::default();
 	let mut send_hdr_mode = false;
 	// The answer to a capture clock probe, sent after the event is handled.
 	let mut clock_reply = None;
@@ -1006,8 +1013,17 @@ async fn run_control_loop(
 			sequence_number += 1;
 		}
 
+		// Wake up for a confirmation of repeated input that is due before.
+		let confirm_at = guests
+			.values()
+			.filter_map(|guest| guest.repeat_input.confirm_at())
+			.chain(connected_peer.and_then(|_| repeat_input.confirm_at()))
+			.min();
+		let wait = confirm_at.map_or(Duration::MAX, |at| {
+			at.saturating_duration_since(std::time::Instant::now())
+		});
 		match host
-			.service(Duration::from_millis(10))
+			.service(wait.min(Duration::from_millis(10)))
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
@@ -1026,6 +1042,7 @@ async fn run_control_loop(
 					},
 					Connect::Ours | Connect::Legacy => {
 						connected_peer = Some(peer_id);
+						repeat_input.connected();
 						guest_links.set_owner_connected(true);
 						video_handle.set_away(false);
 					},
@@ -1051,6 +1068,32 @@ async fn run_control_loop(
 					guest_links.set_owner_connected(false);
 					video_handle.set_away(true);
 					extensions.client_left();
+				}
+			},
+			Ok(Some(Event::Intercepted { data, .. })) if repeat_input::is_direct_input(&data) => {
+				let now = std::time::Instant::now();
+				let launch_key = context.keys_rx.borrow().remote_input_key.clone();
+				if repeat_input.is_from(&launch_key, &data) {
+					if connected_peer.is_some() {
+						for event in repeat_input.datagram(&launch_key, &data, now) {
+							let _ = input_handler.handle_raw_input(&event, feedback_tx.clone()).await;
+						}
+					}
+				} else {
+					for guest in guests.values_mut() {
+						let launch_key = guest.link.keys_rx.borrow().remote_input_key.clone();
+						if !guest.repeat_input.is_from(&launch_key, &data) {
+							continue;
+						}
+						for event in guest.repeat_input.datagram(&launch_key, &data, now) {
+							let _ = guest
+								.link
+								.input
+								.handle_raw_input(&event, guest.feedback_tx.clone())
+								.await;
+						}
+						break;
+					}
 				}
 			},
 			Ok(Some(Event::Intercepted { address, data })) => {
@@ -1084,12 +1127,14 @@ async fn run_control_loop(
 			})) => {
 				if let Some(guest) = guests.get_mut(&peer_id) {
 					let event = guest_message(guest, packet.data());
-					if let GuestEvent::Input(event) = event {
-						let _ = guest
-							.link
-							.input
-							.handle_raw_input(&event, guest.feedback_tx.clone())
-							.await;
+					if let GuestEvent::Input(events) = event {
+						for event in events {
+							let _ = guest
+								.link
+								.input
+								.handle_raw_input(&event, guest.feedback_tx.clone())
+								.await;
+						}
 					} else if event == GuestEvent::Started && context.hdr {
 						// The guest's stream has the session's HDR mode, and the metadata its
 						// encoder found.
@@ -1170,6 +1215,15 @@ async fn run_control_loop(
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
 					},
+					// A message of a connection the client left would count for the one it has now.
+					ControlMessage::Extension {
+						kind: repeat_input::INPUT_REPEAT_MESSAGE,
+						body,
+					} if connected_peer == Some(peer_id) => {
+						for event in repeat_input.message(body) {
+							let _ = input_handler.handle_raw_input(&event, feedback_tx.clone()).await;
+						}
+					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
 					},
@@ -1243,6 +1297,46 @@ async fn run_control_loop(
 			},
 			Ok(None) => (),
 			Err(_) => break,
+		}
+
+		// The client repeats its input until it hears that it arrived.
+		let now = std::time::Instant::now();
+		let confirmation = |body| {
+			FeedbackCommand::Extension {
+				kind: repeat_input::INPUT_REPEAT_MESSAGE,
+				body,
+			}
+			.as_packet()
+		};
+		if let Some(peer_id) = connected_peer
+			&& let Some(body) = repeat_input.confirmation(now)
+		{
+			let key = context.keys_rx.borrow().clone();
+			send_to_peer_as(
+				&mut host,
+				peer_id,
+				&key,
+				sequence_number,
+				&confirmation(body),
+				"input confirmation",
+				PacketMode::Unsequenced,
+			);
+			sequence_number += 1;
+		}
+		for (peer_id, guest) in guests.iter_mut() {
+			if let Some(body) = guest.repeat_input.confirmation(now) {
+				let key = guest.link.keys_rx.borrow().clone();
+				send_to_peer_as(
+					&mut host,
+					*peer_id,
+					&key,
+					guest.sequence_number,
+					&confirmation(body),
+					"guest input confirmation",
+					PacketMode::Unsequenced,
+				);
+				guest.sequence_number += 1;
+			}
 		}
 
 		if let Some(reply) = clock_reply.take()

@@ -237,6 +237,8 @@ pub(crate) struct ConnectedGuest {
 	pub hdr_mode: Option<watch::Receiver<HdrModeState>>,
 	/// Its stream's bitrate.
 	pub rate: super::guest_rate::GuestRate,
+	/// Its input that it repeats until it is confirmed.
+	pub repeat_input: super::repeat_input::RepeatInput,
 }
 
 impl ConnectedGuest {
@@ -248,6 +250,7 @@ impl ConnectedGuest {
 			link,
 			hdr_mode,
 			rate,
+			repeat_input: Default::default(),
 			sequence_number: 0,
 			last_seen: Instant::now(),
 			started: false,

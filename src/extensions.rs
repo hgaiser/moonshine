@@ -22,6 +22,7 @@ use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
 use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
+use crate::session::stream::control::repeat_input::{INPUT_REPEAT_MESSAGE, INPUT_REPEAT_VERSION};
 use crate::session::stream::control::text_field::TEXT_FIELD_MESSAGE;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
@@ -55,6 +56,9 @@ pub struct LaunchExtensions {
 	/// encoder keeps the newest one it acknowledged, to recover from a loss longer than its
 	/// reference window without a key frame.
 	pub ltr_ack: bool,
+	/// Input that the client repeats until the host confirms it (`rlInputRepeat=1`, control
+	/// message 0x5554), over direct datagrams beside ENet.
+	pub input_repeat: bool,
 	/// The luminance of the client's display, as the client measured it (`rlHdrPeakNits`,
 	/// `rlHdrMaxFallNits`, `rlHdrMinMillinits`). Apps are told to target it.
 	pub hdr_calibration: Option<HdrCalibration>,
@@ -127,6 +131,7 @@ impl LaunchExtensions {
 				.and_then(|value| FecChoice::parse(&value))
 				.unwrap_or_default(),
 			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
+			input_repeat: params.remove("rlInputRepeat").is_some_and(|value| value.trim() == "1"),
 			hdr_calibration: HdrCalibration::from_params(params),
 			controllers: params
 				.remove("rlControllers")
@@ -316,6 +321,9 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	if launch.launch_curtain {
 		ids.push(LAUNCH_CURTAIN_MESSAGE);
 	}
+	if launch.input_repeat {
+		ids.push(INPUT_REPEAT_MESSAGE);
+	}
 	ids
 }
 
@@ -338,6 +346,11 @@ pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String 
 	// PCM format also tells the client that the host repeats audio packets when it asks for them.
 	lines.push_str(&format!("a=x-rl-audio.codecs:{}\n", pcm::OFFERED_CODECS));
 	lines.push_str(&format!("a=x-rl-audio.pcmFormats:{}\n", pcm::OFFERED_PCM_FORMAT));
+	// Direct input datagrams, for a client that repeats its input: without the repeats' numbers a
+	// datagram that comes late could undo a release that came over ENet.
+	if launch.input_repeat {
+		lines.push_str("a=x-rl-direct-input:1\n");
+	}
 	let ids = control_ids(launch, offers);
 	if !ids.is_empty() {
 		let ids: Vec<String> = ids.iter().map(|id| format!("0x{id:04X}")).collect();
@@ -391,6 +404,7 @@ pub fn serverinfo_fields() -> String {
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
 		 <LtrAckVersion>1</LtrAckVersion>\
+		 <InputRepeatVersion>{INPUT_REPEAT_VERSION}</InputRepeatVersion>\
 		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <PairingPakeVersion>{}</PairingPakeVersion>\
@@ -428,6 +442,17 @@ mod tests {
 		quick_suspend: false,
 		stream_dvr: false,
 	};
+
+	#[test]
+	fn repeated_input_is_offered_to_a_launch_that_asks() {
+		let offers = super::HostOffers::default();
+		let asked = super::LaunchExtensions::from_params(&mut [("rlInputRepeat".to_string(), "1".to_string())].into());
+		let lines = super::describe_lines(&asked, &offers);
+		assert!(lines.contains("a=x-rl-direct-input:1\n"));
+		assert!(lines.contains("0x5554"));
+		let lines = super::describe_lines(&super::LaunchExtensions::default(), &offers);
+		assert!(!lines.contains("x-rl-direct-input") && !lines.contains("0x5554"));
+	}
 
 	#[test]
 	fn gamepad_choices_are_rubylights_profiles() {
