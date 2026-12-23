@@ -1,6 +1,9 @@
 use tokio_enet::PacketMode;
 
 use crate::session::stream::control::ControlMessageType;
+use crate::session::stream::control::capture_timing::CLOCK_REPLY_MESSAGE;
+use crate::session::stream::control::repeat_input::INPUT_REPEAT_MESSAGE;
+use crate::session::stream::video::host_timing::CLOCK_SYNC_MESSAGE;
 
 #[derive(Debug)]
 pub(crate) enum FeedbackCommand {
@@ -29,11 +32,19 @@ impl FeedbackCommand {
 		)
 	}
 
-	/// How the message goes to the client.
+	/// How the message goes to the client: what is worthless late does not wait for a lost packet.
 	pub fn mode(&self) -> PacketMode {
-		match self.is_sound() {
-			true => PacketMode::Unsequenced,
-			false => PacketMode::ReliableSequenced,
+		let clock_or_input = matches!(
+			self,
+			Self::Extension {
+				kind: CLOCK_REPLY_MESSAGE | CLOCK_SYNC_MESSAGE | INPUT_REPEAT_MESSAGE,
+				..
+			}
+		);
+		if clock_or_input || self.is_sound() {
+			PacketMode::Unsequenced
+		} else {
+			PacketMode::ReliableSequenced
 		}
 	}
 

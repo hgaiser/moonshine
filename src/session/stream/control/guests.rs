@@ -14,15 +14,12 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
 
-use super::FeedbackCommand;
+use super::client::Client;
 use super::input::InputHandler;
 use crate::clients::Permissions;
-use crate::session::stream::video::pipeline_rates;
 
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
@@ -74,7 +71,6 @@ impl GuestPermission {
 	}
 }
 
-/// What the control stream needs of a guest's streams.
 /// What a joining device streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GuestMedia {
@@ -98,6 +94,7 @@ impl GuestMedia {
 	}
 }
 
+/// What the control stream needs of a guest's streams.
 pub(crate) struct GuestLink {
 	/// The inputs its device permissions allow; its guest permission allows a part of them.
 	pub device_input: u32,
@@ -113,7 +110,7 @@ pub(crate) struct GuestLink {
 	/// The guest's device, for the log.
 	pub name: String,
 	/// Where the guest's input goes.
-	pub input: InputHandler,
+	pub input: Arc<InputHandler>,
 	/// What the guest streams.
 	pub media: GuestMedia,
 	/// The guest's number among the session's microphones, when the session takes them.
@@ -165,7 +162,6 @@ impl GuestLinks {
 		links.push(link);
 	}
 
-	/// The guest numbered `id` in the guest list, while its streams run.
 	/// The guest of a device, while its streams run.
 	pub(crate) fn by_fingerprint(&self, fingerprint: &str) -> Option<Arc<GuestLink>> {
 		self.lock()
@@ -195,6 +191,7 @@ impl GuestLinks {
 		self.lock().iter().any(|link| !link.stop.is_shutdown_triggered())
 	}
 
+	/// The guest numbered `id` in the guest list, while its streams run.
 	pub(crate) fn by_id(&self, id: u32) -> Option<Arc<GuestLink>> {
 		self.lock()
 			.iter()
@@ -225,43 +222,9 @@ impl GuestLinks {
 /// A guest connected to the control stream.
 pub(crate) struct ConnectedGuest {
 	pub link: Arc<GuestLink>,
-	/// The sequence number of the next message to the guest.
-	pub sequence_number: u32,
+	pub client: Client,
 	/// When the guest was heard from last.
 	pub last_seen: Instant,
-	/// Whether the guest's streams were started.
-	pub started: bool,
-	/// What its gamepads send back to it (rumble, lights, motion), and where that waits.
-	pub feedback_tx: mpsc::Sender<FeedbackCommand>,
-	pub feedback_rx: mpsc::Receiver<FeedbackCommand>,
-	/// Its stream's HDR mode and metadata.
-	pub hdr_mode: Option<watch::Receiver<HdrModeState>>,
-	/// Its stream's bitrate.
-	pub rate: super::guest_rate::GuestRate,
-	/// Its input that it repeats until it is confirmed.
-	pub repeat_input: super::repeat_input::RepeatInput,
-	/// The reports of its stream's frame rates, once it asked for them.
-	pub pipeline_rates: Option<pipeline_rates::RateReports>,
-}
-
-impl ConnectedGuest {
-	pub(crate) fn new(link: Arc<GuestLink>) -> Self {
-		let (feedback_tx, feedback_rx) = mpsc::channel(64);
-		let hdr_mode = link.video.guest_hdr_mode();
-		let rate = super::guest_rate::GuestRate::new(link.video.clone(), feedback_tx.clone());
-		Self {
-			link,
-			hdr_mode,
-			rate,
-			repeat_input: Default::default(),
-			pipeline_rates: None,
-			sequence_number: 0,
-			last_seen: Instant::now(),
-			started: false,
-			feedback_tx,
-			feedback_rx,
-		}
-	}
 }
 
 /// The connected guests, by their ENet peer.

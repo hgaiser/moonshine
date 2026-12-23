@@ -18,6 +18,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::{AudioSink, MicrophonePacket, OpusStreamConfig};
 use crate::session::stream::control::FeedbackCommand;
 use crate::session::stream::control::extension::Extensions;
+use crate::session::stream::control::stream_requests::StreamRequests;
 use crate::session::stream::video::{EncodedFrame, VideoFormat, VideoSink};
 use crate::session::{ActiveSession, SessionControls};
 
@@ -227,6 +228,8 @@ async fn run_browser_client(
 		// Nor server commands.
 		Vec::new(),
 	);
+	// Its bitrate and its reports about the path, which drive the session's encoder.
+	let mut stream = StreamRequests::new(controls.video.clone(), feedback_tx.clone(), Some(compositor.clone()));
 	let mut copies = compositor.copies();
 	let mut cursor_updates = compositor.cursor_updates();
 	let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -243,11 +246,13 @@ async fn run_browser_client(
 			_ = stop.wait_shutdown_triggered() => {
 				let _ = events.try_send(BrowserEvent::Ended("The session ended.".to_string()));
 				extensions.client_left();
+				stream.reset();
 				return;
 			},
 			_ = link.detach.notified() => {
 				let _ = events.try_send(BrowserEvent::Ended("Another client took over the session.".to_string()));
 				extensions.client_left();
+				stream.reset();
 				return;
 			},
 			_ = keepalive.tick() => controls.keepalive.touch(),
@@ -271,10 +276,15 @@ async fn run_browser_client(
 				Some(BrowserCommand::Stop) => {
 					tracing::info!("The browser stopped the session.");
 					extensions.client_left();
+					stream.reset();
 					let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
 					return;
 				},
-				Some(BrowserCommand::Control { kind, body }) => extensions.handle(kind, &body),
+				Some(BrowserCommand::Control { kind, body }) => {
+					if !stream.handle(kind, &body) {
+						extensions.handle(kind, &body);
+					}
+				},
 				None => break,
 			},
 			Some(feedback) = feedback_rx.recv() => {
@@ -317,6 +327,7 @@ async fn run_browser_client(
 	}
 
 	extensions.client_left();
+	stream.reset();
 
 	// The browser went away. Unless another client took over meanwhile, the frames go back to
 	// GameStream, where they wait for a Moonlight client, and the session stops after

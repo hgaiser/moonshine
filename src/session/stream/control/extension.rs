@@ -19,14 +19,7 @@ use crate::session::compositor::frame::HdrMetadata;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::control::screen_change::{self, SCREEN_CHANGE_MESSAGE};
 use crate::session::stream::video::VideoStreamHandle;
-use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
-use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
-use crate::session::stream::video::host_timing::{self, HOST_TIMING_MESSAGE};
-use crate::session::stream::video::http_bitrate::BitrateRequest;
-use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
-use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
-use crate::session::stream::video::rate::{FRAME_RATES_MILLIHZ, RATE_CHANGE_MESSAGE, RateRequest, Status};
-use crate::session::stream::video::rate_control::RateController;
+use crate::session::stream::video::rate::FRAME_RATES_MILLIHZ;
 
 /// Control message type of a change of the stream's size and frame rate.
 pub const RECONFIGURE_MESSAGE: u16 = 0x5532;
@@ -62,16 +55,15 @@ impl Reconfigure {
 	}
 }
 
-/// Handles the extension messages of one client's control stream.
+/// Handles the extension messages that only the owner's device may send: those about the session,
+/// which every client shares.
 pub(crate) struct Extensions {
 	/// Messages to the client.
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
-	/// The stream's video, for rate changes.
+	/// The stream's video, for its size and its display.
 	video: VideoStreamHandle,
 	/// The compositor, whose output follows the stream's size and frame rate.
 	compositor: CompositorInput,
-	/// The stream's bitrate, FEC and audio repeats.
-	rate: RateController,
 	/// What the session's device may do ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	clipboard: ClipboardSync,
@@ -82,10 +74,6 @@ pub(crate) struct Extensions {
 	phase_lock: Option<PhaseLock>,
 	/// The keymap follows the client's keyboard layout.
 	keyboard_layout: bool,
-	/// Reports of the pipeline's frame rates, while the client asks for them.
-	rate_reports: Option<RateReports>,
-	/// Link notices, while the client asks for them.
-	link_notices: Option<LinkNotices>,
 	/// Text field notices.
 	text_fields: TextFieldNotices,
 	/// The client's display, for an HDR session: the one of the launch, then the one each display
@@ -110,20 +98,16 @@ impl Extensions {
 		hdr_display: Option<Option<ferriscope::DisplayLuminance>>,
 		commands: Vec<crate::server_commands::ServerCommand>,
 	) -> Self {
-		let rate = RateController::new(video.rate_config(), std::time::Instant::now());
 		Self {
 			feedback_tx,
 			video,
 			compositor,
-			rate,
 			permissions,
 			clipboard: ClipboardSync::new(),
 			commands: crate::server_commands::Runner::new(commands),
 			cursor: CursorShapes::new(),
 			phase_lock: None,
 			keyboard_layout: false,
-			rate_reports: None,
-			link_notices: None,
 			text_fields: TextFieldNotices::new(),
 			display: hdr_display.map(|launch| DisplayState {
 				launch,
@@ -211,16 +195,10 @@ impl Extensions {
 		if self.phase_lock.take().is_some() {
 			self.compositor.set_pacing(ferriscope::FramePacing::default());
 		}
-		self.rate_reports = None;
-		self.link_notices = None;
-		self.video.timing().request(host_timing::Request::default());
 		if self.text_fields.on() {
 			self.text_fields.set(false);
 			self.compositor.set_text_field_reports(false);
 		}
-		// The next client starts from its launch: its own path, clock and bitrate requests.
-		self.rate = RateController::new(self.video.rate_config(), std::time::Instant::now());
-		self.video.apply_plan(&self.rate.plan());
 		// The next client starts from the display of the launch.
 		if let Some(display) = self.display.as_ref()
 			&& display.current != display.launch
@@ -232,31 +210,6 @@ impl Extensions {
 				layout: String::new(),
 				variant: String::new(),
 			});
-		}
-	}
-
-	/// A request for the pipeline's frame rates.
-	fn pipeline_rates(&mut self, body: &[u8]) {
-		match pipeline_rates::parse_request(body) {
-			Ok(Some(interval)) => {
-				tracing::debug!("Client asks for the pipeline's frame rates every {interval:?}.");
-				let now = std::time::Instant::now();
-				self.rate_reports = Some(RateReports::new(interval, self.video.counters(), now));
-			},
-			Ok(None) => self.rate_reports = None,
-			Err(()) => tracing::debug!("Ignoring an invalid pipeline rates request of {} bytes.", body.len()),
-		}
-	}
-
-	/// A report of the client's FEC results: under `auto`, the share of video FEC follows.
-	fn fec_report(&mut self, body: &[u8]) {
-		let Some(report) = FecReport::parse(body) else {
-			tracing::debug!("Ignoring an invalid FEC report of {} bytes.", body.len());
-			return;
-		};
-		tracing::trace!("FEC report: {report:?}");
-		if let Some(plan) = self.rate.fec_report(&report, std::time::Instant::now()) {
-			self.video.apply_plan(&plan);
 		}
 	}
 
@@ -292,47 +245,6 @@ impl Extensions {
 		Some(FeedbackCommand::Extension {
 			kind: TEXT_FIELD_MESSAGE,
 			body: body.to_vec(),
-		})
-	}
-
-	/// A request for link notices (0x5538).
-	fn link_notice_request(&mut self, body: &[u8]) {
-		match link_notice::parse_request(body) {
-			Some(true) if self.video.rate_config().adaptive => {
-				tracing::debug!("Client asks for link notices.");
-				self.link_notices.get_or_insert_with(LinkNotices::new);
-			},
-			Some(_) => self.link_notices = None,
-			None => tracing::debug!("Ignoring an invalid link notice request of {} bytes.", body.len()),
-		}
-	}
-
-	/// A message that is due now: a link notice, the pictures' times, or the pipeline's frame rates.
-	pub fn due(&mut self, now: std::time::Instant) -> Option<FeedbackCommand> {
-		if let Some(notices) = self.link_notices.as_mut() {
-			let notice = self.rate.link_notice();
-			if let Some(body) = notices.poll(notice, now) {
-				tracing::debug!("Sending link notice {notice:?}.");
-				return Some(FeedbackCommand::Extension {
-					kind: LINK_NOTICE_MESSAGE,
-					body: body.to_vec(),
-				});
-			}
-		}
-		if let Some(report) = self
-			.rate_reports
-			.as_mut()
-			.and_then(|reports| reports.poll(self.video.counters(), now))
-		{
-			return Some(FeedbackCommand::Extension {
-				kind: PIPELINE_RATES_MESSAGE,
-				body: report.to_vec(),
-			});
-		}
-		let body = self.video.timing().report(now)?;
-		Some(FeedbackCommand::Extension {
-			kind: HOST_TIMING_MESSAGE,
-			body,
 		})
 	}
 
@@ -394,9 +306,7 @@ impl Extensions {
 	/// Handles a message of type `kind` with the bytes after its type and length.
 	pub fn handle(&mut self, kind: u16, body: &[u8]) {
 		match kind {
-			RATE_CHANGE_MESSAGE => self.change_rate(body),
 			RECONFIGURE_MESSAGE => self.reconfigure(body),
-			TRANSPORT_FEEDBACK_MESSAGE => self.arrivals(body),
 			CLIPBOARD_MESSAGE => {
 				let may_set = self.allows(Permissions::CLIPBOARD_SET);
 				if let Some(data) = self.clipboard.received(body, may_set) {
@@ -409,16 +319,6 @@ impl Extensions {
 			},
 			PHASE_REPORT_MESSAGE => self.phase(body),
 			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
-			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
-			HOST_TIMING_MESSAGE => match host_timing::Request::parse(body) {
-				Some(request) => {
-					tracing::debug!("Client asks for the pictures' times: {request:?}");
-					self.video.timing().request(request);
-				},
-				None => tracing::debug!("Ignoring an invalid timing request of {} bytes.", body.len()),
-			},
-			FEC_REPORT_MESSAGE => self.fec_report(body),
-			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
 			TEXT_FIELD_MESSAGE => self.text_field_request(body),
 			DISPLAY_CAPS_MESSAGE => self.display_caps(body),
 			SCREEN_CHANGE_MESSAGE => {
@@ -441,18 +341,6 @@ impl Extensions {
 		}
 	}
 
-	/// A report of when video packets arrived: the bitrate follows what the path takes.
-	fn arrivals(&mut self, body: &[u8]) {
-		let Some(report) = ArrivalReport::parse(body) else {
-			tracing::debug!("Ignoring a malformed arrival report of {} bytes.", body.len());
-			return;
-		};
-		let now = std::time::Instant::now();
-		if let Some(plan) = self.rate.arrivals(&report, self.video.send_log(), now) {
-			self.video.apply_plan(&plan);
-		}
-	}
-
 	/// A request for a new size and frame rate: the compositor's output changes to it, and the
 	/// encoder follows with the first frame of the new size, a key frame.
 	fn reconfigure(&self, body: &[u8]) {
@@ -469,62 +357,6 @@ impl Extensions {
 		self.video.reshape(request.width, request.height, request.fps_millihz);
 		self.compositor
 			.set_mode(request.width, request.height, request.fps_millihz);
-	}
-
-	/// A request to change the bitrate or frame rate. The encode loop applies it between frames;
-	/// its answer goes back to the client then.
-	fn change_rate(&mut self, body: &[u8]) {
-		let Some(request) = RateRequest::parse(body) else {
-			tracing::debug!("Ignoring a malformed rate change of {} bytes.", body.len());
-			return;
-		};
-		tracing::debug!("Client asks for a rate change: {request:?}");
-		// Only a bitrate makes the client steer; a query or a frame rate does not.
-		let bitrate = (request.bitrate_kbps != 0).then(|| {
-			self.rate
-				.client_bitrate(request.bitrate_kbps, std::time::Instant::now())
-		});
-		let answer = self.video.change_rate(request, bitrate, self.rate.stream_kbps());
-		let feedback_tx = self.feedback_tx.clone();
-		let compositor = self.compositor.clone();
-		tokio::spawn(async move {
-			if let Ok(result) = answer.await {
-				if request.fps_millihz != 0 && result.rate.status == Status::Applied {
-					let (width, height) = compositor.size();
-					compositor.set_mode(width, height, result.fps_millihz);
-				}
-				let _ = feedback_tx
-					.send(FeedbackCommand::Extension {
-						kind: RATE_CHANGE_MESSAGE,
-						body: result.encode(request.serial),
-					})
-					.await;
-			}
-		});
-	}
-
-	/// A bitrate from `GET /bitrate`: set as a 0x553C bitrate is, and the bitrate set goes back.
-	pub fn http_bitrate(&mut self, request: BitrateRequest) {
-		tracing::debug!("Client asks for {} kb/s over HTTP.", request.kbps);
-		let bitrate = self.rate.client_bitrate(request.kbps, std::time::Instant::now());
-		let rate_request = RateRequest {
-			serial: 0,
-			bitrate_kbps: request.kbps,
-			fps_millihz: 0,
-		};
-		let answer = self
-			.video
-			.change_rate(rate_request, Some(bitrate), self.rate.stream_kbps());
-		tokio::spawn(async move {
-			if let Ok(result) = answer.await {
-				let _ = request.reply.send(result.bitrate_kbps);
-			}
-		});
-	}
-
-	/// The bitrate of the launch and the one the stream runs at, in the client's kb/s.
-	pub fn bitrates(&self) -> (u32, u32) {
-		(self.rate.launch_kbps(), self.rate.stream_kbps())
 	}
 }
 

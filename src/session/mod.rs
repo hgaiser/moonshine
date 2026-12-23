@@ -826,7 +826,7 @@ impl ActiveSession {
 			audio_start,
 			stop: guest_stop,
 			name,
-			input,
+			input: Arc::new(input),
 			media,
 			microphone,
 			fingerprint,
