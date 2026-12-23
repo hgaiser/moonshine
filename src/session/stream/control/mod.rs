@@ -384,6 +384,25 @@ fn encode_control(keys: &SessionKeyData, sequence_number: u32, payload: &[u8]) -
 	Ok(message.as_bytes())
 }
 
+/// Open a control message of the client that has `keys`. `None` for one that is not sealed with
+/// them: anybody on the network can send one, and every client seals its messages for the app
+/// version in `/serverinfo`.
+fn open_message(keys: &SessionKeyData, data: &[u8]) -> Option<Vec<u8>> {
+	let Ok(ControlMessage::Encrypted(message)) = ControlMessage::from_bytes(data) else {
+		tracing::debug!("Refusing a control message that is not encrypted.");
+		return None;
+	};
+	let mut payload = message.payload;
+	let nonce = control_nonce(message.sequence_number, b'C');
+	let opened =
+		Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| aead.open(&nonce, b"", &mut payload, &message.tag));
+	if !opened {
+		tracing::warn!("Failed to decrypt a control message ({:?}).", keys.ciphers.cipher);
+		return None;
+	}
+	Some(payload)
+}
+
 /// Context passed to the control stream from Session.
 #[derive(Clone)]
 pub(crate) struct ControlStreamContext {
@@ -610,31 +629,12 @@ enum GuestEvent {
 
 /// Handle a message of a guest: the parts that drive its own streams.
 fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
-	let Ok(mut message) = ControlMessage::from_bytes(data) else {
+	let Some(opened) = open_message(&guest.link.keys_rx.borrow(), data) else {
 		return GuestEvent::Other;
 	};
-	let decrypted;
-	if let ControlMessage::Encrypted(sealed) = message {
-		let keys = &*guest.link.keys_rx.borrow();
-		let mut payload = sealed.payload;
-		let opened = Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| {
-			aead.open(
-				&control_nonce(sealed.sequence_number, b'C'),
-				b"",
-				&mut payload,
-				&sealed.tag,
-			)
-		});
-		if !opened {
-			tracing::warn!("Failed to decrypt a control message of guest {}.", guest.link.name);
-			return GuestEvent::Other;
-		}
-		decrypted = payload;
-		message = match ControlMessage::from_bytes(&decrypted) {
-			Ok(message) => message,
-			Err(()) => return GuestEvent::Other,
-		};
-	}
+	let Ok(message) = ControlMessage::from_bytes(&opened) else {
+		return GuestEvent::Other;
+	};
 	guest.last_seen = std::time::Instant::now();
 	let video = &guest.link.video;
 	match message {
@@ -1292,43 +1292,15 @@ async fn run_control_loop(
 					}
 					continue;
 				}
-				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
-					Ok(control_message) => control_message,
-					Err(()) => continue,
+				let Some(opened) = open_message(&context.keys_rx.borrow(), packet.data()) else {
+					continue;
+				};
+				let Ok(control_message) = ControlMessage::from_bytes(&opened) else {
+					continue;
 				};
 				tracing::trace!("Received control message: {control_message:?}");
 
-				// First check for encrypted control messages and decrypt them.
-				let decrypted;
-				if let ControlMessage::Encrypted(message) = control_message {
-					let keys = &*context.keys_rx.borrow();
-					let mut payload = message.payload;
-					let opened = Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| {
-						aead.open(
-							&control_nonce(message.sequence_number, b'C'),
-							b"",
-							&mut payload,
-							&message.tag,
-						)
-					});
-					if !opened {
-						tracing::warn!("Failed to decrypt control message ({:?}).", keys.ciphers.cipher);
-						continue;
-					}
-					decrypted = payload;
-
-					control_message = match ControlMessage::from_bytes(&decrypted) {
-						Ok(decrypted_message) => decrypted_message,
-						Err(()) => continue,
-					};
-
-					tracing::trace!("Decrypted control message: {control_message:?}");
-				}
-
 				match control_message {
-					ControlMessage::Encrypted(_) => {
-						unreachable!("Encrypted control messages should be decrypted already.")
-					},
 					ControlMessage::RequestIdrFrame => {
 						video_handle.request_idr_frame();
 					},
@@ -1617,5 +1589,30 @@ mod tests {
 			message.extend(std::iter::repeat_n(0, usize::from(body)));
 			assert!(ControlMessage::from_bytes(&message).is_err(), "{body}");
 		}
+	}
+
+	#[test]
+	fn only_messages_under_the_clients_key_open() {
+		let seal = |keys: &SessionKeyData| {
+			let mut payload = vec![0x02, 0x03, 0, 0];
+			let tag = Aead::session(keys.ciphers.cipher, keys)
+				.unwrap()
+				.seal(&control_nonce(7, b'C'), b"", &mut payload)
+				.unwrap();
+			let length = (4 + ENCRYPTION_TAG_LENGTH + payload.len()) as u16;
+			EncryptedControlMessage {
+				length,
+				sequence_number: 7,
+				tag,
+				payload,
+			}
+			.as_bytes()
+		};
+		let keys = SessionKeyData::new(vec![1; 16], 1);
+		let other = SessionKeyData::new(vec![2; 16], 1);
+		assert_eq!(open_message(&keys, &seal(&keys)), Some(vec![0x02, 0x03, 0, 0]));
+		assert_eq!(open_message(&keys, &seal(&other)), None);
+		// A plain request for a key frame.
+		assert_eq!(open_message(&keys, &[0x02, 0x03, 0, 0]), None);
 	}
 }
