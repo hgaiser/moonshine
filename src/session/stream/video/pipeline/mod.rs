@@ -10,6 +10,7 @@ mod encoder;
 mod fence;
 mod hdr_dynamic;
 mod hdr_sei;
+mod in_place;
 mod light;
 mod slow_game;
 

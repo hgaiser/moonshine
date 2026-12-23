@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
-use pixelforge::{Frame, PixelForgeError, RgbFormat, Source, VideoContext};
+use pixelforge::{Frame, PixelForgeError, RgbFormat, Source, TimelinePoint, VideoContext};
 use smithay::backend::allocator::Buffer;
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::content_rate::ContentRate;
 use super::dmabuf::{CachedImport, DmaBufImporter, DmaBufPlane};
-use super::encoder::StreamEncoder;
+use super::encoder::{PendingPacket, StreamEncoder};
+use super::in_place::InPlace;
 use super::light::{Light, LightMeter, LightSource};
 use super::slow_game::SlowGame;
 use super::{
@@ -60,7 +62,7 @@ impl EncodedFrames {
 	}
 
 	/// Hand a submitted frame to the consumer. False when the consumer is gone.
-	fn send(&self, context: FrameContext, packet: super::PendingPacket) -> bool {
+	fn send(&self, context: FrameContext, packet: PendingPacket) -> bool {
 		self.in_flight.fetch_add(1, Ordering::Relaxed);
 		self.messages
 			.blocking_send(ConsumerMessage::Frame(context, packet))
@@ -154,6 +156,8 @@ pub(super) struct EncodeLoop<'a> {
 
 	/// Imports the DMA-BUFs without a copy. Made for the first frame.
 	importer: Option<DmaBufImporter>,
+	/// Has the encoder read the compositor's buffers in place where it can.
+	in_place: Option<InPlace>,
 
 	/// The metadata of HDR content that declares none.
 	hdr_fallback: HdrMetadata,
@@ -191,6 +195,12 @@ impl<'a> EncodeLoop<'a> {
 				None
 			},
 		});
+		let in_place = match &encoder {
+			StreamEncoder::Video(_) => InPlace::new(&context)
+				.map_err(|e| tracing::warn!("The encoder copies the compositor's buffers: {e}"))
+				.ok(),
+			StreamEncoder::PyroWave(_) => None,
+		};
 		Self {
 			pipeline,
 			ctx,
@@ -211,6 +221,7 @@ impl<'a> EncodeLoop<'a> {
 			content_rate: ContentRate::new(shape.fps_millihz, now),
 			slow_game: SlowGame::new(frame_interval),
 			importer: None,
+			in_place,
 			hdr_fallback: HdrMetadata::fallback_for(ctx.display_luminance),
 			hdr_state: HdrModeState {
 				enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
@@ -489,8 +500,7 @@ impl<'a> EncodeLoop<'a> {
 		Ok(())
 	}
 
-	/// Encode the last frame again, which the encoder still holds in its input image. `beat` is the
-	/// time of the picture it stands for, if any.
+	/// Encode the last frame again. `beat` is the time of the picture it stands for, if any.
 	fn encode_again(&mut self, beat: Option<Instant>) -> Result<(), String> {
 		let now = Instant::now();
 		if beat.is_some() {
@@ -498,7 +508,7 @@ impl<'a> EncodeLoop<'a> {
 		} else {
 			tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
 		}
-		match self.encoder.repeat() {
+		match self.repeat() {
 			Ok(packet) => {
 				let submitted_at = Instant::now();
 				let context = FrameContext {
@@ -530,6 +540,46 @@ impl<'a> EncodeLoop<'a> {
 			},
 		}
 		Ok(())
+	}
+
+	/// Submit the last frame again, which the encoder still holds in its input image, unless it
+	/// read the frame in place.
+	fn repeat(&mut self) -> Result<PendingPacket, PixelForgeError> {
+		let Some(last) = self.in_place.as_mut().and_then(InPlace::take_last) else {
+			return self.encoder.repeat();
+		};
+		let packet = self.encoder.submit(last.copied())?;
+		// Its buffer goes back to the compositor after this.
+		if let Err(e) = last.wait_copied() {
+			tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
+		}
+		Ok(packet)
+	}
+
+	/// Submit a new frame, whose buffer is `dmabuf` and `import`. When the encoder reads it in
+	/// place, also gives the points after which it is done with it.
+	fn submit(
+		&mut self,
+		dmabuf: &Dmabuf,
+		import: &Arc<CachedImport>,
+	) -> Result<(PendingPacket, Option<Vec<TimelinePoint>>), PixelForgeError> {
+		// The light meter reads the buffer as soon as the encoder is done with it, so there the
+		// encoder must be done soon.
+		if self.light_meter.is_none()
+			&& let Some(in_place) = &mut self.in_place
+			&& let Some(image) = in_place.image(&self.encoder, import, dmabuf)
+		{
+			match self.encoder.submit(Frame::external(image)) {
+				Ok(packet) => return Ok((packet, Some(image.released()))),
+				Err(PixelForgeError::InvalidInput(e)) => {
+					tracing::warn!("The encoder refused a buffer to read in place, so it copies from now on: {e}");
+					self.in_place = None;
+				},
+				Err(e) => return Err(e),
+			}
+		}
+		let packet = self.encoder.submit(Frame::image(import.source()))?;
+		Ok((packet, None))
 	}
 
 	/// Whether a new capture may go to the encoder.
@@ -599,8 +649,8 @@ impl<'a> EncodeLoop<'a> {
 		let configured_at = Instant::now();
 
 		// Submits the colour conversion and the encode without blocking.
-		match self.encoder.submit(Frame::image(import.source())) {
-			Ok(packet) => {
+		match self.submit(&dmabuf.dmabuf, &import) {
+			Ok((packet, released)) => {
 				let submitted_at = Instant::now();
 				let inject_hdr = injects_hdr(&self.encoder);
 				let context = FrameContext {
@@ -621,13 +671,23 @@ impl<'a> EncodeLoop<'a> {
 				let consumer_there = self.encoded.send(context, packet);
 
 				// The encoder reads the frame after `submit` returns. Once it has, dropping the
-				// frame returns its buffer to the compositor. The encode itself is already queued,
-				// so this wait does not delay the frame; it is the colour conversion, well under a
-				// frame interval.
-				if let Err(e) = import.source().wait_released() {
-					tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
-				} else if inject_hdr {
-					self.measure_light(&import, content);
+				// frame returns its buffer to the compositor.
+				if let Some(in_place) = &mut self.in_place
+					&& let Some(released) = released
+				{
+					// The encode itself reads it, which this loop does not wait for.
+					in_place.submitted(frame, import, released);
+				} else {
+					// The encode is already queued, so this wait does not delay the frame; it is the
+					// colour conversion or a copy, well under a frame interval.
+					if let Err(e) = import.source().wait_released() {
+						tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
+					} else if inject_hdr {
+						self.measure_light(&import, content);
+					}
+					if let Some(in_place) = &mut self.in_place {
+						in_place.let_go();
+					}
 				}
 				if !consumer_there {
 					return Ok(ControlFlow::Break(()));
@@ -725,6 +785,9 @@ impl<'a> EncodeLoop<'a> {
 		self.encoder = self
 			.pipeline
 			.new_encoder(self.context.clone(), next, Some((width, height)))?;
+		if let Some(in_place) = &mut self.in_place {
+			in_place.clear();
+		}
 		// Made at the launch's bitrate, the peak; then at the one the stream runs at.
 		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
 			self.set_bitrate(bitrate);
@@ -771,6 +834,9 @@ impl<'a> EncodeLoop<'a> {
 				color,
 			)
 			.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
+		if let Some(in_place) = &mut self.in_place {
+			in_place.follow(&self.encoder);
+		}
 		if is_hdr(&self.encoder) != was_hdr {
 			tracing::debug!(
 				"Switched encoder to {color:?} for a {format:?} {source:?} frame (conversion {:?})",
