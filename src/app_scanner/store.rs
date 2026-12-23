@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use keyvalues_parser::{Obj, PartialVdf, Value};
 use serde::Serialize;
 
 /// A game as its store knows it.
@@ -106,8 +107,7 @@ pub fn steam_games<'a>(games: impl Iterator<Item = (&'a str, &'a SteamFiles)>) -
 			.or_insert_with(|| SteamUser::read(&files.root).unwrap_or_default());
 		let update = std::fs::read_to_string(&files.manifest)
 			.ok()
-			.and_then(|text| Vdf::parse(&text))
-			.and_then(|manifest| manifest_update(manifest.at(&["AppState"])?));
+			.and_then(|text| manifest_update(&text));
 		found.insert(
 			files.manifest.clone(),
 			SteamGame {
@@ -158,21 +158,22 @@ fn played(text: &str) -> HashMap<String, Played> {
 	/// Steam's date for games played before it kept dates.
 	const UNKNOWN_DATE: u64 = 86400;
 
-	let Some(config) = Vdf::parse(text) else {
+	let Ok(config) = keyvalues_parser::parse(text) else {
 		return HashMap::new();
 	};
-	let Some(Vdf::Block(apps)) = config.at(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]) else {
+	let Some(apps) = block(&config, &["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]) else {
 		return HashMap::new();
 	};
 	apps.iter()
-		.map(|(id, app)| {
-			let last = app.number("LastPlayed");
+		.filter_map(|(id, app)| {
+			let app = app.first()?.get_obj()?;
+			let last = number(app, "LastPlayed");
 			let played = Played {
 				// Steam lists the apps of the library; one without the fields was never played.
 				last: (last != Some(UNKNOWN_DATE)).then_some(last.unwrap_or(0)),
-				minutes: Some(app.number("Playtime").unwrap_or(0)),
+				minutes: Some(number(app, "Playtime").unwrap_or(0)),
 			};
-			(id.clone(), played)
+			Some((id.to_string(), played))
 		})
 		.collect()
 }
@@ -226,7 +227,7 @@ fn collections(json: &[u8]) -> HashMap<String, Vec<String>> {
 }
 
 /// The update of a game's manifest, for a game that is installed.
-fn manifest_update(manifest: &Vdf) -> Option<GameUpdate> {
+fn manifest_update(manifest: &str) -> Option<GameUpdate> {
 	// Steam's `EAppState` flags.
 	const UPDATE_REQUIRED: u64 = 1 << 1;
 	const FULLY_INSTALLED: u64 = 1 << 2;
@@ -236,7 +237,9 @@ fn manifest_update(manifest: &Vdf) -> Option<GameUpdate> {
 	/// It prepares, downloads, unpacks or moves the files.
 	const WORKING: u64 = 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22;
 
-	let flags = manifest.number("StateFlags")?;
+	let manifest = keyvalues_parser::parse(manifest).ok()?;
+	let manifest = block(&manifest, &["AppState"])?;
+	let flags = number(manifest, "StateFlags")?;
 	if flags & FULLY_INSTALLED == 0 {
 		return None;
 	}
@@ -252,100 +255,35 @@ fn manifest_update(manifest: &Vdf) -> Option<GameUpdate> {
 	} else {
 		return None;
 	};
-	let bytes_total = manifest.number("BytesToDownload").filter(|bytes| *bytes > 0);
+	let bytes_total = number(manifest, "BytesToDownload").filter(|bytes| *bytes > 0);
 	Some(GameUpdate {
 		state,
 		bytes_total,
-		bytes_done: bytes_total.map(|total| manifest.number("BytesDownloaded").unwrap_or(0).min(total)),
+		bytes_done: bytes_total.map(|total| number(manifest, "BytesDownloaded").unwrap_or(0).min(total)),
 	})
 }
 
-/// Valve's text format: names with a text or a block of more names.
-#[derive(Debug, PartialEq, Eq)]
-enum Vdf {
-	Text(String),
-	Block(Vec<(String, Vdf)>),
+/// The block under `path` in a file of Valve's text format, whose first name is the file's own.
+/// `None` when it is cut short, as while Steam writes it.
+fn block<'a>(file: &'a PartialVdf, path: &[&str]) -> Option<&'a Obj<'a>> {
+	let (root, path) = path.split_first()?;
+	if !file.key.eq_ignore_ascii_case(root) {
+		return None;
+	}
+	path.iter()
+		.try_fold(file.value.get_obj()?, |block, name| entry(block, name)?.get_obj())
 }
 
-enum Token {
-	Text(String),
-	Open,
-	Close,
+/// The entry `name`. Steam changes the case of some names, so it does not count.
+fn entry<'a>(block: &'a Obj, name: &str) -> Option<&'a Value<'a>> {
+	block
+		.iter()
+		.find(|(known, _)| known.eq_ignore_ascii_case(name))
+		.and_then(|(_, values)| values.first())
 }
 
-impl Vdf {
-	/// The deepest nesting taken; Steam's files have less than ten levels.
-	const MAX_DEPTH: usize = 32;
-
-	/// The file as a block. `None` when it is cut short, as while Steam writes it.
-	fn parse(text: &str) -> Option<Self> {
-		let mut blocks: Vec<(String, Vec<(String, Vdf)>)> = vec![(String::new(), Vec::new())];
-		let mut name: Option<String> = None;
-		let mut chars = text.chars();
-		while let Some(token) = Self::token(&mut chars)? {
-			match (token, name.take()) {
-				(Token::Text(text), None) => name = Some(text),
-				(Token::Text(text), Some(name)) => blocks.last_mut()?.1.push((name, Self::Text(text))),
-				(Token::Open, Some(name)) if blocks.len() < Self::MAX_DEPTH => blocks.push((name, Vec::new())),
-				(Token::Close, None) if blocks.len() > 1 => {
-					let (name, block) = blocks.pop()?;
-					blocks.last_mut()?.1.push((name, Self::Block(block)));
-				},
-				_ => return None,
-			}
-		}
-		let (_, root) = blocks.pop()?;
-		(blocks.is_empty() && name.is_none()).then_some(Self::Block(root))
-	}
-
-	/// The next token, or `Some(None)` at the end. `None` for a text without its end.
-	#[allow(clippy::option_option)]
-	fn token(chars: &mut std::str::Chars<'_>) -> Option<Option<Token>> {
-		loop {
-			match chars.next() {
-				None => return Some(None),
-				Some('{') => return Some(Some(Token::Open)),
-				Some('}') => return Some(Some(Token::Close)),
-				Some('"') => {
-					let mut text = String::new();
-					loop {
-						match chars.next()? {
-							'"' => return Some(Some(Token::Text(text))),
-							'\\' => text.push(match chars.next()? {
-								'n' => '\n',
-								't' => '\t',
-								other => other,
-							}),
-							other => text.push(other),
-						}
-					}
-				},
-				Some('/') => {
-					// A comment, to the end of the line.
-					chars.find(|c| *c == '\n');
-				},
-				Some(_) => {},
-			}
-		}
-	}
-
-	/// The entry under `path`. Steam changes the case of some names, so it does not count.
-	fn at(&self, path: &[&str]) -> Option<&Self> {
-		path.iter().try_fold(self, |at, name| match at {
-			Self::Block(entries) => entries
-				.iter()
-				.find(|(known, _)| known.eq_ignore_ascii_case(name))
-				.map(|(_, entry)| entry),
-			Self::Text(_) => None,
-		})
-	}
-
-	fn number(&self, name: &str) -> Option<u64> {
-		match self.at(&[name])? {
-			Self::Text(text) => text.parse().ok(),
-			Self::Block(_) => None,
-		}
-	}
+fn number(block: &Obj, name: &str) -> Option<u64> {
+	entry(block, name)?.get_str()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -357,7 +295,7 @@ mod tests {
 			"\"AppState\"\n{{\n\t\"appid\"\t\t\"400\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n\t\
 			 \"BytesDownloaded\"\t\t\"{done}\"\n\t\"InstalledDepots\"\n\t{{\n\t}}\n}}\n"
 		);
-		manifest_update(Vdf::parse(&text).unwrap().at(&["appstate"]).unwrap())
+		manifest_update(&text)
 	}
 
 	#[test]
@@ -391,13 +329,11 @@ mod tests {
 
 	#[test]
 	fn a_file_cut_short_is_not_read() {
-		for text in ["\"a\" {", "\"a\" \"b", "\"a\"", "}", "{ }", "\"a\" { \"b\" }"] {
-			assert_eq!(Vdf::parse(text), None, "{text}");
+		let whole = "\"appstate\" { \"stateflags\" \"6\" // a \"comment\n }";
+		assert!(manifest_update(whole).is_some());
+		for end in 1..whole.len() {
+			assert_eq!(manifest_update(&whole[..end]), None, "{}", &whole[..end]);
 		}
-		let deep = "\"a\" {".repeat(1000) + &"}".repeat(1000);
-		assert_eq!(Vdf::parse(&deep), None);
-		let parsed = Vdf::parse("\"a\" { \"b\\\"c\" \"d\\\\e\" // a \"comment\n }").unwrap();
-		assert_eq!(parsed.at(&["A", "b\"c"]), Some(&Vdf::Text("d\\e".to_string())));
 	}
 
 	#[test]

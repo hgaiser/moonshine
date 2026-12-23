@@ -2542,6 +2542,7 @@ dependencies = [
  "if-addrs",
  "image",
  "inout 0.2.2",
+ "keyvalues-parser",
  "libc",
  "mdns-sd",
  "moonshine-ui",

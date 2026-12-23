@@ -48,6 +48,7 @@ hyper = { version = "1.10.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 image = "0.25.10"
 inout = "0.2.2"
+keyvalues-parser = "0.2.4"
 libc = "0.2.186"
 mdns-sd = "0.20.0"
 moonshine-ui = { path = "ui", optional = true }
