@@ -2,7 +2,7 @@
 //! control stream. What the client and the host agreed on is the
 //! [`VideoStreamContext`](super::VideoStreamContext).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use super::host_timing::HostTiming;
 use super::pipeline_rates::PipelineCounters;
@@ -18,6 +18,9 @@ pub(crate) struct LiveVideo {
 	/// Whether the client is away: its encoder skips the captures until it is back, and then
 	/// starts again with a key frame.
 	away: AtomicBool,
+	/// The pace of the packets after lost frames, in bits per second (see
+	/// [`LossPace`](super::loss_pace::LossPace)). 0: none.
+	loss_pace: AtomicU64,
 }
 
 impl LiveVideo {
@@ -34,6 +37,14 @@ impl LiveVideo {
 
 	pub fn set_fec_percentage(&self, percent: u8) {
 		self.fec_percent.store(percent, Ordering::Relaxed);
+	}
+
+	pub fn loss_pace(&self) -> Option<u64> {
+		Some(self.loss_pace.load(Ordering::Relaxed)).filter(|&pace| pace > 0)
+	}
+
+	pub fn set_loss_pace(&self, pace: Option<u64>) {
+		self.loss_pace.store(pace.unwrap_or(0), Ordering::Relaxed);
 	}
 
 	pub fn away(&self) -> bool {

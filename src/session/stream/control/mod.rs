@@ -141,7 +141,6 @@ enum ControlMessageType {
 	LtrFrameAck = 0x0350,
 	RumbleTriggers = 0x5500,
 	SetMotionEvent = 0x5501,
-	SetRgbLed = 0x5502,
 	SetTriggerEffect = 0x5503,
 }
 
@@ -164,7 +163,6 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::LtrFrameAck as u16 => Ok(Self::LtrFrameAck),
 			x if x == Self::RumbleTriggers as u16 => Ok(Self::RumbleTriggers),
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
-			x if x == Self::SetRgbLed as u16 => Ok(Self::SetRgbLed),
 			x if x == Self::SetTriggerEffect as u16 => Ok(Self::SetTriggerEffect),
 			_ => Err(()),
 		}
@@ -193,7 +191,6 @@ enum ControlMessage<'a> {
 	},
 	RumbleTriggers,
 	SetMotionEvent,
-	SetRgbLed,
 	SetTriggerEffect,
 	/// A message type stock Moonlight does not define: an extension, or one this host ignores.
 	Extension {
@@ -311,7 +308,6 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::HdrMode => Ok(Self::HdrMode),
 			ControlMessageType::RumbleTriggers => Ok(Self::RumbleTriggers),
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),
-			ControlMessageType::SetRgbLed => Ok(Self::SetRgbLed),
 			ControlMessageType::SetTriggerEffect => Ok(Self::SetTriggerEffect),
 		}
 	}

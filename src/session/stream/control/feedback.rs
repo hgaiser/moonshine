@@ -131,6 +131,10 @@ impl RumbleTriggersCommand {
 	}
 }
 
+/// The type of the message that sets a controller's light. From a client, the same number is
+/// something else (see [`crate::session::stream::video::loss_pace`]).
+const SET_RGB_LED: u16 = 0x5502;
+
 #[derive(Debug)]
 pub(crate) struct SetLedCommand {
 	pub id: u16,
@@ -150,7 +154,7 @@ impl SetLedCommand {
 	pub fn as_packet(&self) -> [u8; Self::HEADER_LENGTH + Self::PAYLOAD_LENGTH] {
 		let mut buffer = [0u8; Self::HEADER_LENGTH + Self::PAYLOAD_LENGTH];
 
-		buffer[0..2].copy_from_slice(&(ControlMessageType::SetRgbLed as u16).to_le_bytes());
+		buffer[0..2].copy_from_slice(&SET_RGB_LED.to_le_bytes());
 		buffer[2..4].copy_from_slice(&(Self::PAYLOAD_LENGTH as u16).to_le_bytes());
 		buffer[4..6].copy_from_slice(&self.id.to_le_bytes());
 		buffer[6] = self.rgb.0;

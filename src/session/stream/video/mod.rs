@@ -24,6 +24,7 @@ pub(crate) mod http_bitrate;
 pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
 mod live;
+pub(crate) mod loss_pace;
 pub mod pacing;
 mod packetizer;
 mod pipeline;
@@ -730,6 +731,11 @@ impl VideoStreamHandle {
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
 	}
 
+	/// Set the pace of the packets after lost frames.
+	pub fn set_loss_pace(&self, pace: Option<u64>) {
+		self.live.set_loss_pace(pace);
+	}
+
 	/// When each video datagram was sent.
 	pub fn send_log(&self) -> &congestion::SendLog {
 		&self.send_log
@@ -1014,7 +1020,8 @@ impl VideoPort {
 			live.clone(),
 			context.encrypt_video,
 			keep_awake_rx,
-			context.pace.map(pacing::Pacer::new),
+			// PyroWave has a pace of its own.
+			pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave),
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1099,7 +1106,7 @@ fn spawn_handle_video_packets(
 	live: Arc<LiveVideo>,
 	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
-	mut pacer: Option<pacing::Pacer>,
+	mut pacer: pacing::Pacer,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1203,12 +1210,12 @@ fn spawn_handle_video_packets(
 								// stops draining cannot block session shutdown.
 								let sent = stop_session_manager
 									.wrap_cancel(async {
-										let Some(pacer) = pacer.as_mut() else {
+										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
 											record(shards.as_bytes());
 											return socket.send_batch(&shards, addr).await;
 										};
 										let mut failed_chunks = 0;
-										for group in shards.as_bytes().chunks(pacer.group(shard_size) * shard_size) {
+										for group in shards.as_bytes().chunks(group * shard_size) {
 											pacer.wait(group.len() / shard_size, shard_size).await;
 											record(group);
 											failed_chunks += socket.send_part(group, shard_size, addr).await;
@@ -1293,7 +1300,7 @@ mod tests {
 			Default::default(),
 			false,
 			watch::channel(None).1,
-			None,
+			pacing::Pacer::new(None, true),
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1325,7 +1332,7 @@ mod tests {
 			Default::default(),
 			false,
 			watch::channel(None).1,
-			None,
+			pacing::Pacer::new(None, true),
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

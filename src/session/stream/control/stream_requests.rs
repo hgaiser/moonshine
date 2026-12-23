@@ -16,6 +16,7 @@ use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBAC
 use crate::session::stream::video::host_timing::{self, CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
 use crate::session::stream::video::http_bitrate::BitrateRequest;
 use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
+use crate::session::stream::video::loss_pace::{FEC_STATUS_MESSAGE, LossPace};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{Outcome, RATE_CHANGE_MESSAGE, RateRequest, Reason, Status};
 use crate::session::stream::video::rate_control::RateController;
@@ -28,6 +29,8 @@ pub(crate) struct StreamRequests {
 	compositor: Option<CompositorInput>,
 	/// The stream's bitrate, FEC and audio repeats.
 	rate: RateController,
+	/// Slows the packets down after lost frames.
+	loss_pace: LossPace,
 	/// Bitrates asked for over HTTP.
 	http_requests: Option<mpsc::UnboundedReceiver<BitrateRequest>>,
 	/// Reports of the pipeline's frame rates, while the client asks for them.
@@ -44,6 +47,7 @@ impl StreamRequests {
 	) -> Self {
 		Self {
 			rate: RateController::new(video.rate_config(), Instant::now()),
+			loss_pace: LossPace::default(),
 			http_requests: video.http_bitrate().take_requests(),
 			video,
 			feedback_tx,
@@ -58,6 +62,8 @@ impl StreamRequests {
 	pub(crate) fn reset(&mut self) {
 		self.rate_reports = None;
 		self.link_notices = None;
+		self.loss_pace = LossPace::default();
+		self.video.set_loss_pace(None);
 		self.video.timing().request(host_timing::Request::default());
 		self.rate = RateController::new(self.video.rate_config(), Instant::now());
 		self.video.apply_plan(&self.rate.plan());
@@ -81,6 +87,7 @@ impl StreamRequests {
 					self.video.apply_plan(&plan);
 				}
 			}),
+			FEC_STATUS_MESSAGE => self.loss_pace.report(body, now),
 			PIPELINE_RATES_MESSAGE => pipeline_rates::parse_request(body).ok().map(|interval| {
 				tracing::debug!("Client asks for the pipeline's frame rates: {interval:?}.");
 				self.rate_reports = interval.map(|interval| RateReports::new(interval, self.video.counters(), now));
@@ -176,8 +183,10 @@ impl StreamRequests {
 	}
 
 	/// Send the messages that are due now: a link notice, the pipeline's frame rates, and the
-	/// pictures' times.
+	/// pictures' times. Also update the pace after lost frames.
 	pub(crate) fn poll(&mut self, now: Instant) {
+		let pace = self.loss_pace.pace(self.rate.stream_kbps(), now);
+		self.video.set_loss_pace(pace);
 		let notice = self.link_notices.as_mut().and_then(|notices| {
 			let notice = self.rate.link_notice();
 			let body = notices.poll(notice, now)?;

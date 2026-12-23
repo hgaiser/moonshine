@@ -5,6 +5,8 @@
 //! speed (`x-ss-video[0].pyrowaveLinkMbps`) or a pace that it measured
 //! (`x-ss-video[0].pyrowavePaceMbps`, for PyroWave) gets each frame in groups of one millisecond
 //! at that pace. This costs no time on arrival, as the client's link carries it no faster.
+//!
+//! A client that loses frames gets a pace too, in smaller groups (see `loss_pace`).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -13,6 +15,8 @@ use tokio::io::unix::AsyncFd;
 
 /// The packets that leave together.
 const GROUP: Duration = Duration::from_millis(1);
+/// The same at the pace after lost frames: a small buffer on the way must hold them.
+const LOSS_GROUP: Duration = Duration::from_micros(250);
 /// The share of a link's speed the pace takes.
 const LINK_SHARE: f64 = 0.95;
 /// A pace stays this far above the stream's bitrate, so the frames cannot queue up.
@@ -36,6 +40,10 @@ pub fn pace(link_mbps: u32, measured_mbps: u32, host_mbps: u32, bitrate: usize) 
 
 /// Says when each group of packets may leave.
 pub(super) struct Pacer {
+	/// The pace of the client's link; `None`: as fast as the packets go.
+	link: Option<u64>,
+	/// Whether lost frames slow the packets down.
+	after_loss: bool,
 	bits_per_second: u64,
 	/// When the packets given out so far are through.
 	free_at: Instant,
@@ -43,21 +51,30 @@ pub(super) struct Pacer {
 }
 
 impl Pacer {
-	pub fn new(bits_per_second: u64) -> Self {
+	pub fn new(link: Option<u64>, after_loss: bool) -> Self {
 		let timer = Timer::new()
 			.map_err(|e| tracing::warn!("No fine timer for the video's pace: {e}"))
 			.ok();
 		Self {
-			bits_per_second,
+			link,
+			after_loss,
+			bits_per_second: 0,
 			free_at: Instant::now(),
 			timer,
 		}
 	}
 
-	/// How many packets of `size` bytes make a group.
-	pub fn group(&self, size: usize) -> usize {
-		let bytes = self.bits_per_second / 8 * GROUP.as_micros() as u64 / 1_000_000;
-		(bytes as usize / (size + HEADERS)).max(1)
+	/// How many packets of `size` bytes make a group, for the next frame, with the pace after
+	/// lost frames. `None`: the whole frame goes at once.
+	pub fn group(&mut self, size: usize, loss_pace: Option<u64>) -> Option<usize> {
+		let (pace, group) = match (self.link, loss_pace.filter(|_| self.after_loss)) {
+			(link, Some(pace)) if link.is_none_or(|link| pace < link) => (pace, LOSS_GROUP),
+			(Some(link), _) => (link, GROUP),
+			(None, _) => return None,
+		};
+		self.bits_per_second = pace;
+		let bytes = pace / 8 * group.as_micros() as u64 / 1_000_000;
+		Some((bytes as usize / (size + HEADERS)).max(1))
 	}
 
 	/// When `count` packets of `size` bytes may leave, asked at `now`.
@@ -144,9 +161,22 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn the_pace_after_lost_frames_has_small_groups() {
+		let mut pacer = Pacer::new(None, true);
+		assert_eq!(pacer.group(1440, None), None);
+		assert_eq!(pacer.group(1440, Some(225_000_000)), Some(4));
+		assert_eq!(Pacer::new(None, false).group(1440, Some(225_000_000)), None);
+		// The slower pace counts.
+		assert_eq!(
+			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000)),
+			Some(8)
+		);
+	}
+
+	#[tokio::test]
 	async fn groups_leave_a_millisecond_apart() {
-		let mut pacer = Pacer::new(1_000_000_000);
-		let group = pacer.group(1440);
+		let mut pacer = Pacer::new(Some(1_000_000_000), true);
+		let group = pacer.group(1440, None).unwrap();
 		assert_eq!(group, 83);
 		let start = Instant::now();
 		for _ in 0..11 {
