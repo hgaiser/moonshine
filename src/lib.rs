@@ -27,13 +27,13 @@ pub mod ui;
 pub mod usb;
 pub mod webserver;
 
-/// Reasons for initiating a global shutdown.
+/// Reasons for initiating a global shutdown. The number is the process's exit code.
 ///
 /// Used as the type parameter for `ShutdownManager<ShutdownReason>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownReason {
 	/// Application quit signal (Ctrl+C or SIGTERM).
-	AppQuit = 1,
+	AppQuit = 0,
 	/// HTTP webserver is shutting down.
 	HttpShutdown = 2,
 	/// HTTPS webserver is shutting down.
