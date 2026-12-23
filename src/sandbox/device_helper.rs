@@ -184,8 +184,7 @@ impl DeviceHelper {
 	}
 
 	fn add(&self, node: &str) -> Result<(), String> {
-		let hidden = input_target(node);
-		mount_then_publish(node, hidden.as_deref(), |target| {
+		mount_then_publish(node, |target| {
 			let tree = self.clone_node(node)?;
 			attach(&tree, target)?;
 
@@ -204,13 +203,14 @@ impl DeviceHelper {
 	}
 
 	fn remove(&self, node: &str) -> Result<(), String> {
-		let hidden = input_target(node);
-		let target = cstring(hidden.as_deref().unwrap_or(node))?;
-		Self::detach(&target)?;
-		if hidden.is_some() {
-			std::fs::remove_file(node).map_err(|e| format!("unlink {node}: {e}"))?;
+		// A node that bwrap mounted at the start has no link.
+		if !Path::new(node).is_symlink() {
+			return Self::detach(&cstring(node)?);
 		}
-		Ok(())
+		// The link first: a link that stays would keep a later node of this name out.
+		let unlinked = std::fs::remove_file(node).map_err(|e| format!("unlink {node}: {e}"));
+		let detached = Self::detach(&cstring(&hidden_path(node)?)?);
+		unlinked.and(detached)
 	}
 
 	fn detach(target: &CString) -> Result<(), String> {
@@ -268,12 +268,10 @@ impl DeviceHelper {
 			let code = match join(&ns) {
 				Err(_) => 1,
 				Ok(()) if !Path::new("/dev/input").is_dir() => 0,
-				// With a shared input directory the placeholder already exists,
+				// With a shared directory the placeholder already exists,
 				// even if the runtime has a read-only bind. A private directory
 				// never sees the sandbox's symlink, so retain direct attachment there.
-				Ok(()) if node.starts_with("/dev/input/") && rustix::fs::lstat(target.as_c_str()).is_ok() => {
-					i32::from(mount_node(tree, target).is_err())
-				},
+				Ok(()) if rustix::fs::lstat(target.as_c_str()).is_ok() => i32::from(mount_node(tree, target).is_err()),
 				Ok(()) => i32::from(cstring(node).and_then(|path| attach(tree, &path)).is_err()),
 			};
 			// SAFETY: exit the child without running the parent's destructors.
@@ -332,26 +330,22 @@ impl DeviceHelper {
 	}
 }
 
-fn input_target(node: &str) -> Option<String> {
-	node.strip_prefix("/dev/input/")
-		.map(|name| format!("/dev/input/.moonshine-{name}"))
+/// Where a node is mounted: a hidden name in the same directory, which the node's own name links to.
+fn hidden_path(node: &str) -> Result<String, String> {
+	let (directory, name) = node.rsplit_once('/').ok_or_else(|| format!("{node:?} is no path"))?;
+	Ok(format!("{directory}/.moonshine-{name}"))
 }
 
-// Wine opens eventN on IN_CREATE. Publish the relative link only after
-// mounting in the sandbox and attempting the nested namespaces.
-fn mount_then_publish(
-	node: &str,
-	hidden: Option<&str>,
-	mount: impl FnOnce(&CString) -> Result<(), String>,
-) -> Result<(), String> {
-	let target = cstring(hidden.unwrap_or(node))?;
+/// Wine opens a node as soon as its name appears. So publish the name, a relative link, only after
+/// the device is mounted in the sandbox and the nested namespaces.
+fn mount_then_publish(node: &str, mount: impl FnOnce(&CString) -> Result<(), String>) -> Result<(), String> {
+	let hidden = hidden_path(node)?;
+	let target = cstring(&hidden)?;
 	mount(&target)?;
-	if let Some(hidden) = hidden {
-		let name = Path::new(hidden).file_name().ok_or("missing device name")?;
-		if let Err(e) = std::os::unix::fs::symlink(name, node) {
-			let _ = DeviceHelper::detach(&target);
-			return Err(format!("publish {node}: {e}"));
-		}
+	let name = Path::new(&hidden).file_name().ok_or("missing device name")?;
+	if let Err(e) = std::os::unix::fs::symlink(name, node) {
+		let _ = DeviceHelper::detach(&target);
+		return Err(format!("publish {node}: {e}"));
 	}
 	Ok(())
 }
@@ -491,26 +485,28 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn input_name_appears_after_mounts_and_can_be_reused() {
+	fn a_name_appears_after_the_mounts_and_can_be_reused() {
+		let hidden = hidden_path("/dev/input/event16").unwrap();
+		assert_eq!(hidden, "/dev/input/.moonshine-event16");
+		assert!(!is_allowed_node(&hidden));
+		assert!(!is_allowed_node(&hidden_path("/dev/hidraw3").unwrap()));
+
 		let tmp = tempfile::tempdir().unwrap();
-		let target = input_target("/dev/input/event16").unwrap();
-		assert!(!is_allowed_node(&target));
-		assert!(input_target("/dev/hidraw3").is_none());
-		let mounted = tmp.path().join(Path::new(&target).file_name().unwrap());
 		let node = tmp.path().join("event16");
-		let path = mounted.to_str().unwrap();
-		assert!(mount_then_publish(node.to_str().unwrap(), Some(path), |_| Err("mount failed".into())).is_err());
+		let path = node.to_str().unwrap();
+		let mounted = hidden_path(path).unwrap();
+		assert!(mount_then_publish(path, |_| Err("mount failed".into())).is_err());
 		assert!(!node.is_symlink());
-		for data in [b'a', b'b'] {
-			mount_then_publish(node.to_str().unwrap(), Some(path), |target| {
-				assert_eq!(target.to_bytes(), path.as_bytes());
-				std::fs::write(&mounted, [data]).unwrap();
+		for data in ["a", "b"] {
+			mount_then_publish(path, |target| {
+				assert_eq!(target.to_bytes(), mounted.as_bytes());
+				std::fs::write(&mounted, data).unwrap();
 				assert!(!node.is_symlink());
 				Ok(())
 			})
 			.unwrap();
 			assert_eq!(std::fs::read_link(&node).unwrap(), Path::new(".moonshine-event16"));
-			assert_eq!(std::fs::read(&node).unwrap(), [data]);
+			assert_eq!(std::fs::read_to_string(&node).unwrap(), data);
 			std::fs::remove_file(&node).unwrap();
 			std::fs::remove_file(&mounted).unwrap();
 		}
