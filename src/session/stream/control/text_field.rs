@@ -3,7 +3,8 @@
 //! so the client can show its own keyboard, with the layout the field wants.
 //!
 //! The fields come from ferriscope ([`ferriscope::TextFieldChange`]): native Wayland apps that
-//! use `zwp_text_input_v3`. X11 apps give none. The client types into the field with the normal
+//! use `zwp_text_input_v3`; for GTK and Qt apps on X11 they come from the accessibility bus
+//! ([`crate::session::accessibility`]). The client types into the field with the normal
 //! UTF-8 text input.
 //!
 //! The request, little-endian: version u8 (not 0), flags u8 (bit 0: send notices; bit 1:

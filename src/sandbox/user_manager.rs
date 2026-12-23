@@ -57,6 +57,12 @@ const MASKED_UNITS: &[&str] = &[
 	"pulseaudio.service",
 ];
 
+/// The accessibility service, with its settings in memory. It writes "accessibility is on" to the
+/// user's settings when a program listens ([`crate::session::accessibility`] does), and those are
+/// the desktop's too.
+const ACCESSIBILITY_UNIT: &str = "at-spi-dbus-bus.service.d";
+const ACCESSIBILITY_SETTINGS: &str = "[Service]\nEnvironment=GSETTINGS_BACKEND=memory\n";
+
 /// How long the init waits for the manager to be ready. It needs about 100 ms.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -330,6 +336,11 @@ fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 	for unit in MASKED_UNITS {
 		std::os::unix::fs::symlink("/dev/null", control.join(unit))?;
 	}
+	std::fs::create_dir_all(control.join(ACCESSIBILITY_UNIT))?;
+	std::fs::write(
+		control.join(ACCESSIBILITY_UNIT).join("moonshine.conf"),
+		ACCESSIBILITY_SETTINGS,
+	)?;
 	Ok(())
 }
 

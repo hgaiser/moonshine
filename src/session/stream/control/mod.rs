@@ -19,6 +19,7 @@ pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeysReceiver;
+use crate::session::accessibility::FocusWatch;
 use crate::session::compositor::{
 	frame::{HdrMetadata, HdrModeState},
 	input::CompositorInput,
@@ -29,6 +30,7 @@ use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::host_timing::{self, CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
+use ferriscope::TextFieldChange;
 
 pub(crate) mod capture_timing;
 pub(crate) mod clipboard;
@@ -389,6 +391,8 @@ pub(crate) struct ControlStreamContext {
 	pub launch_curtain: Arc<launch_curtain::LaunchCurtain>,
 	/// The luminance of the client's display at launch, as it measured it.
 	pub display_luminance: Option<ferriscope::DisplayLuminance>,
+	/// The file system of the app's sandbox.
+	pub sandbox_root: Option<std::path::PathBuf>,
 	/// USB forwarding.
 	pub usb: Option<Arc<crate::usb::UsbHost>>,
 }
@@ -413,6 +417,7 @@ impl ControlStreamContext {
 				.extensions
 				.hdr_calibration
 				.map(|calibration| calibration.display_luminance()),
+			sandbox_root: None,
 			usb: None,
 		}
 	}
@@ -864,6 +869,9 @@ async fn run_control_loop(
 	let mut cursor_updates = input_handler.compositor().cursor_updates();
 	// The apps' focused text field, for a client that shows its own keyboard.
 	let mut text_fields = input_handler.compositor().text_fields();
+	let mut wayland_field = TextFieldChange::Lowered;
+	// The same for X11 apps, while the client wants to know.
+	let mut focus_watch: Option<FocusWatch> = None;
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -970,8 +978,30 @@ async fn run_control_loop(
 				Err(_) => break,
 			}
 		}
-		if let Some(command) = field.and_then(|change| extensions.text_field(&change)) {
-			let _ = feedback_tx.try_send(command);
+		if !extensions.wants_text_fields() {
+			focus_watch = None;
+		} else if focus_watch.is_none() {
+			focus_watch = context.sandbox_root.clone().map(FocusWatch::new);
+			wayland_field = TextFieldChange::Lowered;
+		}
+		let x11_changed = focus_watch
+			.as_ref()
+			.is_some_and(|watch| watch.changes.has_changed().unwrap_or(false));
+		if field.is_some() || x11_changed {
+			wayland_field = field.unwrap_or(wayland_field);
+			let x11_field = focus_watch.as_mut().map(|watch| *watch.changes.borrow_and_update());
+			// The compositor knows more about a field than the accessibility bus, but some apps
+			// (GTK 3) do not tell it that a field is for a password.
+			let change = match (wayland_field, x11_field) {
+				(TextFieldChange::Lowered, Some(x11_field)) => x11_field,
+				(_, Some(TextFieldChange::Raised(x11_field))) if x11_field.sensitive => {
+					TextFieldChange::Raised(x11_field)
+				},
+				_ => wayland_field,
+			};
+			if let Some(command) = extensions.text_field(&change) {
+				let _ = feedback_tx.try_send(command);
+			}
 		}
 
 		// The cursor's changes, for a client that draws it. Only the newest position goes.

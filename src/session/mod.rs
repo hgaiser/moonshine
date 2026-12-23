@@ -45,6 +45,7 @@ use self::stream::audio::AudioStreamConfig;
 use self::stream::control::ControlStreamConfig;
 use self::stream::video::VideoStreamConfig;
 
+pub(crate) mod accessibility;
 pub mod application;
 pub mod browser;
 pub mod compositor;
@@ -413,6 +414,7 @@ impl LaunchedSession {
 
 		let mut control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		control_ctx.usb = usb;
+		control_ctx.sandbox_root = Some(application.suspender().root());
 		let controls = SessionControls {
 			launch_curtain: control_ctx.launch_curtain.clone(),
 			video: video_handle.clone(),

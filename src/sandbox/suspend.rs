@@ -27,6 +27,11 @@ impl Suspender {
 		Self { cgroup, init_pid, skip }
 	}
 
+	/// The sandbox's file system.
+	pub fn root(&self) -> PathBuf {
+		format!("/proc/{}/root", self.init_pid).into()
+	}
+
 	/// Pause the sandbox's processes. Returns how many are paused.
 	pub fn suspend(&self) -> std::io::Result<usize> {
 		match &self.cgroup {

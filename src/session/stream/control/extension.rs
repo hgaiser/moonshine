@@ -280,6 +280,11 @@ impl Extensions {
 		}
 	}
 
+	/// Whether the client wants notices about text fields.
+	pub fn wants_text_fields(&self) -> bool {
+		self.text_fields.on()
+	}
+
 	/// A change of the apps' focused text field: its notice, if the client asked for them.
 	pub fn text_field(&mut self, change: &ferriscope::TextFieldChange) -> Option<FeedbackCommand> {
 		let body = self.text_fields.notice(change)?;
