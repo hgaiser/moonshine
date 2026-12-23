@@ -264,7 +264,11 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::FrameStats => Ok(Self::FrameStats),
 			ControlMessageType::InputData => {
 				// Length of the input event, excluding the length itself.
-				let length = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
+				let Some(length) = buffer.get(4..8) else {
+					tracing::warn!("Input event message of {} bytes is too short.", buffer.len());
+					return Err(());
+				};
+				let length = u32::from_be_bytes(length.try_into().unwrap());
 				if length as usize != buffer.len() - 8 {
 					tracing::warn!(
 						"Failed to interpret input event message: expected {length} bytes, but buffer has {} bytes left.",
@@ -1600,4 +1604,18 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_short_input_message_is_refused() {
+		for body in 0..4u8 {
+			let mut message = vec![0x06, 0x02, body, 0];
+			message.extend(std::iter::repeat_n(0, usize::from(body)));
+			assert!(ControlMessage::from_bytes(&message).is_err(), "{body}");
+		}
+	}
 }
