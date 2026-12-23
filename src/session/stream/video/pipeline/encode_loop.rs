@@ -783,7 +783,7 @@ impl<'a> EncodeLoop<'a> {
 	}
 
 	/// Forward a change of the HDR mode to the control stream: whether the frame is encoded as
-	/// BT.2020+PQ or as BT.709, and its metadata.
+	/// BT.2020+PQ or as SDR, and its metadata.
 	fn report_hdr(&mut self, metadata: Option<HdrMetadata>) {
 		if self.ctx.dynamic_range != VideoDynamicRange::Hdr {
 			return;
@@ -802,7 +802,10 @@ impl<'a> EncodeLoop<'a> {
 				m.max_fall
 			),
 			(true, None) => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-			(false, _) => tracing::info!("Content switched to SDR (BT.709)"),
+			(false, _) => tracing::info!(
+				"Content switched to SDR ({})",
+				if self.ctx.rec601 { "BT.601" } else { "BT.709" }
+			),
 		}
 		self.hdr_state = state.clone();
 		let _ = self.hdr_state_tx.send(state);

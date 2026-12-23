@@ -1091,9 +1091,12 @@ impl VideoPipelineInner {
 
 #[cfg(test)]
 mod tests {
-	use super::drm_fourcc_to_input;
+	use super::{drm_fourcc_to_input, frame_colors, session_colors};
+	use crate::extensions::HdrFormat;
+	use crate::session::compositor::frame::FrameColorSpace;
+	use crate::session::stream::video::VideoDynamicRange;
 	use ash::vk;
-	use pixelforge::RgbFormat;
+	use pixelforge::{ColorRange, RgbFormat, StreamColor};
 
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
@@ -1109,5 +1112,20 @@ mod tests {
 			assert_eq!(fmt, RgbFormat::RGBA16F);
 			assert_eq!(vk, vk::Format::R16G16B16A16_SFLOAT);
 		}
+	}
+
+	#[test]
+	fn rec601_is_only_for_sdr_frames() {
+		let range = ColorRange::Limited;
+		let session = |dynamic_range, rec601| session_colors(dynamic_range, HdrFormat::Pq, false, rec601).1;
+		assert_eq!(session(VideoDynamicRange::Sdr, true), StreamColor::Sdr601 { range });
+		assert_eq!(session(VideoDynamicRange::Sdr, false), StreamColor::Sdr { range });
+		assert_eq!(session(VideoDynamicRange::Hdr, true), StreamColor::Hdr10 { range });
+
+		let frame = |content, always_hdr| frame_colors(content, HdrFormat::Pq, false, true, always_hdr).1;
+		assert_eq!(frame(FrameColorSpace::Srgb, false), StreamColor::Sdr601 { range });
+		assert_eq!(frame(FrameColorSpace::Srgb, true), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::Bt2020Pq, false), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::ScrgbLinear, false), StreamColor::Hdr10 { range });
 	}
 }
