@@ -608,7 +608,7 @@ impl Webserver {
 		if let Some(dvr) = self.session_manager.dvr().await
 			&& dvr.config().enabled
 		{
-			features.push("stream.dvr");
+			features.extend(["stream.dvr", "stream.dvr.download"]);
 		}
 		// Approve new devices: while pairing is on, for devices the user let do it.
 		if self.pairing_enabled() {
@@ -866,6 +866,21 @@ impl Webserver {
 				"quota_limit_bytes": status.quota_limit_bytes,
 			}),
 		))
+	}
+
+	/// `GET dvr/clips/{id}/content`: a clip's MP4 file, or the part a `Range` header asks for.
+	pub(super) async fn native_dvr_download(
+		&self,
+		id: &str,
+		range: Option<&str>,
+		permissions: Permissions,
+	) -> Result<super::files::FileResponse, Refusal> {
+		let clip = self
+			.dvr(permissions)
+			.await?
+			.clip_file(id)
+			.ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such clip."))?;
+		super::files::download_range(&clip, "video/mp4", range).await
 	}
 
 	/// `DELETE dvr/clips/{id}`.

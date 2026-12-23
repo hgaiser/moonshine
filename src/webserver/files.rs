@@ -448,8 +448,17 @@ fn numbered(name: &str, number: u32) -> String {
 
 /// The bytes of the file at `path`.
 pub(super) async fn download(path: &Path) -> Result<FileResponse, Refusal> {
+	download_range(path, "application/octet-stream", None).await
+}
+
+/// A file's bytes, or the part that a `Range` header asks for (RFC 9110).
+pub(super) async fn download_range(
+	path: &Path,
+	content_type: &'static str,
+	range: Option<&str>,
+) -> Result<FileResponse, Refusal> {
 	let not_found = || Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such file.");
-	let file = tokio::fs::OpenOptions::new()
+	let mut file = tokio::fs::OpenOptions::new()
 		.read(true)
 		.custom_flags(libc::O_NOFOLLOW)
 		.open(path)
@@ -459,12 +468,91 @@ pub(super) async fn download(path: &Path) -> Result<FileResponse, Refusal> {
 	if !metadata.is_file() {
 		return Err(not_found());
 	}
-	let length = metadata.len();
+	let size = metadata.len();
+	let part = match range.map_or(ByteRange::Whole, |range| ByteRange::parse(range, size)) {
+		ByteRange::Whole => None,
+		ByteRange::Part { first, last } => {
+			use tokio::io::AsyncSeekExt;
+			file.seek(std::io::SeekFrom::Start(first))
+				.await
+				.map_err(|_| not_found())?;
+			Some((first, last))
+		},
+		ByteRange::Outside => {
+			let refusal = Refusal::new(
+				StatusCode::RANGE_NOT_SATISFIABLE,
+				"invalid_range",
+				"The file ends before that part.",
+			);
+			let mut response = whole(refusal.response());
+			let range = format!("bytes */{size}").parse().expect("valid");
+			response.headers_mut().insert(header::CONTENT_RANGE, range);
+			return Ok(response);
+		},
+	};
+	let length = part.map_or(size, |(first, last)| last - first + 1);
 	let mut response = Response::new(http_body_util::Either::Right(FileBody::new(file, length)));
 	let headers = response.headers_mut();
-	headers.insert(header::CONTENT_TYPE, "application/octet-stream".parse().expect("valid"));
+	headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
 	headers.insert(header::CONTENT_LENGTH, length.into());
+	headers.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+	if let Some((first, last)) = part {
+		let range = format!("bytes {first}-{last}/{size}").parse().expect("valid");
+		headers.insert(header::CONTENT_RANGE, range);
+		*response.status_mut() = StatusCode::PARTIAL_CONTENT;
+	}
 	Ok(response)
+}
+
+/// What a `Range` header asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+	/// All of it: also for a header the host does not read, such as one with several parts.
+	Whole,
+	/// The bytes `first` to `last`, both included.
+	Part { first: u64, last: u64 },
+	/// Nothing the file has.
+	Outside,
+}
+
+impl ByteRange {
+	fn parse(header: &str, size: u64) -> Self {
+		let Some((first, last)) = header
+			.trim()
+			.strip_prefix("bytes=")
+			.and_then(|range| range.trim().split_once('-'))
+		else {
+			return Self::Whole;
+		};
+		// `parse` takes a sign, which a range does not have.
+		let number = |text: &str| {
+			(!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+				.then(|| text.parse().unwrap_or(u64::MAX))
+		};
+		match (number(first), number(last)) {
+			(Some(first), Some(last)) if last < first => Self::Whole,
+			(Some(first), end) if end.is_some() || last.is_empty() => {
+				if first >= size {
+					return Self::Outside;
+				}
+				Self::Part {
+					first,
+					last: end.unwrap_or(u64::MAX).min(size - 1),
+				}
+			},
+			// The last bytes of the file.
+			(None, Some(count)) if first.is_empty() => {
+				if count == 0 || size == 0 {
+					return Self::Outside;
+				}
+				Self::Part {
+					first: size.saturating_sub(count),
+					last: size - 1,
+				}
+			},
+			_ => Self::Whole,
+		}
+	}
 }
 
 /// A file's bytes, as a body. A read error ends it early, which the client sees as a body
@@ -539,6 +627,60 @@ mod tests {
 		assert!(!valid_name("a/b"));
 		assert!(!valid_name("a\nb"));
 		assert!(!valid_name(&"x".repeat(256)));
+	}
+
+	#[test]
+	fn a_range_names_a_part_of_the_file() {
+		let part = |first, last| ByteRange::Part { first, last };
+		for (header, expected) in [
+			("bytes=0-", part(0, 99)),
+			("bytes=10-19", part(10, 19)),
+			("bytes=90-500", part(90, 99)),
+			("bytes=-10", part(90, 99)),
+			("bytes=-500", part(0, 99)),
+			("bytes=99999999999999999999999-", ByteRange::Outside),
+			("bytes=100-", ByteRange::Outside),
+			("bytes=-0", ByteRange::Outside),
+			("bytes=20-10", ByteRange::Whole),
+			("bytes=0-1,5-6", ByteRange::Whole),
+			("bytes=-", ByteRange::Whole),
+			("bytes=+1-2", ByteRange::Whole),
+			("bytes=a-b", ByteRange::Whole),
+			("lines=1-2", ByteRange::Whole),
+		] {
+			assert_eq!(ByteRange::parse(header, 100), expected, "{header}");
+		}
+		assert_eq!(ByteRange::parse("bytes=0-", 0), ByteRange::Outside);
+	}
+
+	#[tokio::test]
+	async fn a_part_of_a_file_is_sent() {
+		use http_body_util::BodyExt;
+		let folder = tempfile::tempdir().unwrap();
+		let path = folder.path().join("clip.mp4");
+		std::fs::write(&path, b"0123456789").unwrap();
+		for (range, status, content_range, body) in [
+			(None, 200, None, "0123456789"),
+			(Some("bytes=3-5"), 206, Some("bytes 3-5/10"), "345"),
+			(Some("bytes=7-"), 206, Some("bytes 7-9/10"), "789"),
+		] {
+			let response = download_range(&path, "video/mp4", range).await.ok().unwrap();
+			assert_eq!(response.status(), status);
+			let headers = response.headers().clone();
+			assert_eq!(headers[header::CONTENT_LENGTH], body.len().to_string().as_str());
+			assert_eq!(
+				headers.get(header::CONTENT_RANGE).map(|v| v.to_str().unwrap()),
+				content_range
+			);
+			assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+			assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), body);
+		}
+		let response = download_range(&path, "video/mp4", Some("bytes=10-"))
+			.await
+			.ok()
+			.unwrap();
+		assert_eq!(response.status(), 416);
+		assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */10");
 	}
 
 	#[test]

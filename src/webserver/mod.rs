@@ -467,13 +467,14 @@ impl Webserver {
 			tracing::debug!("Received GET request for {}.", bandwidth_probe::PATH);
 			return Ok(self.bandwidth_probe(request.uri().query(), &peer_cert_fingerprint));
 		}
-		// File transfer streams files both ways.
+		// File transfer streams files both ways, and a clip's download its file.
 		if https
 			&& let Some(route) = request.uri().path().strip_prefix(native::PREFIX)
 			&& (route == files::LIST_PATH
 				|| route == files::CONTENT_PATH
 				|| route == folders::PATH
-				|| route.starts_with("folders/"))
+				|| route.starts_with("folders/")
+				|| (request.method() == Method::GET && clip_content(route).is_some()))
 		{
 			let route = route.to_string();
 			tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
@@ -486,7 +487,15 @@ impl Webserver {
 			};
 			self.client_manager.record_seen(fingerprint);
 			let permissions = self.client_manager.permissions(fingerprint).unwrap_or(Permissions(0));
-			let response = if route.starts_with(folders::PATH) {
+			let response = if let Some(id) = clip_content(&route) {
+				let range = request
+					.headers()
+					.get(header::RANGE)
+					.and_then(|range| range.to_str().ok());
+				self.native_dvr_download(id, range, permissions)
+					.await
+					.unwrap_or_else(|refusal| files::whole(refusal.response()))
+			} else if route.starts_with(folders::PATH) {
 				let name = self.device_name(fingerprint);
 				folders::serve(&self.files, request, &route, fingerprint, &name, permissions).await
 			} else {
@@ -1865,6 +1874,11 @@ fn pairing_addresses() -> Vec<std::net::IpAddr> {
 	addresses.sort_by_key(|ip| ip.is_ipv6());
 	addresses.dedup();
 	addresses
+}
+
+/// The clip whose file a native route asks for (`dvr/clips/{id}/content`).
+fn clip_content(route: &str) -> Option<&str> {
+	route.strip_prefix("dvr/clips/")?.strip_suffix("/content")
 }
 
 fn xml_response(body: String) -> Response<Full<Bytes>> {

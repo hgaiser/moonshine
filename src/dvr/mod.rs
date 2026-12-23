@@ -584,6 +584,19 @@ impl Dvr {
 		clips
 	}
 
+	/// The file of the saved clip `id`.
+	pub fn clip_file(&self, id: &str) -> Option<PathBuf> {
+		if !valid_id(id) {
+			return None;
+		}
+		let folder = self.config().folder()?;
+		// The summary comes last, so a clip that has one is complete.
+		folder
+			.join(format!("{id}.json"))
+			.is_file()
+			.then(|| folder.join(format!("{id}.mp4")))
+	}
+
 	/// Delete clip `id`: whether it existed.
 	pub fn delete(&self, id: &str) -> bool {
 		if !valid_id(id) {
