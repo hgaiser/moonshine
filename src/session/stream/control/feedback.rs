@@ -1,4 +1,9 @@
+use tokio_enet::PacketMode;
+
 use crate::session::stream::control::ControlMessageType;
+use crate::session::stream::control::capture_timing::CLOCK_REPLY_MESSAGE;
+use crate::session::stream::control::repeat_input::INPUT_REPEAT_MESSAGE;
+use crate::session::stream::video::host_timing::CLOCK_SYNC_MESSAGE;
 
 #[derive(Debug)]
 pub(crate) enum FeedbackCommand {
@@ -7,9 +12,42 @@ pub(crate) enum FeedbackCommand {
 	SetLed(SetLedCommand),
 	EnableMotionEvent(EnableMotionEventCommand),
 	TriggerEffect(TriggerEffectCommand),
+	/// An extension message ([`crate::extensions`]): its type and the bytes after the length.
+	Extension {
+		kind: u16,
+		body: Vec<u8>,
+	},
 }
 
 impl FeedbackCommand {
+	/// Whether this is sound for a pad, which is worthless when it comes late.
+	pub fn is_sound(&self) -> bool {
+		use crate::session::stream::control::input::pad_sound::{HAPTICS_MESSAGE, SPEAKER_MESSAGE};
+		matches!(
+			self,
+			Self::Extension {
+				kind: HAPTICS_MESSAGE | SPEAKER_MESSAGE,
+				..
+			}
+		)
+	}
+
+	/// How the message goes to the client: what is worthless late does not wait for a lost packet.
+	pub fn mode(&self) -> PacketMode {
+		let clock_or_input = matches!(
+			self,
+			Self::Extension {
+				kind: CLOCK_REPLY_MESSAGE | CLOCK_SYNC_MESSAGE | INPUT_REPEAT_MESSAGE,
+				..
+			}
+		);
+		if clock_or_input || self.is_sound() {
+			PacketMode::Unsequenced
+		} else {
+			PacketMode::ReliableSequenced
+		}
+	}
+
 	pub fn as_packet(&self) -> Vec<u8> {
 		match self {
 			FeedbackCommand::Rumble(command) => command.as_packet().to_vec(),
@@ -17,6 +55,13 @@ impl FeedbackCommand {
 			FeedbackCommand::SetLed(command) => command.as_packet().to_vec(),
 			FeedbackCommand::EnableMotionEvent(command) => command.as_packet().to_vec(),
 			FeedbackCommand::TriggerEffect(command) => command.as_packet().to_vec(),
+			FeedbackCommand::Extension { kind, body } => {
+				let mut packet = Vec::with_capacity(4 + body.len());
+				packet.extend(kind.to_le_bytes());
+				packet.extend((body.len() as u16).to_le_bytes());
+				packet.extend(body);
+				packet
+			},
 		}
 	}
 }

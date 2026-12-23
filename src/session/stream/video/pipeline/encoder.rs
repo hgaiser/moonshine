@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use pixelforge::pyrowave::{PyroWaveChroma, PyroWaveColor, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat};
 use pixelforge::{
-	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, Source, StreamColor, VideoContext,
+	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, RateControl, Source, StreamColor,
+	VideoContext,
 };
 
 /// The encoder of a stream.
@@ -51,6 +52,41 @@ impl StreamEncoder {
 		}
 	}
 
+	/// Set the bitrate, in bits per second, from the next frame on. A video encoder keeps its rate
+	/// control mode and goes on without a key frame; its peak cannot go over the one it was made
+	/// with. PyroWave's encoder is made again with the new frame budget.
+	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => {
+				let rate_control = match encoder.config().rate_control {
+					RateControl::Vbr { .. } => RateControl::Vbr {
+						target: bitrate,
+						max: bitrate,
+					},
+					_ => RateControl::Cbr { bitrate },
+				};
+				encoder.set_rate_control(rate_control)
+			},
+			Self::PyroWave(stream) => {
+				stream.max_frame_bytes = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
+					.with_bit_rate(u64::from(bitrate), stream.fps)
+					.max_frame_bytes
+					.min(stream.frame_limit);
+				stream.encoder = None;
+				Ok(())
+			},
+		}
+	}
+
+	/// Budget each frame from the next one on for `fps_millihz` frames a second, with a buffer of
+	/// one frame. PyroWave keeps its budget: the browser's frames come at the stream's rate.
+	pub fn set_frame_rate(&mut self, fps_millihz: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => encoder.set_frame_rate(fps_millihz, 1000, 1_000_000 / fps_millihz.max(1)),
+			Self::PyroWave(_) => Ok(()),
+		}
+	}
+
 	/// Make the next frame a key frame. PyroWave frames all are.
 	pub fn request_idr(&mut self) {
 		if let Self::Video(encoder) = self {
@@ -64,6 +100,14 @@ impl StreamEncoder {
 		match self {
 			Self::Video(encoder) => encoder.invalidate_reference_frames(first_lost_display_order),
 			Self::PyroWave(_) => true,
+		}
+	}
+
+	/// The client decoded the frame shown at `display_order`, whose packet asked for an
+	/// acknowledgement. PyroWave keeps no references.
+	pub fn acknowledge_reference(&mut self, display_order: u64) {
+		if let Self::Video(encoder) = self {
+			encoder.acknowledge_reference(display_order);
 		}
 	}
 
@@ -89,6 +133,7 @@ impl StreamEncoder {
 					data,
 					key_frame: true,
 					recovery_frame: false,
+					long_term: false,
 					gpu_time: None,
 					wall_latency: Duration::ZERO,
 				})))
@@ -123,6 +168,7 @@ impl PendingPacket {
 				Ok(EncodedPacket {
 					key_frame: packet.is_key_frame(),
 					recovery_frame: packet.is_recovery_frame,
+					long_term: packet.asks_acknowledgement,
 					gpu_time: packet.stats.gpu_time_ns.map(Duration::from_nanos),
 					wall_latency: Duration::from_nanos(packet.stats.wall_latency_ns),
 					data: packet.data,
@@ -138,6 +184,8 @@ pub(super) struct EncodedPacket {
 	pub data: Vec<u8>,
 	pub key_frame: bool,
 	pub recovery_frame: bool,
+	/// A long-term reference: the client acknowledges it once it decoded it.
+	pub long_term: bool,
 	/// The encode's time on the GPU, where the encoder measures it.
 	pub gpu_time: Option<Duration>,
 	/// From the submit to the encoded frame.
@@ -153,6 +201,10 @@ pub(super) struct PyroWaveStream {
 	/// 16-bit planes, for an HDR session, whose HDR frames need them.
 	wide: bool,
 	max_frame_bytes: usize,
+	/// The most bytes a frame may have, whatever the bitrate.
+	frame_limit: usize,
+	/// The frame rate the frame budget is for.
+	fps: f64,
 	/// What the next frames are, and the stream colour to encode them to.
 	source: Source,
 	color: StreamColor,
@@ -185,11 +237,20 @@ impl PyroWaveStream {
 			max_frame_bytes: PyroWaveConfig::new(width, height, chroma)
 				.with_bit_rate(bitrate, f64::from(fps))
 				.max_frame_bytes,
+			frame_limit: usize::MAX,
+			fps: f64::from(fps),
 			source,
 			color,
 			encoder: None,
 			last: None,
 		}
+	}
+
+	/// Keep every frame within `bytes`, such as what a client's packets can carry.
+	pub fn limit_frame_bytes(&mut self, bytes: usize) {
+		self.frame_limit = bytes;
+		self.max_frame_bytes = self.max_frame_bytes.min(bytes);
+		self.encoder = None;
 	}
 
 	/// The encoder for the current source and colour, made again when they changed.
@@ -232,6 +293,7 @@ impl PyroWaveStream {
 			data,
 			key_frame: true,
 			recovery_frame: false,
+			long_term: false,
 			gpu_time: None,
 			wall_latency,
 		})))
@@ -244,6 +306,8 @@ fn pyrowave_color(color: StreamColor) -> PyroWaveColor {
 	let (base, range) = match color {
 		StreamColor::Sdr { range } => (PyroWaveColor::SDR, range),
 		StreamColor::Hdr10 { range } => (PyroWaveColor::HDR10, range),
+		// The header has no HLG bit; the client knows it from the format it asked for.
+		StreamColor::Hlg { range } => (PyroWaveColor::HLG, range),
 		// Only YUV sources have other descriptions, and the compositor's frames are RGB.
 		StreamColor::Other(_) => (PyroWaveColor::SDR, ColorRange::Full),
 	};
@@ -267,5 +331,9 @@ mod tests {
 			range: ColorRange::Full,
 		});
 		assert!(!hdr.limited_range && hdr.pq_transfer && hdr.bt2020_matrix && hdr.bt2020_primaries);
+		let hlg = pyrowave_color(StreamColor::Hlg {
+			range: ColorRange::Limited,
+		});
+		assert!(hlg.limited_range && hlg.hlg_transfer && !hlg.pq_transfer && hlg.bt2020_matrix);
 	}
 }

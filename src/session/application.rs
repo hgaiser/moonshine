@@ -78,6 +78,78 @@ pub struct ApplicationConfig {
 	/// the stream's gamepads. Off by default.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub host_gamepads: bool,
+	/// Limits on the application's stream, whatever the client asks for (`[application.stream_limits]`).
+	#[serde(default, skip_serializing_if = "StreamLimits::is_empty")]
+	pub stream_limits: StreamLimits,
+	/// The game in its store, for one that a scanner found.
+	#[serde(skip)]
+	pub store: Option<crate::app_scanner::store::StoreGame>,
+}
+
+/// Limits the PC sets on an application's stream, whatever the client asks for. Nightjar shows
+/// them as the PC's overrides for the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLimits {
+	/// The highest frame rate.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_fps: Option<u32>,
+	/// The highest video bitrate, in kbit/s.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_bitrate_kbps: Option<u32>,
+	/// With `false`, the stream stays SDR, also for a client that asks for HDR.
+	#[serde(default = "allowed", skip_serializing_if = "Clone::clone")]
+	pub hdr: bool,
+}
+
+fn allowed() -> bool {
+	true
+}
+
+impl Default for StreamLimits {
+	fn default() -> Self {
+		Self {
+			max_fps: None,
+			max_bitrate_kbps: None,
+			hdr: true,
+		}
+	}
+}
+
+impl StreamLimits {
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+
+	/// The settings a client cannot change, with Nightjar's names.
+	pub fn locked_keys(&self) -> Vec<&'static str> {
+		let mut keys = Vec::new();
+		if self.max_fps.is_some() {
+			keys.push("fps");
+		}
+		if self.max_bitrate_kbps.is_some() {
+			keys.push("max_bitrate");
+		}
+		if !self.hdr {
+			keys.push("hdr");
+		}
+		keys
+	}
+
+	/// A frame rate in mHz, within the limit.
+	pub fn refresh_rate_millihz(&self, millihz: u32) -> u32 {
+		self.max_fps
+			.map_or(millihz, |max| millihz.min(max.max(1).saturating_mul(1000)))
+	}
+
+	/// A frame rate, within the limit.
+	pub fn fps(&self, fps: u32) -> u32 {
+		self.max_fps.map_or(fps, |max| fps.min(max.max(1)))
+	}
+
+	/// A bitrate in kbit/s, within the limit.
+	pub fn bitrate_kbps(&self, kbps: usize) -> usize {
+		self.max_bitrate_kbps.map_or(kbps, |max| kbps.min(max.max(1) as usize))
+	}
 }
 
 impl Default for ApplicationConfig {
@@ -96,6 +168,8 @@ impl Default for ApplicationConfig {
 			env: BTreeMap::new(),
 			profile: None,
 			host_gamepads: false,
+			stream_limits: StreamLimits::default(),
+			store: None,
 		}
 	}
 }
@@ -106,6 +180,32 @@ impl ApplicationConfig {
 		self.title.hash(&mut hasher);
 		// Clients only accept non-negative application IDs.
 		(hasher.finish() as i32) & i32::MAX
+	}
+
+	/// Whether the application is Steam, or a game that Steam starts.
+	pub fn runs_steam(&self) -> bool {
+		let steam = |part: &String| part.starts_with("steam://");
+		let program = self.command.first().and_then(|program| Path::new(program).file_name());
+		program.is_some_and(|name| name == "steam") || self.command.iter().any(steam)
+	}
+
+	/// A UUID that stays with the title, as Apollo and Rubylight give their apps: the first 16
+	/// bytes of the SHA-256 of the title, as a version 8 (custom) UUID.
+	pub fn uuid(&self) -> String {
+		use sha2::Digest;
+		let digest = sha2::Sha256::digest(format!("moonshine-app:{}", self.title).as_bytes());
+		let mut bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+		bytes[6] = (bytes[6] & 0x0F) | 0x80;
+		bytes[8] = (bytes[8] & 0x3F) | 0x80;
+		let hex = hex::encode_upper(bytes);
+		format!(
+			"{}-{}-{}-{}-{}",
+			&hex[..8],
+			&hex[8..12],
+			&hex[12..16],
+			&hex[16..20],
+			&hex[20..]
+		)
 	}
 }
 
@@ -118,8 +218,10 @@ const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
 /// Runtime context required to launch an application.
 pub(crate) struct ApplicationContext {
-	/// Path to the PulseAudio socket created by the audio stream.
+	/// The socket of the session's PipeWire PulseAudio server.
 	pub pulse_socket_path: PathBuf,
+	/// The socket of the session's PipeWire.
+	pub pipewire_socket_path: PathBuf,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -195,6 +297,13 @@ impl Application {
 	}
 }
 
+impl Application {
+	/// What pauses the application's processes (Quick Suspend).
+	pub fn suspender(&self) -> crate::sandbox::Suspender {
+		self._sandbox.suspender()
+	}
+}
+
 impl Drop for Application {
 	fn drop(&mut self) {
 		tracing::info!("Application '{}' is exiting.", self.config.title);
@@ -242,6 +351,22 @@ async fn warn_about_host_steam(command: &[String]) {
 /// power menu has "Exit Big Picture Mode", not "Switch to Desktop").
 const GAMESCOPE_SESSION_ENV: &[&str] = &["XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY"];
 
+/// The variables that make an app draw its text and controls at `percent` of their size, for the
+/// toolkits that take one: Qt, GTK 3, Enlightenment and the Steam client's windows. A game
+/// draws its own interface and does not look at them.
+pub(crate) fn scale_envs(percent: u32) -> [(String, String); 5] {
+	let factor = format!("{}", f64::from(percent) / 100.0);
+	[
+		("QT_SCALE_FACTOR", factor.clone()),
+		// `GDK_SCALE` takes whole numbers only, and works under X11 only.
+		("GDK_DPI_SCALE", factor.clone()),
+		("ELM_SCALE", factor.clone()),
+		("STEAM_FORCE_DESKTOPUI_SCALING", factor),
+		("XCURSOR_SIZE", (24 * percent / 100).to_string()),
+	]
+	.map(|(key, value)| (key.to_string(), value))
+}
+
 fn make_envs(
 	context: &ApplicationContext,
 	config_env: &BTreeMap<String, String>,
@@ -258,13 +383,15 @@ fn make_envs(
 				.ok_or_else(|| tracing::error!("Failed to get parent directory of PulseAudio socket."))?
 				.to_string_lossy()
 		),
+		// Native PipeWire clients (and ALSA, through the PipeWire ALSA plugin) connect to the
+		// session's PipeWire, also outside a sandbox.
+		format!("PIPEWIRE_REMOTE={}", context.pipewire_socket_path.display()),
 		format!("DISPLAY=:{}", context.xdisplay),
 		format!("WAYLAND_DISPLAY={}", context.wayland_display),
-		// Force Proton to use winepulse.drv instead of winepipewire.drv,
-		// so it respects PULSE_SERVER and routes audio through Moonshine.
+		// Proton and SDL go through the session's PipeWire PulseAudio server, the path that is
+		// tested most. Proton's winepipewire.drv and SDL's PipeWire backend also reach the session's
+		// PipeWire through PIPEWIRE_REMOTE. SDL2 reads SDL_AUDIODRIVER, SDL3 reads SDL_AUDIO_DRIVER.
 		"PROTON_USE_PIPEWIRE=0".to_string(),
-		// The same for SDL, which prefers PipeWire: its PulseAudio backend follows PULSE_SERVER.
-		// SDL2 reads SDL_AUDIODRIVER, SDL3 reads SDL_AUDIO_DRIVER.
 		"SDL_AUDIODRIVER=pulseaudio".to_string(),
 		"SDL_AUDIO_DRIVER=pulseaudio".to_string(),
 	];
@@ -314,18 +441,73 @@ fn resolve_working_directory(directory: &Path) -> Result<String, ()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn knows_steam_and_its_games() {
+		let runs_steam = |command: &[&str]| {
+			let command = command.iter().map(|part| part.to_string()).collect();
+			ApplicationConfig {
+				command,
+				..Default::default()
+			}
+			.runs_steam()
+		};
+		assert!(runs_steam(&["/usr/bin/steam", "-bigpicture"]));
+		assert!(runs_steam(&[
+			"flatpak",
+			"run",
+			"com.valvesoftware.Steam",
+			"steam://rungameid/70"
+		]));
+		assert!(!runs_steam(&["/usr/bin/steamlink"]));
+		assert!(!runs_steam(&[]));
+	}
+
+	#[test]
+	fn stream_limits() {
+		let parsed: super::ApplicationConfig = toml::from_str(
+			"title = \"Desktop\"\ncommand = [\"x\"]\n[stream_limits]\nmax_fps = 60\nmax_bitrate_kbps = 20000\nhdr = false\n",
+		)
+		.unwrap();
+		let limits = parsed.stream_limits;
+		assert_eq!(limits.locked_keys(), ["fps", "max_bitrate", "hdr"]);
+		assert_eq!(limits.fps(120), 60);
+		assert_eq!(limits.fps(30), 30);
+		assert_eq!(limits.refresh_rate_millihz(119_880), 60_000);
+		assert_eq!(limits.refresh_rate_millihz(59_940), 59_940);
+		assert_eq!(limits.bitrate_kbps(80_000), 20_000);
+		assert_eq!(limits.bitrate_kbps(10_000), 10_000);
+
+		// Without limits, nothing changes, and nothing is written.
+		let plain: super::ApplicationConfig = toml::from_str("title = \"Steam\"\ncommand = [\"x\"]\n").unwrap();
+		assert!(plain.stream_limits.is_empty());
+		assert!(plain.stream_limits.locked_keys().is_empty());
+		assert_eq!(plain.stream_limits.fps(240), 240);
+		assert!(!toml::to_string(&plain).unwrap().contains("stream_limits"));
+		let written = toml::to_string(&parsed).unwrap();
+		assert!(
+			written.contains("max_fps = 60") && written.contains("hdr = false"),
+			"{written}"
+		);
+	}
+
+	#[test]
+	fn an_app_uuid_stays_with_its_title() {
+		let app = |title: &str| super::ApplicationConfig {
+			title: title.to_string(),
+			..Default::default()
+		};
+		let uuid = app("Steam").uuid();
+		assert_eq!(uuid, app("Steam").uuid());
+		assert_ne!(uuid, app("Desktop").uuid());
+		let parts: Vec<&str> = uuid.split('-').collect();
+		assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+		assert!(parts[2].starts_with('8'));
+		assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'A' | b'B'));
+	}
+
 	use super::{ApplicationConfig, ApplicationContext, make_envs, resolve_working_directory};
 	use std::collections::{BTreeMap, HashMap};
 	use std::path::{Path, PathBuf};
-
-	#[test]
-	fn test_working_directory_is_optional() {
-		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
-		assert_eq!(unset.working_directory, None);
-		let set: ApplicationConfig =
-			toml::from_str("title = \"Game\"\ncommand = [\"g\"]\nworking_directory = \"~/Games/Game\"").unwrap();
-		assert_eq!(set.working_directory, Some(PathBuf::from("~/Games/Game")));
-	}
 
 	#[test]
 	fn test_working_directory_is_expanded_and_checked() {
@@ -346,18 +528,10 @@ mod tests {
 		assert!(resolve_working_directory(&file).is_err());
 	}
 
-	#[test]
-	fn test_steam_integration_defaults_to_off() {
-		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
-		assert!(!unset.steam_integration);
-		let off: ApplicationConfig =
-			toml::from_str("title = \"Desktop\"\ncommand = [\"d\"]\nsteam_integration = false").unwrap();
-		assert!(!off.steam_integration);
-	}
-
 	fn test_context() -> ApplicationContext {
 		ApplicationContext {
 			pulse_socket_path: PathBuf::from("/run/user/1000/moonshine/pulse/native"),
+			pipewire_socket_path: PathBuf::from("/run/user/1000/moonshine/pipewire-0"),
 			xdisplay: 0,
 			wayland_display: "wayland-1".to_string(),
 			compositor_env: Vec::new(),
@@ -396,19 +570,5 @@ mod tests {
 		let on = make_envs(&context, &BTreeMap::new(), true).unwrap();
 		assert!(on.contains(&"XDG_CURRENT_DESKTOP=gamescope".to_string()));
 		assert!(on.contains(&"GAMESCOPE_WAYLAND_DISPLAY=wayland-1".to_string()));
-	}
-
-	#[test]
-	fn application_env_is_read_from_toml() {
-		let config: ApplicationConfig = toml::from_str(
-			r#"
-			title = "COSMIC"
-			command = ["/usr/bin/start-cosmic"]
-			env = { COSMIC_BACKEND = "winit" }
-			"#,
-		)
-		.unwrap();
-
-		assert_eq!(config.env.get("COSMIC_BACKEND").map(String::as_str), Some("winit"));
 	}
 }

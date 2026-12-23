@@ -281,7 +281,7 @@ impl Task {
 	/// Whether the sandbox gets a node that appeared: the session's pads, the host's nodes directly
 	/// in `/dev` that are not hidden, and with `host_gamepads` the computer's own controllers.
 	fn wants(&self, event: &Event, node: &str) -> bool {
-		if belongs_to(event, &self.tag) {
+		if belongs_to(event, &self.tag) || crate::usb::belongs_to(&event.devpath, &self.tag) {
 			return true;
 		}
 		let sysfs = Path::new("/sys").join(event.devpath.trim_start_matches('/'));

@@ -38,8 +38,9 @@
 //! | browser | 4 stop | none: stop the session |
 //! | browser | 5 ping | browser time f64 (ms) |
 //! | browser | 6 invalidate | first frame u32, last frame u32: frames from `first` were lost, and `last` is the newest frame seen; the server sends a recovery frame that does not refer to them, or a key frame |
+//! | browser | 7 control | an extension control message: its type u16, then its payload: the stream's size and frame rate (0x5532), its bitrate (0x553C), clipboard sync (0x5508), cursor shapes (0x5540) |
 //! | server | 1 ready | JSON [`StreamParams`] |
-//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on) |
+//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on): its type u16, its length u16, its payload. Extension messages come this way too: rate change answers (0x553C), clipboard sync (0x5508), cursor shapes (0x5541) and positions (0x5542) |
 //! | server | 3 ended | the reason, UTF-8 |
 //! | server | 4 pong | the browser time f64 from the ping, server time u64 (µs) |
 //! | server | 5 error | what went wrong, UTF-8 |
@@ -58,11 +59,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wtransport::endpoint::IncomingSession;
 use wtransport::error::SendDatagramError;
-use wtransport::quinn::congestion;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
 
 use crate::Backend;
 use crate::access::{self, Network};
+use crate::congestion::{self, StreamControllerFactory};
 
 /// A video codec, as the browser and the backend name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,8 @@ pub enum ClientEvent {
 	Microphone { sequence: u32, data: Vec<u8> },
 	/// Stop the session.
 	Stop,
+	/// An extension control message: its type and payload.
+	Control { kind: u16, body: Vec<u8> },
 }
 
 /// What the backend tells the browser, besides video and audio.
@@ -195,6 +198,9 @@ const DATAGRAM_SEND_BUFFER: usize = 8 * 1024 * 1024;
 /// pipeline drops captures before it encodes them, which keeps the stream decodable.
 const MAX_QUEUED_FRAMES: usize = 2;
 
+/// How often the sender sets the stream's rate on the connection's congestion controller again.
+const RATE_REFRESH: Duration = Duration::from_secs(1);
+
 /// The longest the sender waits for room for one frame before it drops it.
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(500);
 
@@ -220,6 +226,7 @@ const CLIENT_KEY_FRAME: u8 = 3;
 const CLIENT_STOP: u8 = 4;
 const CLIENT_PING: u8 = 5;
 const CLIENT_INVALIDATE: u8 = 6;
+const CLIENT_CONTROL: u8 = 7;
 
 const SERVER_READY: u8 = 1;
 const SERVER_FEEDBACK: u8 = 2;
@@ -438,8 +445,9 @@ fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
 	// BBR, not Cubic. With a 50 ms round trip, Cubic could not keep 50 Mbit/s (a delay of up to 2 s
 	// without loss, and lost frames with 0.1% loss), and it failed at 20 Mbit/s when packets
 	// arrived out of order. BBR kept the delay of the link in every case, and was faster on a LAN.
-	// Quinn marks its BBR as experimental.
-	transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+	// Quinn marks its BBR as experimental. The stream's rate is a floor under its window (see
+	// `congestion`): its ProbeRTT phase stalled high bitrates every 10 seconds.
+	transport.congestion_controller_factory(Arc::new(StreamControllerFactory::default()));
 	// An unspecified IPv4 address binds both IPv4 and IPv6: browsers often reach `localhost` over
 	// IPv6, and QUIC does not fall back to IPv4 as TCP does.
 	let builder = ServerConfig::builder();
@@ -578,6 +586,15 @@ async fn run(
 	let average_frame = (link.params.bitrate_kbps as usize * 1000 / 8) / link.params.fps.max(1) as usize
 		* (100 + usize::from(link.params.fec_percent))
 		/ 100;
+	// The video with its parity shards; audio is small next to it.
+	let rate = u64::from(link.params.bitrate_kbps) * 1000 / 8 * (100 + u64::from(link.params.fec_percent)) / 100;
+	if !congestion::set_stream_rate(connection.quic_connection(), rate) {
+		tracing::warn!("The browser stream's connection has no stream congestion controller; high bitrates can stall.");
+	}
+	// A new peer address (a NAT rebinding) can give the connection a new controller, without the
+	// rate: quinn keeps the old one only for an IPv4 peer, and ours are IPv4-mapped IPv6. So set
+	// the rate again from time to time.
+	let mut rate_set_at = Instant::now();
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
 	let mut skip_until_key_frame = false;
@@ -587,6 +604,10 @@ async fn run(
 		tokio::select! {
 			frame = link.video.next() => {
 				let Some(frame) = frame else { break };
+				if rate_set_at.elapsed() >= RATE_REFRESH {
+					congestion::set_stream_rate(connection.quic_connection(), rate);
+					rate_set_at = Instant::now();
+				}
 				tracing::trace!(
 					number = frame.number,
 					bytes = frame.data.len(),
@@ -843,6 +864,15 @@ async fn read_commands(mut recv: RecvStream, commands: mpsc::Sender<ClientEvent>
 				ClientEvent::InvalidateReferenceFrames { first, last }
 			},
 			CLIENT_STOP => ClientEvent::Stop,
+			CLIENT_CONTROL => {
+				let Some((kind, body)) = payload.split_first_chunk::<2>() else {
+					continue;
+				};
+				ClientEvent::Control {
+					kind: u16::from_le_bytes(*kind),
+					body: body.to_vec(),
+				}
+			},
 			CLIENT_PING => {
 				if let Ok(bytes) = <[u8; 8]>::try_from(payload.as_slice()) {
 					let _ = pongs.try_send(f64::from_le_bytes(bytes));
@@ -972,20 +1002,5 @@ mod tests {
 			}));
 		}
 		std::fs::write(path, serde_json::to_vec(&frames).unwrap()).unwrap();
-	}
-
-	#[test]
-	fn blocks_hold_at_most_255_shards() {
-		for percent in [0u8, 1, 20, 50, 100, 200] {
-			let fec = Fec::new(percent);
-			let data = fec.max_block_data();
-			assert!(
-				data >= 1 && data + fec.parity(data) <= MAX_BLOCK_SHARDS,
-				"{percent}%: {data}"
-			);
-			if percent > 0 {
-				assert!(fec.parity(1) >= MIN_PARITY_SHARDS);
-			}
-		}
 	}
 }

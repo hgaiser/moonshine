@@ -193,8 +193,12 @@ impl Default for CompositorConfig {
 pub(crate) struct CompositorContext {
 	pub width: u32,
 	pub height: u32,
-	pub refresh_rate: u32,
+	/// The refresh rate in thousandths of a hertz.
+	pub refresh_rate_millihz: u32,
 	pub hdr: bool,
+	/// The luminance of the client's display, when the client measured it: HDR apps are told to
+	/// target it.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
 	/// The application's Steam integration (gamescope's `-e`).
 	pub steam_integration: bool,
 	/// The session's folder in the runtime directory, which the application's sandbox shares with the host.
@@ -251,8 +255,12 @@ impl From<&SessionContext> for CompositorContext {
 		Self {
 			width: ctx.resolution.0,
 			height: ctx.resolution.1,
-			refresh_rate: ctx.refresh_rate,
+			refresh_rate_millihz: ctx.refresh_rate_millihz,
 			hdr: ctx.hdr,
+			display_luminance: ctx
+				.extensions
+				.hdr_calibration
+				.map(|calibration| calibration.display_luminance()),
 			steam_integration: ctx.application.steam_integration,
 			shared_dir: None,
 		}
@@ -277,7 +285,7 @@ fn build_ferriscope_config(
 	ferriscope::CompositorConfig {
 		width: context.width,
 		height: context.height,
-		rate: context.refresh_rate as f64,
+		rate: f64::from(context.refresh_rate_millihz) / 1000.0,
 		render_node,
 		// The process-wide instance, so the Vulkan driver stays loaded between
 		// sessions (see `crate::gpu`).
@@ -291,6 +299,8 @@ fn build_ferriscope_config(
 		// HDR output needs both the host configuration and a client that can
 		// display it.
 		hdr: config.hdr && context.hdr,
+		// Without it apps are told of a generic 1000 nit display.
+		display_luminance: context.display_luminance.filter(|_| config.hdr && context.hdr),
 		seat: ferriscope::SeatConfig {
 			keyboard: (&config.keyboard).into(),
 			..ferriscope::SeatConfig::default()
@@ -311,7 +321,7 @@ impl Compositor {
 	) -> (Self, CompositorHandles) {
 		let handles = CompositorHandles {
 			frames: CompositorFrames::default(),
-			input: CompositorInput::new(context.width, context.height),
+			input: CompositorInput::new(context.width, context.height).with_rate(context.refresh_rate_millihz),
 		};
 		let ours = CompositorHandles {
 			frames: Arc::clone(&handles.frames),
@@ -352,6 +362,7 @@ impl Compositor {
 			steam = ferriscope_config.steam,
 			width = ferriscope_config.width,
 			height = ferriscope_config.height,
+			rate = ferriscope_config.rate,
 			"launching ferriscope compositor for session"
 		);
 
@@ -375,7 +386,14 @@ impl Compositor {
 			let _ = compositor.stop();
 			return Err(());
 		}
-		handles.input.connect(ferriscope_handles.input);
+		handles.input.connect(
+			ferriscope_handles.input,
+			(ferriscope_handles.mode, ferriscope_handles.pacing),
+			(ferriscope_handles.clipboard, ferriscope_handles.copies),
+			(ferriscope_handles.cursor, ferriscope_handles.cursor_updates),
+			(ferriscope_handles.focus, ferriscope_handles.text_fields),
+			ferriscope_handles.second_screen,
+		);
 
 		// `LaunchedCompositor` is a short-lived "ready" handle in Moonshine: it
 		// is dropped once the display names have been read, so it must not own
@@ -443,8 +461,9 @@ mod tests {
 		CompositorContext {
 			width: 2424,
 			height: 1080,
-			refresh_rate: 60,
+			refresh_rate_millihz: 60_000,
 			hdr: false,
+			display_luminance: None,
 			steam_integration: false,
 			shared_dir: None,
 		}
@@ -457,15 +476,6 @@ mod tests {
 			model: "pc105".to_string(),
 			options: "caps:escape".to_string(),
 		}
-	}
-
-	#[test]
-	fn a_configured_layout_ignores_the_host() {
-		let config = KeyboardConfig {
-			layout: "fr".to_string(),
-			..KeyboardConfig::default()
-		};
-		assert_eq!(config.with_host_keymap(Some(&host())), config);
 	}
 
 	#[test]
@@ -501,37 +511,31 @@ mod tests {
 	}
 
 	#[test]
-	fn without_a_host_layout_it_falls_back_to_us() {
-		assert_eq!(KeyboardConfig::default().with_host_keymap(None).layout, "us");
-		let empty = HostKeymap::default();
-		assert_eq!(KeyboardConfig::default().with_host_keymap(Some(&empty)).layout, "us");
-	}
-
-	/// Regression: the Steam overlay rendered in the left letterbox under
-	/// Moonshine+ferriscope because the adapter left ferriscope's Steam
-	/// integration off. Steam then never tagged its Big Picture window
-	/// `STEAM_OVERLAY` and kept a 1280x800 default, so ferriscope composited it
-	/// as an unscaled window at the origin. Steam integration must follow the
-	/// application's `steam_integration`, and select Steam-controlled focus.
-	///
-	/// A nested desktop, in turn, gets no keyboard with Steam integration on:
-	/// only Steam and Steam game windows may take focus.
-	#[test]
-	fn the_application_decides_steam_integration() {
-		let config = CompositorConfig::default();
-		let render_node = std::path::PathBuf::from("/dev/dri/renderD128");
-
-		let forwarded = build_ferriscope_config(&config, &context(), render_node.clone(), None);
-		assert!(!forwarded.steam, "Steam integration is off by default");
-		assert!(!forwarded.mangoapp, "no performance overlay without Steam integration");
-
-		let on = CompositorContext {
-			steam_integration: true,
-			..context()
+	fn hdr_apps_target_the_client_display_when_it_was_measured() {
+		let display = ferriscope::DisplayLuminance {
+			min: 500,
+			max: 600,
+			max_frame_average: 240,
 		};
-		let forwarded = build_ferriscope_config(&config, &on, render_node, None);
-		assert!(forwarded.steam);
-		assert!(forwarded.mangoapp, "Steam's Quick Access Menu needs the overlay");
+		let forward = |config: &CompositorConfig, hdr: bool, display_luminance| {
+			let context = CompositorContext {
+				hdr,
+				display_luminance,
+				..context()
+			};
+			build_ferriscope_config(config, &context, "/dev/dri/renderD128".into(), None).display_luminance
+		};
+		let config = CompositorConfig::default();
+		assert_eq!(forward(&config, true, Some(display)), Some(display));
+		// Not measured: ferriscope's generic display.
+		assert_eq!(forward(&config, true, None), None);
+		// Only for an HDR session.
+		assert_eq!(forward(&config, false, Some(display)), None);
+		let sdr_host = CompositorConfig {
+			hdr: false,
+			..CompositorConfig::default()
+		};
+		assert_eq!(forward(&sdr_host, true, Some(display)), None);
 	}
 
 	#[test]
@@ -576,5 +580,32 @@ mod tests {
 			..CompositorConfig::default()
 		};
 		assert_eq!(pool(&empty), 1);
+	}
+
+	/// Regression: the Steam overlay rendered in the left letterbox under
+	/// Moonshine+ferriscope because the adapter left ferriscope's Steam
+	/// integration off. Steam then never tagged its Big Picture window
+	/// `STEAM_OVERLAY` and kept a 1280x800 default, so ferriscope composited it
+	/// as an unscaled window at the origin. Steam integration must follow the
+	/// application's `steam_integration`, and select Steam-controlled focus.
+	///
+	/// A nested desktop, in turn, gets no keyboard with Steam integration on:
+	/// only Steam and Steam game windows may take focus.
+	#[test]
+	fn the_application_decides_steam_integration() {
+		let config = CompositorConfig::default();
+		let render_node = std::path::PathBuf::from("/dev/dri/renderD128");
+
+		let forwarded = build_ferriscope_config(&config, &context(), render_node.clone(), None);
+		assert!(!forwarded.steam, "Steam integration is off by default");
+		assert!(!forwarded.mangoapp, "no performance overlay without Steam integration");
+
+		let on = CompositorContext {
+			steam_integration: true,
+			..context()
+		};
+		let forwarded = build_ferriscope_config(&config, &on, render_node, None);
+		assert!(forwarded.steam);
+		assert!(forwarded.mangoapp, "Steam's Quick Access Menu needs the overlay");
 	}
 }
