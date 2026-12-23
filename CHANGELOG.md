@@ -24,12 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The NixOS flake module now uses the packaged `moonshine@<user>.service` template. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`.
 - A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
 - Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
 
 ### Fixed
 
 - Applications that send a notification, such as Heroic, no longer wait for minutes in the sandbox when KDE Plasma is installed (#305).
+- Encode SDR in Rec.601 for clients that ask for it, such as Moonlight on Apple TV, instead of always Rec.709, @freender (#346)
+- Show AV1 above 720p in the browser client on Chrome, which refused it, @hypertxtc (#349)
+- Send the right transfer function in AV1 streams with HLG.
 - Send a DualSense's haptics in blocks of 1 ms, not 5 ms: the pad's sound card has a clock of its own, and the control stream does not wait before the first block. A block of 5 ms was also too large for Moonlight's packets (900 bytes), as was the speaker's, which now has 2.5 ms, @Gunnm92 (#336)
 - Let Steam Input make its virtual controllers on kernels without CUSE, such as Unraid's: the sandbox gets the real `/dev/uinput`, @Gunnm92
 - Do not check the sleep inhibitor when `inhibit_sleep` is off, @Gunnm92

@@ -4,6 +4,7 @@
   rustPlatform,
   addDriverRunpath,
   aws-lc,
+  bash,
   cmake,
   ferriscopeSrc,
   pkg-config,
@@ -171,6 +172,18 @@ rustPlatform.buildRustPackage {
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.
     install -Dm755 dist/moonshine-gamescope $out/bin/moonshine-gamescope
+
+    install -Dm755 dist/start-moonshine.sh "$out/bin/start-moonshine.sh"
+    substituteInPlace "$out/bin/start-moonshine.sh" \
+      --replace-fail '#!/bin/bash' '#!${lib.getExe bash}' \
+      --replace-fail /usr/bin/moonshine "$out/bin/moonshine"
+
+    # NixOS users need not have a group named after them. Let systemd use
+    # the user's primary group.
+    install -Dm644 dist/moonshine@.service "$out/lib/systemd/system/moonshine@.service"
+    substituteInPlace "$out/lib/systemd/system/moonshine@.service" \
+      --replace-fail /usr/bin/start-moonshine.sh "$out/bin/start-moonshine.sh" \
+      --replace-fail 'Group=%i' ""
 
     # Polkit rule that lets the 'moonshine' group hold a block-type sleep
     # inhibitor (used by the suspend-inhibit tip in TIPS.md). The group itself

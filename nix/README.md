@@ -15,7 +15,7 @@ nix build github:hgaiser/moonshine
 ./result/bin/moonshine --help
 ```
 
-The package (also with `nix profile install github:hgaiser/moonshine`) has only the binary, the udev rules and the Vulkan layer. It does not include the systemd unit. On other distributions, use one of the native packages from the main README.
+The package includes the systemd service template and its launcher. Installing the package alone does not enable the service.
 
 ## Running as a service
 
@@ -65,6 +65,10 @@ Then import the module and enable the service in your configuration:
 ```
 
 This module replaces the `services.moonshine` module from nixpkgs (through `disabledModules`), so use the options shown here rather than the ones on search.nixos.org. The differences: `openFirewall` instead of `firewallInterfaces`, a `uid` option, and the user is not added to the `input` group for you.
+
+The module configures the packaged `moonshine@.service` template for your user. If you previously customized `systemd.services.moonshine`, move those overrides to `systemd.services."moonshine@alice"` (replace `alice` with your username). Update any scripts that refer to `moonshine.service` to use `moonshine@alice.service` too.
+
+If you override `services.moonshine.package`, the package must provide `lib/systemd/system/moonshine@.service` and `bin/start-moonshine.sh`.
 
 After `nixos-rebuild switch` the service is running. There is no `systemctl enable` step, and user lingering is enabled automatically. Pair with a Moonlight client as usual via http://localhost:47989/pin .
 
