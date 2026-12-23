@@ -1,11 +1,11 @@
 //! USB forwarding: a device plugged into the client appears on this computer.
 //!
-//! The client asks for it on the control stream ([`message`]). The answer holds a token, with which
-//! the client opens a tunnel on the web server ([`TUNNEL_ROUTE`]). From then on, the bytes are the
+//! The client asks for it on the control stream (`message`). The answer holds a token, with which
+//! the client opens a tunnel on the web server (`TUNNEL_ROUTE`). From then on, the bytes are the
 //! USB/IP protocol, with the client as its server. The host asks for the device, gives the kernel's
-//! driver ([`vhci`]) one end of a socket pair, and copies between the other end and the tunnel.
+//! driver (`vhci`) one end of a socket pair, and copies between the other end and the tunnel.
 //!
-//! The device belongs to the whole computer. The sandbox gets its nodes too ([`belongs_to`]).
+//! The device belongs to the whole computer. The sandbox gets its nodes too (`belongs_to`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
