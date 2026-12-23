@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -820,6 +821,21 @@ fn send_hdr_state(
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 }
 
+/// The owner's device connected its control stream.
+fn owner_connected(
+	repeat_input: &mut repeat_input::RepeatInput,
+	usb: Option<&mut crate::usb::UsbStream>,
+	guest_links: &GuestLinks,
+	video: &VideoStreamHandle,
+) {
+	repeat_input.connected();
+	if let Some(usb) = usb {
+		usb.reconnected();
+	}
+	guest_links.set_owner_connected(true);
+	video.set_away(false);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -891,6 +907,9 @@ async fn run_control_loop(
 	let app_focused = input_handler.compositor().app_focused();
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+	// Peers that connected without connect data. Anybody can, so the client takes its place only
+	// once a message of it opens with its key.
+	let mut unproven: HashSet<tokio_enet::PeerId> = HashSet::new();
 	// The guests' peers.
 	let mut guests = ConnectedGuests::new();
 	// Bitrates asked for over HTTP (`/bitrate`), and the bitrate `/serverinfo` shows.
@@ -1171,14 +1190,12 @@ async fn run_control_loop(
 						tracing::info!("Refusing a control connection without IDs while a guest streams.");
 						host.disconnect_now(peer_id, 0);
 					},
-					Connect::Ours | Connect::Legacy => {
+					Connect::Legacy => {
+						unproven.insert(peer_id);
+					},
+					Connect::Ours => {
 						connected_peer = Some(peer_id);
-						repeat_input.connected();
-						if let Some(usb) = &mut usb {
-							usb.reconnected();
-						}
-						guest_links.set_owner_connected(true);
-						video_handle.set_away(false);
+						owner_connected(&mut repeat_input, usb.as_mut(), &guest_links, &video_handle);
 					},
 					Connect::Other => match guest_links.find(data) {
 						Some(link) => {
@@ -1194,6 +1211,7 @@ async fn run_control_loop(
 				}
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
+				unproven.remove(&peer_id);
 				if let Some(guest) = guests.remove(&peer_id) {
 					tracing::info!("Guest {} disconnected.", guest.link.name);
 					guest.link.end(SessionShutdownReason::GuestLeft);
@@ -1295,6 +1313,10 @@ async fn run_control_loop(
 				let Some(opened) = open_message(&context.keys_rx.borrow(), packet.data()) else {
 					continue;
 				};
+				if unproven.remove(&peer_id) {
+					connected_peer = Some(peer_id);
+					owner_connected(&mut repeat_input, usb.as_mut(), &guest_links, &video_handle);
+				}
 				let Ok(control_message) = ControlMessage::from_bytes(&opened) else {
 					continue;
 				};
