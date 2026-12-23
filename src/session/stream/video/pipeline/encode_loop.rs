@@ -751,7 +751,7 @@ impl<'a> EncodeLoop<'a> {
 	///
 	/// Both can change between frames (the render path, or HDR content starting and stopping), and
 	/// the encoder only does work when they do. In an HDR session, SDR frames are encoded as BT.709
-	/// and HDR frames as BT.2020+PQ, with dynamic VUI switching in the encoder. scRGB's and SDR's
+	/// (or BT.601) and HDR frames as BT.2020+PQ, with dynamic VUI switching in the encoder. scRGB's and SDR's
 	/// reference whites are pixelforge's per-source defaults (80 and 203 nits).
 	fn follow_colors(
 		&mut self,
@@ -761,8 +761,10 @@ impl<'a> EncodeLoop<'a> {
 	) -> Result<(), String> {
 		let ctx = self.ctx;
 		let (source, color) = match ctx.dynamic_range {
-			VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
-			VideoDynamicRange::Hdr => frame_colors(content, ctx.hdr_format, ctx.full_range, always_hdr(ctx)),
+			VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601),
+			VideoDynamicRange::Hdr => {
+				frame_colors(content, ctx.hdr_format, ctx.full_range, ctx.rec601, always_hdr(ctx))
+			},
 		};
 		let was_hdr = is_hdr(&self.encoder);
 		self.encoder

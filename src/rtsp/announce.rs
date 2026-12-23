@@ -213,6 +213,7 @@ impl Announce {
 			chroma_sampling_type: self.chroma_sampling,
 			max_reference_frames: reference_frames(self.reference_frames, fps),
 			full_range: self.full_range(hdr_format),
+			rec601: self.rec601(),
 			encrypt_video: config.encrypt && self.encryption_flags & EncryptionFlags::Video as u8 != 0,
 			launch_bitrate_kbps: bitrate_kbps as u32,
 			audio_bitrate: Some(audio_bitrate),
@@ -303,24 +304,25 @@ impl Announce {
 		}
 	}
 
-	/// Whether the client asks for full-range luma: bit 0 of its colour mode. The remaining bits
-	/// are an SDR colorspace, as in Sunshine's `colorspace_from_client_config()`.
-	fn full_range(&self, hdr_format: HdrFormat) -> bool {
+	/// Whether the client asks for SDR in Rec.601: the bits of its colour mode above bit 0, as in
+	/// Sunshine's `colorspace_from_client_config()`. A client that sends no mode gets Rec.709.
+	fn rec601(&self) -> bool {
 		const CSC_COLORSPACE_REC601: u32 = 0;
 		const CSC_COLORSPACE_REC709: u32 = 1;
-		// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for clients that never
-		// chose a colorspace, so it stays quiet; higher values are explicit requests worth a warning.
 		match self.csc_mode.map(|mode| mode >> 1) {
-			Some(CSC_COLORSPACE_REC601) => {
-				tracing::debug!("Client sent SDR colorspace Rec.601 (the protocol default), encoding Rec.709.");
-			},
-			Some(colorspace) if colorspace != CSC_COLORSPACE_REC709 => {
+			Some(CSC_COLORSPACE_REC601) => true,
+			None | Some(CSC_COLORSPACE_REC709) => false,
+			Some(colorspace) => {
 				tracing::warn!(
 					"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
 				);
+				false
 			},
-			_ => {},
 		}
+	}
+
+	/// Whether the client asks for full-range luma: bit 0 of its colour mode.
+	fn full_range(&self, hdr_format: HdrFormat) -> bool {
 		// Dolby Vision is offered in limited range only.
 		self.csc_mode.unwrap_or_default() & 0x1 != 0 && hdr_format != HdrFormat::DolbyVision
 	}
@@ -355,8 +357,9 @@ impl Announce {
 			video.max_reference_frames
 		);
 		tracing::debug!(
-			"Client requested {} range video.",
-			if video.full_range { "full" } else { "limited" }
+			"Client requested {} range video, SDR in {}.",
+			if video.full_range { "full" } else { "limited" },
+			if video.rec601 { "Rec.601" } else { "Rec.709" }
 		);
 		if ciphers.cipher != Cipher::default() || ciphers.audio_aead {
 			tracing::info!(
@@ -483,6 +486,21 @@ mod tests {
 		assert!(video.qos && !audio.qos);
 		assert_eq!(audio.packet_duration_ms, 5);
 		assert_eq!(audio.audio_config.channels, AudioChannels::Stereo);
+	}
+
+	#[test]
+	fn the_colour_mode_picks_the_range_and_the_sdr_colorspace() {
+		for (mode, full_range, rec601) in [
+			("", false, false),
+			("0", false, true),
+			("1", true, true),
+			("2", false, false),
+			("3", true, false),
+			("4", false, false),
+		] {
+			let video = streams(&[("x-nv-video[0].encoderCscMode", mode)]).unwrap().video;
+			assert_eq!((video.full_range, video.rec601), (full_range, rec601), "mode {mode:?}");
+		}
 	}
 
 	#[test]
