@@ -1294,7 +1294,7 @@ async fn run_control_loop(
 				}
 				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
 					Ok(control_message) => control_message,
-					Err(()) => break,
+					Err(()) => continue,
 				};
 				tracing::trace!("Received control message: {control_message:?}");
 
