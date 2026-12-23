@@ -203,19 +203,20 @@ impl SandboxedApplication {
 				.map_err(|e| tracing::warn!("The uinput proxy failed: {e}."))
 				.ok()
 		};
-		// Without the proxy (a kernel without CUSE), the sandbox gets the real /dev/uinput, and the
-		// device task adds the virtual devices that appear from now on.
+		// Without CUSE, the sandbox gets the real /dev/uinput, and the device task adds the virtual
+		// controllers that appear from now on. With CUSE, a proxy that fails can be repaired, so the
+		// sandbox stays isolated.
 		let mut others_virtual = None;
 		if uinput_proxy.is_none() {
-			if super::devices::is_ready(HOST_UINPUT) {
+			if !Path::new("/dev/cuse").exists() && super::devices::is_ready(HOST_UINPUT) {
 				tracing::warn!(
 					"Applications in the sandbox get the real /dev/uinput: other sessions and the desktop can also get the input devices that they create (such as Steam Input's controllers)."
 				);
-				others_virtual = Some(super::hostdev::foreign_virtual_nodes());
+				others_virtual = Some(super::hostdev::virtual_gamepads());
 				devices.push(Entry::Bind(HOST_UINPUT.into()));
 			} else {
 				tracing::warn!(
-					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): Moonshine may not open /dev/uinput either."
+					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers). This needs access to /dev/cuse, or to /dev/uinput when there is no /dev/cuse."
 				);
 			}
 		}

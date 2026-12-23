@@ -34,7 +34,7 @@ pub(super) struct DeviceTask {
 impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started. `others_virtual` is for a
-	/// sandbox with the real `/dev/uinput`: the virtual input nodes that were there before it.
+	/// sandbox with the real `/dev/uinput`: the virtual controllers that were there before it.
 	pub fn start(
 		tag: String,
 		helper: OwnedFd,
@@ -85,7 +85,7 @@ struct Task {
 	helper: OwnedFd,
 	/// Whether the sandbox also gets the computer's own controllers.
 	host_gamepads: bool,
-	/// With the real `/dev/uinput` in the sandbox, it also gets new virtual input devices. These
+	/// With the real `/dev/uinput` in the sandbox, it also gets new virtual controllers. These
 	/// nodes were there before, so they are not the application's.
 	others_virtual: Option<BTreeSet<String>>,
 	/// The nodes in the sandbox: bwrap bound them when it started, or the device helper added them.
@@ -156,7 +156,7 @@ impl Task {
 
 	/// Whether the sandbox gets a node: the session's pads, the host's nodes directly in `/dev`
 	/// that are not hidden, with `host_gamepads` the computer's own controllers, and with the real
-	/// `/dev/uinput` the virtual devices that programs make there.
+	/// `/dev/uinput` the controllers that programs make there.
 	fn wants(&self, node: &str) -> bool {
 		let Some(sysfs) = sysfs_of(node) else {
 			return false;
@@ -179,7 +179,7 @@ impl Task {
 			Some(_) => {
 				let new = |others: &BTreeSet<String>| !others.contains(node);
 				(self.host_gamepads && hostdev::is_host_gamepad(&sysfs))
-					|| (self.others_virtual.as_ref().is_some_and(new) && hostdev::is_foreign_virtual_input(&sysfs))
+					|| (self.others_virtual.as_ref().is_some_and(new) && hostdev::is_virtual_gamepad(&sysfs))
 			},
 			None => !hostdev::is_hidden(node.trim_start_matches("/dev/"), self.host_gamepads),
 		}
