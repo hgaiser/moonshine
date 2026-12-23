@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
+use nvml_wrapper::{Device, Nvml};
 use serde_json::{Map, Value, json};
 
 /// The version of the answer.
@@ -71,8 +73,8 @@ enum Source {
 		device: PathBuf,
 		energy: Option<(u64, Instant)>,
 	},
-	/// An NVIDIA GPU, by its NVML index.
-	Nvml(u32),
+	/// An NVIDIA GPU.
+	Nvml(Device<'static>),
 }
 
 struct Gpu {
@@ -84,7 +86,6 @@ struct State {
 	cpu: Option<CpuTimes>,
 	last: Option<(Instant, Value)>,
 	gpus: Option<Vec<Gpu>>,
-	nvml: Option<nvml::Nvml>,
 }
 
 /// Takes the samples.
@@ -106,7 +107,6 @@ impl Sampler {
 				cpu: None,
 				last: None,
 				gpus: None,
-				nvml: None,
 			}),
 			sysfs: sysfs.into(),
 		}
@@ -137,20 +137,15 @@ impl Sampler {
 		}
 		state.cpu = CpuTimes::read().or(times);
 
-		if state.gpus.is_none() {
-			let (gpus, nvml) = find_gpus(&self.sysfs);
-			state.gpus = Some(gpus);
-			state.nvml = nvml;
-		}
-		let State { gpus, nvml, .. } = &mut *state;
-		let gpus: Vec<Value> = gpus
+		let gpus: Vec<Value> = state
+			.gpus
+			.get_or_insert_with(|| find_gpus(&self.sysfs))
 			.iter_mut()
-			.flatten()
 			.enumerate()
 			.map(|(id, gpu)| {
 				let metrics = match &mut gpu.source {
 					Source::Sysfs { device, energy } => sysfs_metrics(device, energy, now),
-					Source::Nvml(index) => nvml.as_ref().map(|nvml| nvml.metrics(*index)).unwrap_or_default(),
+					Source::Nvml(device) => nvml_metrics(device),
 				};
 				json!({ "id": id, "name": gpu.name, "metrics": metrics })
 			})
@@ -177,7 +172,7 @@ fn round(value: f64) -> f64 {
 }
 
 /// The GPUs: NVIDIA's through NVML, the others through sysfs.
-fn find_gpus(sysfs: &Path) -> (Vec<Gpu>, Option<nvml::Nvml>) {
+fn find_gpus(sysfs: &Path) -> Vec<Gpu> {
 	let mut gpus = Vec::new();
 	let mut cards: Vec<(u32, PathBuf)> = std::fs::read_dir(sysfs)
 		.into_iter()
@@ -210,16 +205,14 @@ fn find_gpus(sysfs: &Path) -> (Vec<Gpu>, Option<nvml::Nvml>) {
 			source: Source::Sysfs { device, energy: None },
 		});
 	}
-	let nvml = if nvidia { nvml::Nvml::load() } else { None };
-	if let Some(nvml) = &nvml {
-		for index in 0..nvml.count() {
-			gpus.push(Gpu {
-				name: nvml.name(index).unwrap_or_else(|| "NVIDIA GPU".to_string()),
-				source: Source::Nvml(index),
-			});
-		}
+	if nvidia && let Some(nvml) = load_nvml() {
+		let devices = (0..nvml.device_count().unwrap_or(0)).filter_map(|index| nvml.device_by_index(index).ok());
+		gpus.extend(devices.map(|device| Gpu {
+			name: device.name().unwrap_or_else(|_| "NVIDIA GPU".to_string()),
+			source: Source::Nvml(device),
+		}));
 	}
-	(gpus, nvml)
+	gpus
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -318,178 +311,62 @@ fn sysfs_metrics(device: &Path, energy: &mut Option<(u64, Instant)>, now: Instan
 	metrics
 }
 
-/// The part of NVML the readings need, loaded at run time.
-mod nvml {
-	use std::ffi::{c_char, c_uint, c_void};
+/// Start NVML, or `None` without it. It is never shut down: the library keeps threads of its own,
+/// which would crash once it is unloaded.
+fn load_nvml() -> Option<&'static Nvml> {
+	Nvml::init()
+		.map_err(|e| tracing::debug!("NVML is not available: {e}"))
+		.ok()
+		.map(|nvml| &*Box::leak(Box::new(nvml)))
+}
 
-	use libloading::{Library, Symbol};
-	use serde_json::{Map, Value, json};
-
-	type Device = *mut c_void;
-	type Return = c_uint;
-	const SUCCESS: Return = 0;
-	const TEMPERATURE_GPU: c_uint = 0;
-	const CLOCK_GRAPHICS: c_uint = 0;
-	const CLOCK_MEM: c_uint = 2;
-
-	#[repr(C)]
-	#[derive(Default)]
-	struct Utilization {
-		gpu: c_uint,
-		memory: c_uint,
-	}
-
-	#[repr(C)]
-	#[derive(Default)]
-	struct Memory {
-		total: u64,
-		free: u64,
-		used: u64,
-	}
-
-	pub struct Nvml {
-		/// Never unloaded: NVML keeps threads of its own, which would crash in an unloaded library.
-		library: &'static Library,
-	}
-
-	impl Nvml {
-		/// Load NVML and start it, or `None` without it.
-		pub fn load() -> Option<Self> {
-			// SAFETY: NVML is the NVIDIA driver's own library; loading it runs no foreign init.
-			let library = unsafe { Library::new("libnvidia-ml.so.1") }
-				.map_err(|e| tracing::debug!("NVML is not available: {e}"))
-				.ok()?;
-			let nvml = Self {
-				library: Box::leak(Box::new(library)),
-			};
-			// SAFETY: `nvmlInit_v2` takes no arguments.
-			let init: Symbol<unsafe extern "C" fn() -> Return> = unsafe { nvml.library.get(b"nvmlInit_v2\0") }.ok()?;
-			// SAFETY: as above.
-			if unsafe { init() } != SUCCESS {
-				tracing::debug!("NVML did not start.");
-				return None;
-			}
-			Some(nvml)
+fn nvml_metrics(device: &Device) -> Map<String, Value> {
+	let mut metrics = Map::new();
+	let mut put = |key: &str, value: Option<f64>| {
+		if let Some(value) = value {
+			metrics.insert(key.to_string(), json!(value));
 		}
-
-		pub fn count(&self) -> u32 {
-			let mut count: c_uint = 0;
-			// SAFETY: the function writes one unsigned int.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(*mut c_uint) -> Return>(b"nvmlDeviceGetCount_v2\0")
-					.is_ok_and(|get| get(&mut count) == SUCCESS)
-			};
-			if ok { count } else { 0 }
-		}
-
-		fn device(&self, index: u32) -> Option<Device> {
-			let mut device: Device = std::ptr::null_mut();
-			// SAFETY: the function writes one device handle.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(c_uint, *mut Device) -> Return>(b"nvmlDeviceGetHandleByIndex_v2\0")
-					.is_ok_and(|get| get(index, &mut device) == SUCCESS)
-			};
-			ok.then_some(device)
-		}
-
-		pub fn name(&self, index: u32) -> Option<String> {
-			let device = self.device(index)?;
-			let mut name = [0 as c_char; 96];
-			// SAFETY: the function writes at most `length` bytes, NUL included.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> Return>(b"nvmlDeviceGetName\0")
-					.is_ok_and(|get| get(device, name.as_mut_ptr(), name.len() as c_uint) == SUCCESS)
-			};
-			if !ok {
-				return None;
-			}
-			// SAFETY: NVML wrote a NUL-terminated string into `name`.
-			let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-			Some(name.to_string_lossy().into_owned())
-		}
-
-		/// One `unsigned int` reading with one argument of its own (or none).
-		fn reading(&self, symbol: &[u8], device: Device, argument: Option<c_uint>) -> Option<c_uint> {
-			let mut value: c_uint = 0;
-			// SAFETY: these functions write one unsigned int.
-			let ok = unsafe {
-				match argument {
-					Some(argument) => self
-						.library
-						.get::<unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> Return>(symbol)
-						.is_ok_and(|get| get(device, argument, &mut value) == SUCCESS),
-					None => self
-						.library
-						.get::<unsafe extern "C" fn(Device, *mut c_uint) -> Return>(symbol)
-						.is_ok_and(|get| get(device, &mut value) == SUCCESS),
-				}
-			};
-			ok.then_some(value)
-		}
-
-		pub fn metrics(&self, index: u32) -> Map<String, Value> {
-			let mut metrics = Map::new();
-			let Some(device) = self.device(index) else {
-				return metrics;
-			};
-			let mut put = |key: &str, value: Option<f64>| {
-				if let Some(value) = value {
-					metrics.insert(key.to_string(), json!(value));
-				}
-			};
-			let mut utilization = Utilization::default();
-			// SAFETY: the function writes one `nvmlUtilization_t`.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(Device, *mut Utilization) -> Return>(b"nvmlDeviceGetUtilizationRates\0")
-					.is_ok_and(|get| get(device, &mut utilization) == SUCCESS)
-			};
-			put("gpu_usage_percent", ok.then_some(f64::from(utilization.gpu)));
-			let temperature = self.reading(b"nvmlDeviceGetTemperature\0", device, Some(TEMPERATURE_GPU));
-			put("gpu_temperature_c", temperature.map(f64::from));
-			let clock = self.reading(b"nvmlDeviceGetClockInfo\0", device, Some(CLOCK_GRAPHICS));
-			put("gpu_clock_mhz", clock.map(f64::from));
-			let memory_clock = self.reading(b"nvmlDeviceGetClockInfo\0", device, Some(CLOCK_MEM));
-			put("gpu_memory_clock_mhz", memory_clock.map(f64::from));
-			let power = self.reading(b"nvmlDeviceGetPowerUsage\0", device, None);
-			put("gpu_power_w", power.map(|milliwatts| f64::from(milliwatts) / 1000.0));
-			let fan = self.reading(b"nvmlDeviceGetFanSpeed\0", device, None);
-			put("gpu_fan_percent", fan.map(f64::from));
-			let mut memory = Memory::default();
-			// SAFETY: the function writes one `nvmlMemory_t`.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(Device, *mut Memory) -> Return>(b"nvmlDeviceGetMemoryInfo\0")
-					.is_ok_and(|get| get(device, &mut memory) == SUCCESS)
-			};
-			if ok {
-				put("gpu_vram_used_mb", Some((memory.used / (1024 * 1024)) as f64));
-				if memory.total > 0 {
-					put(
-						"gpu_vram_usage_percent",
-						Some(((memory.used as f64 * 1000.0 / memory.total as f64).round()) / 10.0),
-					);
-				}
-			}
-			let mut encoder: [c_uint; 2] = [0; 2];
-			// SAFETY: the function writes the utilization and the sampling period.
-			let ok = unsafe {
-				self.library
-					.get::<unsafe extern "C" fn(Device, *mut c_uint, *mut c_uint) -> Return>(
-						b"nvmlDeviceGetEncoderUtilization\0",
-					)
-					.is_ok_and(|get| {
-						let [utilization, period] = &mut encoder;
-						get(device, utilization, period) == SUCCESS
-					})
-			};
-			put("gpu_encoder_percent", ok.then_some(f64::from(encoder[0])));
-			metrics
+	};
+	put(
+		"gpu_usage_percent",
+		device.utilization_rates().ok().map(|rates| f64::from(rates.gpu)),
+	);
+	put(
+		"gpu_temperature_c",
+		device.temperature(TemperatureSensor::Gpu).ok().map(f64::from),
+	);
+	put("gpu_clock_mhz", device.clock_info(Clock::Graphics).ok().map(f64::from));
+	put(
+		"gpu_memory_clock_mhz",
+		device.clock_info(Clock::Memory).ok().map(f64::from),
+	);
+	put(
+		"gpu_power_w",
+		device
+			.power_usage()
+			.ok()
+			.map(|milliwatts| f64::from(milliwatts) / 1000.0),
+	);
+	put("gpu_fan_percent", device.fan_speed(0).ok().map(f64::from));
+	if let Ok(memory) = device.memory_info() {
+		// What the driver keeps for itself is not free either.
+		let used = memory.used + memory.reserved;
+		put("gpu_vram_used_mb", Some((used / (1024 * 1024)) as f64));
+		if memory.total > 0 {
+			put(
+				"gpu_vram_usage_percent",
+				Some(round(used as f64 * 100.0 / memory.total as f64)),
+			);
 		}
 	}
+	put(
+		"gpu_encoder_percent",
+		device
+			.encoder_utilization()
+			.ok()
+			.map(|encoder| f64::from(encoder.utilization)),
+	);
+	metrics
 }
 
 #[cfg(test)]
