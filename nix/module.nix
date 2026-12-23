@@ -111,10 +111,13 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the GameStream ports in the firewall: HTTP pairing/discovery,
-        HTTPS, and RTSP over TCP; video/control/audio over UDP. Port numbers
-        follow {option}`services.moonshine.settings` where set. Moonshine is
-        not designed for public networks — only enable this on a LAN or
+        Open Moonshine's ports in the firewall: HTTP pairing/discovery,
+        HTTPS, RTSP and the control panel over TCP; mDNS discovery, the
+        browser stream, and video/control/audio/microphone over UDP. Port
+        numbers follow {option}`services.moonshine.settings` where set. The
+        control panel and the browser stream still refuse other computers
+        until `settings.ui.allowed_networks` allows them. Moonshine is not
+        designed for public networks — only enable this on a LAN or
         VPN-facing firewall.
       '';
     };
@@ -246,14 +249,18 @@ in
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.webserver.port_https or 47984)
         (cfg.settings.webserver.port or 47989)
         (cfg.settings.stream.port or 48010)
       ];
       allowedUDPPorts = [
+        5353
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.stream.video.port or 47998)
         (cfg.settings.stream.control.port or 47999)
         (cfg.settings.stream.audio.port or 48000)
+        (cfg.settings.stream.audio.microphone_port or 48001)
       ];
     };
   };
