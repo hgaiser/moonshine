@@ -67,6 +67,7 @@ mod log;
 mod microphone;
 pub(crate) mod microphone_stream;
 mod night;
+mod pc_speakers;
 pub(crate) mod pcm;
 pub(crate) mod pipewire;
 mod redundancy;
@@ -505,6 +506,8 @@ pub(crate) struct AudioStream {
 	microphone_socket: Option<UdpSocket>,
 	/// The owner's stream starts with night mode on (`audioNightMode`).
 	pub night_mode: bool,
+	/// The session's sound also plays on the PC's speakers (`localAudioPlayMode`).
+	pub play_on_pc: bool,
 	/// The owner's stream starts with headphone surround on (`audioHeadphoneSurround`).
 	pub headphone_surround: bool,
 	/// A stereo session captures 7.1, so its streams can turn headphone surround on
@@ -576,6 +579,7 @@ impl AudioStream {
 			microphone: config.microphone,
 			microphone_socket,
 			night_mode: false,
+			play_on_pc: false,
 			headphone_surround,
 			surround_capture: config.headphone_surround,
 			stop,
@@ -626,6 +630,11 @@ impl AudioStream {
 		let routes = PingRoutes::new(Port::Audio);
 		let address = routes.add(keys_rx.clone(), true);
 		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
+		// The session's sound, for the guests' encoders and the PC's speakers.
+		let tee = AudioTee::default();
+		let speakers = self
+			.play_on_pc
+			.then(|| Arc::new(pc_speakers::PcSpeakers::start(tee.clone(), capture, None)));
 		// The microphones: the owner's, and the guests' as they join.
 		let microphones = match (self.microphone_socket, handle.microphone.clone()) {
 			(Some(socket), Some(microphone)) => {
@@ -653,10 +662,11 @@ impl AudioStream {
 			nights,
 			socket: socket.clone(),
 			routes,
-			tee: AudioTee::default(),
+			tee,
 			owner_context: context.clone(),
 			owner_address: address.watch(),
 			microphones,
+			_speakers: speakers,
 			capture_channels: capture,
 		};
 		spawn_handle_audio_packets(
@@ -732,6 +742,8 @@ pub(crate) struct AudioPort {
 	owner_address: watch::Receiver<Option<std::net::SocketAddr>>,
 	/// The clients whose microphones the session takes, when it takes any.
 	microphones: Option<microphone_stream::MicrophoneSenders>,
+	/// Plays the session's sound on the PC's speakers too.
+	_speakers: Option<Arc<pc_speakers::PcSpeakers>>,
 	/// Each stream's night mode and headphone surround, by its slot.
 	nights: NightSwitches,
 	/// The channels the session captures: 7.1 for a stereo owner with headphone surround.

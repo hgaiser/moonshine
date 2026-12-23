@@ -51,6 +51,8 @@ pub struct LaunchExtensions {
 	pub(crate) gamepad: Option<crate::session::stream::control::input::virtual_pad::ProfileKind>,
 	/// The stream starts with night mode on (`audioNightMode`).
 	pub night_mode: bool,
+	/// The session's sound also plays on the PC's speakers (`localAudioPlayMode=1`).
+	pub play_on_pc: bool,
 	/// The stream starts with headphone surround on, and a stereo stream's session captures 7.1
 	/// (`audioHeadphoneSurround`).
 	pub headphone_surround: bool,
@@ -129,6 +131,7 @@ impl LaunchExtensions {
 			rate_change: params.remove("rlRateChange").is_some_and(|value| value == "1"),
 			clipboard_sync: params.remove("rlClipboardSync").is_some_and(|value| value == "1"),
 			gamepad: gamepad_choice(params.remove("rlGamepad").as_deref()),
+			play_on_pc: params.remove("localAudioPlayMode").as_deref() == Some("1"),
 			night_mode: params
 				.remove("audioNightMode")
 				.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
@@ -531,6 +534,11 @@ mod tests {
 			super::LaunchExtensions::from_params(&mut [("rlGamepad".to_string(), "vhf_switch".to_string())].into());
 		assert_eq!(launch.gamepad, Some(ProfileKind::SwitchPro));
 		assert!(!launch.night_mode);
+		assert!(!launch.play_on_pc);
+		for (value, plays) in [("1", true), ("0", false)] {
+			let mut params = [("localAudioPlayMode".to_string(), value.to_string())].into();
+			assert_eq!(super::LaunchExtensions::from_params(&mut params).play_on_pc, plays);
+		}
 		let launch =
 			super::LaunchExtensions::from_params(&mut [("audioNightMode".to_string(), "1".to_string())].into());
 		assert!(launch.night_mode);

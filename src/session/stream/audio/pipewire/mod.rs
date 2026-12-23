@@ -17,6 +17,7 @@ use std::time::Duration;
 use async_shutdown::ShutdownManager;
 
 use self::client::{ClientThread, Output};
+pub(crate) use self::client::{format_pod, init, positions};
 use self::daemon::Layout;
 pub(crate) use self::ring::SampleRing;
 use super::AudioChannels;

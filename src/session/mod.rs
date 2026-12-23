@@ -232,6 +232,7 @@ impl InitializedSession {
 		)
 		.await?;
 		audio.night_mode = context.extensions.night_mode;
+		audio.play_on_pc = context.extensions.play_on_pc;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
