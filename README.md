@@ -132,6 +132,31 @@ The install script and the NixOS module do these steps for you. Do them yourself
    ```
    The streamed game must be able to read the virtual gamepads that Moonshine creates. With an active desktop session, your user already has this access, so you can skip this step.
 
+### Open the firewall
+
+If your computer has a firewall (CachyOS turns on `ufw` by default), open these ports for your local network only.
+
+> [!WARNING]
+> Do not open these ports to the internet, and do not forward them in your router. Moonshine is not made for public networks. To stream from outside your home, use a VPN: see [Security](#security).
+
+| Port | Protocol | Use |
+|---|---|---|
+| 47984, 47989 | TCP | Pairing and the list of applications |
+| 48010 | TCP | Start of the stream |
+| 47998 | UDP | Video |
+| 47999 | UDP | Control and input |
+| 48000 | UDP | Audio |
+| 48001 | UDP | Microphone (optional) |
+| 5353 | UDP | Automatic discovery (optional: you can also add the computer by its IP address) |
+| 47990 | TCP and UDP | [Control panel](#control-panel) and [browser stream](#streaming-in-the-browser) on other devices (optional) |
+
+For example, with `ufw`, for Moonlight. Replace `192.168.1.0/24` with the address range of your network:
+
+```sh
+sudo ufw allow proto tcp from 192.168.1.0/24 to any port 47984,47989,48010 comment 'Moonshine'
+sudo ufw allow proto udp from 192.168.1.0/24 to any port 5353,47998,47999,48000,48001 comment 'Moonshine'
+```
+
 ## Configuration
 
 The service reads `~/.config/moonshine/config.toml`. Moonshine creates this file on the first start.
@@ -174,7 +199,7 @@ Turn on **Remember these options for this application** to use other options for
 Only Chrome and Edge show HDR in HDR.
 **Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
 
-- The stream uses UDP port 47990: open it in the firewall.
+- The stream uses UDP port 47990: [open it in the firewall](#open-the-firewall).
 - From other devices, the page uses HTTPS with a self-signed certificate, so the browser warns the first time. To use your own, set `certificate` and `private_key` in `[ui]`.
 - To turn it off, set `streaming = false` in `[ui]`.
 
