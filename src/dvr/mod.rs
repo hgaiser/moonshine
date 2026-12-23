@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use self::mp4::{Codec, OpusLayout};
+use crate::session::stream::audio::{AudioCodec, AudioStreamContext};
+use crate::session::stream::video::VideoStreamContext;
 
 /// The shortest clip.
 pub const MIN_CLIP_SECS: u32 = 5;
@@ -357,6 +359,38 @@ impl Dvr {
 		self.changes.send_modify(|count| *count += 1);
 	}
 
+	/// Record the owner's streams, for the application `title`, when they can be recorded.
+	pub(crate) fn tap_streams(
+		self: &Arc<Self>,
+		title: &str,
+		video: &mut VideoStreamContext,
+		audio: &mut AudioStreamContext,
+	) {
+		// A player cannot show the samples of a packed 4:4:4 stream.
+		if video.packed_444 {
+			tracing::debug!("Stream DVR does not record this stream: it is packed 4:4:4.");
+			return;
+		}
+		let tap = self.tap(facts(video, title));
+		if let Some(tap) = &tap
+			&& matches!(audio.codec, AudioCodec::Opus)
+		{
+			let config = &audio.audio_config.stream_config;
+			let channels = config.channels as u8;
+			tap.set_audio(
+				OpusLayout {
+					channels,
+					streams: config.streams,
+					coupled_streams: config.coupled_streams,
+					mapping: config.mapping[..usize::from(channels)].to_vec(),
+				},
+				audio.packet_duration_ms * 48,
+			);
+		}
+		video.dvr = tap.clone();
+		audio.dvr = tap;
+	}
+
 	/// A tap for the owner's new stream, while the DVR is on and the stream can be clipped.
 	pub fn tap(self: &Arc<Self>, facts: Option<StreamFacts>) -> Option<Arc<Tap>> {
 		let config = self.config();
@@ -615,7 +649,7 @@ impl Dvr {
 }
 
 /// What the DVR needs of a stream; `None` for one it cannot take (PyroWave).
-pub fn facts(context: &crate::session::stream::video::VideoStreamContext, app_title: &str) -> Option<StreamFacts> {
+pub fn facts(context: &VideoStreamContext, app_title: &str) -> Option<StreamFacts> {
 	use crate::session::stream::video::{VideoDynamicRange, VideoFormat};
 	let codec = match context.video_format {
 		VideoFormat::H264 => Codec::H264,

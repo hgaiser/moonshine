@@ -16,7 +16,7 @@ use moonshine::config::Config;
 use moonshine::discovery::MdnsDiscovery;
 use moonshine::gpu::GpuContext;
 use moonshine::rtsp::RtspServer;
-use moonshine::session::manager::SessionManager;
+use moonshine::session::manager::{SessionManager, SessionSettings};
 use moonshine::webserver::Webserver;
 
 #[derive(Parser, Debug)]
@@ -280,14 +280,8 @@ impl Moonshine {
 
 		let rtsp_gpu = gpu.clone();
 		let session_manager = SessionManager::new(
-			config.compositor.clone(),
-			config.stream.video.clone(),
-			config.stream.audio.clone(),
-			config.stream.control.clone(),
+			SessionSettings::from(&config),
 			config.address.clone(),
-			config.stream.timeout,
-			config.inhibit_sleep,
-			config.sandbox.clone(),
 			"moonshine",
 			gpu,
 			shutdown.clone(),

@@ -11,7 +11,7 @@ use moonshine::session::SessionContext;
 use moonshine::session::SessionKeyData;
 use moonshine::session::SessionKeys;
 use moonshine::session::compositor::CompositorConfig;
-use moonshine::session::manager::SessionManager;
+use moonshine::session::manager::{SessionManager, SessionSettings};
 use moonshine::session::stream::audio::AudioChannels;
 use moonshine::session::stream::audio::AudioStreamConfig;
 use moonshine::session::stream::audio::AudioStreamContext;
@@ -685,27 +685,29 @@ async fn run_benchmark(
 
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
-		CompositorConfig::default(),
 		// Ports, unit name and PipeWire of its own, so a benchmark does
 		// not disturb a Moonshine server (and its session) of the same user.
-		VideoStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		AudioStreamConfig {
-			port: 0,
-			microphone: false,
-			microphone_port: 0,
-			..Default::default()
-		},
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
+		SessionSettings {
+			compositor: CompositorConfig::default(),
+			video: VideoStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				microphone_port: 0,
+				..Default::default()
+			},
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			stream_timeout: STREAM_TIMEOUT_SECS,
+			inhibit_sleep: false,
+			sandbox: moonshine::config::SandboxConfig::default(),
 		},
 		"127.0.0.1".to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
-		moonshine::config::SandboxConfig::default(),
 		"moonshine-bench",
 		gpu.clone(),
 		shutdown.clone(),

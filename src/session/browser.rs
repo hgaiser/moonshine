@@ -15,12 +15,125 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::audio::{AudioSink, MicrophonePacket, OpusStreamConfig};
+use crate::session::stream::audio::{
+	AudioChannels, AudioConfig, AudioSink, AudioStreamContext, MicrophonePacket, OpusStreamConfig,
+};
 use crate::session::stream::control::FeedbackCommand;
 use crate::session::stream::control::extension::Extensions;
 use crate::session::stream::control::stream_requests::StreamRequests;
-use crate::session::stream::video::{EncodedFrame, VideoFormat, VideoSink};
-use crate::session::{ActiveSession, SessionControls};
+use crate::session::stream::video::{
+	EncodedFrame, VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoSink, VideoStreamContext,
+};
+use crate::session::{ActiveSession, SessionContext, SessionControls, SessionKeys};
+
+/// The WAVE channel mask of a layout, as Moonlight sends it.
+fn channel_mask(channels: AudioChannels) -> u32 {
+	match channels {
+		AudioChannels::Stereo => 0x3,
+		AudioChannels::Surround51 => 0x3f,
+		AudioChannels::Surround71 => 0x63f,
+		AudioChannels::Surround714 => 0x2d63f,
+	}
+}
+
+/// A browser's request to stream.
+pub struct BrowserStreamRequest {
+	pub application: crate::session::application::ApplicationConfig,
+	/// The application's ID, as Moonlight knows it.
+	pub application_id: i32,
+	pub width: u32,
+	pub height: u32,
+	pub fps: u32,
+	/// Video bitrate in bits per second.
+	pub bitrate: usize,
+	/// The codecs that both the browser and this computer support, best first.
+	pub codecs: Vec<VideoFormat>,
+	/// The same, in 10 bits (for HDR).
+	pub codecs_10bit: Vec<VideoFormat>,
+	/// Whether a new session streams HDR.
+	pub hdr: bool,
+	/// Whether a new PyroWave session keeps full chroma (4:4:4). The other codecs stream 4:2:0.
+	pub yuv444: bool,
+	/// The audio channels for a new session.
+	pub audio_channels: AudioChannels,
+}
+
+impl BrowserStreamRequest {
+	/// A new session for the browser.
+	pub(super) fn session_context(&self) -> SessionContext {
+		// The browser's connection is encrypted already, so these keys only fill the context.
+		let mut key = vec![0u8; 16];
+		let mut key_id = [0u8; 8];
+		rsa::rand_core::RngCore::fill_bytes(&mut rsa::rand_core::OsRng, &mut key);
+		rsa::rand_core::RngCore::fill_bytes(&mut rsa::rand_core::OsRng, &mut key_id);
+
+		SessionContext {
+			application: self.application.clone(),
+			application_id: self.application_id,
+			resolution: (self.width, self.height),
+			refresh_rate: self.fps,
+			refresh_rate_millihz: self.fps * 1000,
+			keys: SessionKeys::new(key, i64::from_le_bytes(key_id) & 0x7fff_ffff),
+			audio_channels: self.audio_channels,
+			audio_channel_mask: channel_mask(self.audio_channels),
+			surround_params: None,
+			hdr: self.hdr,
+			extensions: Default::default(),
+		}
+	}
+
+	/// The streams of a new session, or why the browser cannot have one.
+	pub(super) fn streams(&self) -> Result<(VideoStreamContext, AudioStreamContext), String> {
+		let codecs = if self.hdr { &self.codecs_10bit } else { &self.codecs };
+		let video_format = *codecs
+			.first()
+			.ok_or_else(|| "The browser can decode none of the codecs of this computer.".to_string())?;
+
+		// What a browser does not have stays at the default: HDR other than PQ, the host's own FEC
+		// share, a paced link and a display calibration.
+		let video = VideoStreamContext {
+			width: self.width,
+			height: self.height,
+			fps: self.fps,
+			fps_millihz: self.fps * 1000,
+			// Moonlight's default, for a Moonlight client that takes the session over.
+			packet_size: 1392,
+			bitrate: self.bitrate,
+			launch_bitrate_kbps: (self.bitrate / 1000) as u32,
+			minimum_fec_packets: 2,
+			video_format,
+			dynamic_range: if self.hdr {
+				VideoDynamicRange::Hdr
+			} else {
+				VideoDynamicRange::Sdr
+			},
+			chroma_sampling_type: if self.yuv444 && video_format == VideoFormat::PyroWave {
+				VideoChromaSampling::Yuv444
+			} else {
+				VideoChromaSampling::Yuv420
+			},
+			// The browser recovers from a lost frame with reference frame invalidation. It sees a
+			// loss later than Moonlight does (it waits for late datagrams), so it gets the most.
+			max_reference_frames: crate::rtsp::MAX_REFERENCES,
+			..Default::default()
+		};
+		let audio = AudioStreamContext {
+			packet_duration_ms: 10,
+			// High-quality surround packets do not fit in one datagram on every path (Tailscale's
+			// MTU is 1280), so surround uses the normal quality.
+			audio_config: AudioConfig::from_channels(
+				self.audio_channels,
+				channel_mask(self.audio_channels),
+				self.audio_channels == AudioChannels::Stereo,
+			),
+			// A browser gets plain Opus either way; a Moonlight client that takes over asks for
+			// encrypted audio (Moonlight does on a LAN), and the running encoder must match.
+			encrypt_audio: true,
+			..Default::default()
+		};
+		Ok((video, audio))
+	}
+}
 
 /// What the browser sends.
 #[derive(Debug)]

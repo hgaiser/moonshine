@@ -45,7 +45,8 @@ use self::routes::{Access, Route};
 
 use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
-use crate::session::manager::{GUEST_HANDSHAKE, GuestChoices, Join};
+use crate::session::handshake::GUEST_HANDSHAKE;
+use crate::session::manager::{GuestChoices, Join};
 
 mod bandwidth_probe;
 mod pace_probe;

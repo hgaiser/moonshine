@@ -33,8 +33,9 @@ use crate::config::Config;
 use crate::gpu::GpuContext;
 use crate::healthcheck::{self, CheckOutcome, HealthReport};
 use crate::session::application::ApplicationConfig;
+use crate::session::browser::BrowserStreamRequest;
 use crate::session::browser::{BrowserCommand, BrowserEvent, BrowserStream};
-use crate::session::manager::{BrowserStreamRequest, SessionManager, SessionPhase, SessionSettings};
+use crate::session::manager::{SessionManager, SessionPhase, SessionSettings};
 use crate::session::stream::audio::{AudioChannels, AudioConfig};
 use crate::session::stream::video::{FrameStats, StreamEvent, StreamInfo, VideoDynamicRange, VideoFormat};
 use crate::webserver::Webserver;
@@ -1035,15 +1036,7 @@ impl UiBackend {
 			dvr.set_config(config.dvr.clone());
 		}
 		self.session_manager
-			.update_settings(SessionSettings {
-				compositor: config.compositor.clone(),
-				video: config.stream.video.clone(),
-				audio: config.stream.audio.clone(),
-				control: config.stream.control.clone(),
-				stream_timeout: config.stream.timeout,
-				inhibit_sleep: config.inhibit_sleep,
-				sandbox: config.sandbox.clone(),
-			})
+			.update_settings(SessionSettings::from(&config))
 			.await;
 		Ok(config)
 	}

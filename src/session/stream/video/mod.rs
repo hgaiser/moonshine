@@ -769,11 +769,6 @@ impl VideoStreamHandle {
 		}));
 	}
 
-	/// The start signal, for external triggering (e.g. bench binary).
-	pub fn start_signal(&self) -> StartSignal {
-		self.start.clone()
-	}
-
 	/// Send the frames somewhere else. A switch to a browser resets the stream (frame counters and
 	/// a key frame) at once; a switch to GameStream waits for the client's PING, as a resume does.
 	pub fn set_sink(&self, sink: VideoSink) {
