@@ -293,6 +293,8 @@ struct SessionManagerInner {
 	_delay_token: async_shutdown::DelayShutdownToken<ShutdownReason>,
 	/// The DVR, which takes the owner's streams.
 	dvr: Option<Arc<crate::dvr::Dvr>>,
+	/// USB forwarding, for the owner.
+	usb: Option<Arc<crate::usb::UsbHost>>,
 }
 
 impl SessionManagerInner {
@@ -437,6 +439,7 @@ impl SessionManager {
 			last_failures: HashMap::new(),
 			session_started: None,
 			dvr: None,
+			usb: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
 			_delay_token: delay_token,
@@ -903,6 +906,7 @@ impl SessionManager {
 				audio_stream_context,
 				stop,
 				guard.inhibit_sleep,
+				guard.usb.clone(),
 			)
 			.await
 		{
@@ -1430,6 +1434,19 @@ impl SessionManager {
 	/// The DVR, once it is set.
 	pub async fn dvr(&self) -> Option<Arc<crate::dvr::Dvr>> {
 		self.inner.lock().await.dvr.clone()
+	}
+
+	/// Let the owner attach USB devices through `usb`, at the start.
+	pub fn set_usb(&self, usb: Arc<crate::usb::UsbHost>) {
+		match self.inner.try_lock() {
+			Ok(mut inner) => inner.usb = Some(usb),
+			Err(_) => tracing::warn!("Failed to set up USB forwarding: the session manager is busy."),
+		}
+	}
+
+	/// USB forwarding, while clients can use it.
+	pub(crate) async fn usb(&self) -> Option<Arc<crate::usb::UsbHost>> {
+		self.inner.lock().await.usb.clone().filter(|usb| usb.offered())
 	}
 
 	/// Whether the setting of Quick Suspend is on.

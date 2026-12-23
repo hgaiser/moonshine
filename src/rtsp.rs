@@ -187,6 +187,7 @@ impl RtspServer {
 		extensions: &LaunchExtensions,
 		surround_params: Option<SurroundParams>,
 		stream_dvr: bool,
+		usb: bool,
 	) -> String {
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		// TODO: Fill this based on server settings.
@@ -239,6 +240,7 @@ impl RtspServer {
 				adaptive_bitrate: self.video_config.adaptive_bitrate,
 				quick_suspend: self.control_config.quick_suspend,
 				stream_dvr,
+				usb,
 			},
 		));
 
@@ -378,7 +380,8 @@ impl RtspServer {
 			Some(dvr) => dvr.config().enabled,
 			None => false,
 		};
-		let mut description = self.description(&extensions, surround_params, stream_dvr);
+		let usb = self.session_manager.usb().await.is_some();
+		let mut description = self.description(&extensions, surround_params, stream_dvr, usb);
 		// Larger packets, for a client whose own link and path carry them too.
 		if let Some(size) = link.jumbo_packet(self.video_config.max_packet_size) {
 			description.push_str(&format!("a=x-rl-max-packet-size:{size}\n"));

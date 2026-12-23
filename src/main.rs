@@ -292,6 +292,7 @@ impl Moonshine {
 			shutdown.clone(),
 		)?;
 		session_manager.set_dvr(moonshine::dvr::Dvr::new(config.dvr.clone()));
+		session_manager.set_usb(moonshine::usb::UsbHost::new(config.usb.clone()));
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
 		if let Some(path) = &config.stats.socket {
 			moonshine::stats_socket::spawn(path.clone(), &session_manager, shutdown.clone())?;

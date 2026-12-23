@@ -107,6 +107,7 @@ struct NativePermissions {
 	restart_shutdown: bool,
 	sleep: bool,
 	pairing_approve: bool,
+	usb: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -508,6 +509,7 @@ impl Webserver {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
 					.await
 			},
+			(Method::GET, crate::usb::TUNNEL_ROUTE) => self.native_usb_tunnel(request, fingerprint).await,
 			(Method::GET, "dvr") => self.native_dvr_status(permissions).await,
 			(Method::POST, "dvr/clip") => self.native_dvr_clip(request, fingerprint, permissions).await,
 			(Method::POST, "dvr/record") => self.native_dvr_record(request, fingerprint, permissions).await,
@@ -567,6 +569,58 @@ impl Webserver {
 		json_response(StatusCode::OK, &self.capabilities(fingerprint, permissions).await)
 	}
 
+	/// The tunnel of a USB device: a connection that leaves HTTP, for the token that the control
+	/// stream gave the client.
+	async fn native_usb_tunnel(
+		&self,
+		mut request: Request<hyper::body::Incoming>,
+		fingerprint: &str,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		let Some(usb) = self.session_manager.usb().await else {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"usb_disabled",
+				"USB forwarding is off on this PC.",
+			));
+		};
+		let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
+		if !header("upgrade").is_some_and(|value| value.eq_ignore_ascii_case(crate::usb::UPGRADE)) {
+			return Err(Refusal::new(
+				StatusCode::BAD_REQUEST,
+				"invalid_request",
+				"The USB tunnel needs an upgrade.",
+			));
+		}
+		// Only the device that streams gets tokens; another one that has it gets nothing.
+		let owner = self.session_manager.stream_role(fingerprint).await == Some(true);
+		let tunnel = header(crate::usb::TOKEN_HEADER)
+			.filter(|_| owner)
+			.and_then(|token| usb.open(token));
+		let Some(tunnel) = tunnel else {
+			return Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"No USB device waits for this tunnel.",
+			));
+		};
+		let upgrade = hyper::upgrade::on(&mut request);
+		tokio::spawn(async move {
+			match upgrade.await {
+				Ok(connection) => tunnel.run(hyper_util::rt::TokioIo::new(connection)).await,
+				Err(e) => {
+					tracing::warn!("The tunnel of a USB device failed: {e}");
+					tunnel.failed();
+				},
+			}
+		});
+		Ok(Response::builder()
+			.status(StatusCode::SWITCHING_PROTOCOLS)
+			.header(hyper::header::CONNECTION, "Upgrade")
+			.header(hyper::header::UPGRADE, crate::usb::UPGRADE)
+			.body(Full::default())
+			.expect("the response is valid"))
+	}
+
 	/// What the PC offers the device: `GET capabilities`, and Hub Sync's snapshot.
 	async fn capabilities(&self, fingerprint: &str, permissions: Permissions) -> Capabilities {
 		// `clipboard.image`: PNGs on `/actions/clipboard?type=png`, with the clipboard permissions.
@@ -621,10 +675,19 @@ impl Webserver {
 		{
 			features.extend(["stream.dvr", "stream.dvr.download"]);
 		}
+		// USB forwarding: while its setting is on and the kernel's driver is there.
+		let usb = self.session_manager.usb().await.is_some();
+		if usb {
+			features.push("usb");
+		}
 		// Approve new devices: while pairing is on, for devices the user let do it.
 		if self.pairing_enabled() {
 			features.push("pairing.approve");
 		}
+		// Only the owner of a stream attaches USB devices.
+		let may_usb = usb
+			&& permissions.0 & Permissions::INPUT == Permissions::INPUT
+			&& self.session_manager.stream_role(fingerprint).await != Some(false);
 		let may_power = Power::allowed(permissions);
 		let restart_shutdown = may_power && features.iter().any(|feature| feature.starts_with("power."));
 		{
@@ -647,6 +710,7 @@ impl Webserver {
 					restart_shutdown,
 					sleep: may_power,
 					pairing_approve: permissions.allows(Permissions::APPROVE_PAIRING),
+					usb: may_usb,
 				},
 			}
 		}

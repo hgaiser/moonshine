@@ -297,6 +297,8 @@ pub struct HostOffers {
 	pub quick_suspend: bool,
 	/// Stream DVR (`[dvr] enabled`).
 	pub stream_dvr: bool,
+	/// USB forwarding (`[usb] enabled`), while the kernel's driver is there.
+	pub usb: bool,
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -328,6 +330,9 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	}
 	if offers.stream_dvr {
 		ids.push(crate::dvr::message::MESSAGE);
+	}
+	if offers.usb {
+		ids.push(crate::usb::message::MESSAGE);
 	}
 	if offers.adaptive_bitrate {
 		ids.push(LINK_NOTICE_MESSAGE);
@@ -490,6 +495,7 @@ mod tests {
 		adaptive_bitrate: true,
 		quick_suspend: false,
 		stream_dvr: false,
+		usb: false,
 	};
 
 	#[test]

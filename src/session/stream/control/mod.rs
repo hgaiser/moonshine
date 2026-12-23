@@ -389,6 +389,8 @@ pub(crate) struct ControlStreamContext {
 	pub launch_curtain: Arc<launch_curtain::LaunchCurtain>,
 	/// The luminance of the client's display at launch, as it measured it.
 	pub display_luminance: Option<ferriscope::DisplayLuminance>,
+	/// USB forwarding.
+	pub usb: Option<Arc<crate::usb::UsbHost>>,
 }
 
 impl ControlStreamContext {
@@ -411,6 +413,7 @@ impl ControlStreamContext {
 				.extensions
 				.hdr_calibration
 				.map(|calibration| calibration.display_luminance()),
+			usb: None,
 		}
 	}
 }
@@ -662,6 +665,17 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			}
 		},
 		ControlMessage::Extension {
+			kind: crate::usb::message::MESSAGE,
+			body,
+		} => {
+			if let Some(body) = crate::usb::guest_answer(body) {
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: crate::usb::message::MESSAGE,
+					body,
+				});
+			}
+		},
+		ControlMessage::Extension {
 			kind: PIPELINE_RATES_MESSAGE,
 			body,
 		} => {
@@ -834,6 +848,8 @@ async fn run_control_loop(
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
 	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
+	// The client's USB devices, which go with this stream.
+	let mut usb = (context.usb.as_ref()).map(|usb| usb.stream(input_handler.device_tag(), feedback_tx.clone()));
 	let mut extensions = extension::Extensions::new(
 		feedback_tx.clone(),
 		video_handle.clone(),
@@ -1124,6 +1140,9 @@ async fn run_control_loop(
 					Connect::Ours | Connect::Legacy => {
 						connected_peer = Some(peer_id);
 						repeat_input.connected();
+						if let Some(usb) = &mut usb {
+							usb.reconnected();
+						}
 						guest_links.set_owner_connected(true);
 						video_handle.set_away(false);
 					},
@@ -1298,6 +1317,14 @@ async fn run_control_loop(
 					},
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
+					},
+					ControlMessage::Extension {
+						kind: crate::usb::message::MESSAGE,
+						body,
+					} if usb.is_some() => {
+						if let Some(usb) = &usb {
+							usb.message(body, input_handler.may_send_all_input());
+						}
 					},
 					ControlMessage::Extension {
 						kind: kind @ (pad_sound::MICROPHONE_MESSAGE | pad_sound::AUDIO_CONTROL_MESSAGE),

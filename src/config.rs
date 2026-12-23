@@ -75,6 +75,10 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "is_default_dvr")]
 	pub dvr: crate::dvr::DvrConfig,
 
+	/// USB forwarding: the client's USB devices on this computer.
+	#[serde(default, skip_serializing_if = "is_default_usb")]
+	pub usb: crate::usb::UsbConfig,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -160,6 +164,10 @@ fn default_inhibit_sleep() -> bool {
 
 fn is_default_dvr(dvr: &crate::dvr::DvrConfig) -> bool {
 	*dvr == crate::dvr::DvrConfig::default()
+}
+
+fn is_default_usb(usb: &crate::usb::UsbConfig) -> bool {
+	*usb == crate::usb::UsbConfig::default()
 }
 
 fn is_default_files(files: &crate::webserver::files::FilesConfig) -> bool {
@@ -288,6 +296,7 @@ impl Default for Config {
 			allow_restart_shutdown: true,
 			files: Default::default(),
 			dvr: Default::default(),
+			usb: Default::default(),
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

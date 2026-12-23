@@ -621,6 +621,16 @@ impl InputHandler {
 		&self.compositor
 	}
 
+	/// The tag of the session's devices.
+	pub fn device_tag(&self) -> &str {
+		&self.device_tag
+	}
+
+	/// Whether the client has every input permission.
+	pub fn may_send_all_input(&self) -> bool {
+		self.permissions.load(Ordering::Relaxed) & Permissions::INPUT == Permissions::INPUT
+	}
+
 	/// Handle a client's message about the sound of its pads.
 	pub async fn handle_pad_sound(&self, kind: u16, body: &[u8], feedback: mpsc::Sender<FeedbackCommand>) {
 		match PadSoundMessage::parse(kind, body) {

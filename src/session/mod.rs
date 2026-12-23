@@ -363,6 +363,7 @@ impl LaunchedSession {
 		audio_ctx: AudioStreamContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		inhibit_sleep: bool,
+		usb: Option<Arc<crate::usb::UsbHost>>,
 	) -> Result<(ActiveSession, StartSignal, StartSignal), ()> {
 		let Self {
 			context,
@@ -409,7 +410,8 @@ impl LaunchedSession {
 		// frame counters (see `ActiveSession::reset_video_stream`).
 		let video_handle_for_resume = video_handle.clone();
 
-		let control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
+		let mut control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
+		control_ctx.usb = usb;
 		let controls = SessionControls {
 			launch_curtain: control_ctx.launch_curtain.clone(),
 			video: video_handle.clone(),

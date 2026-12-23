@@ -339,6 +339,8 @@ impl Webserver {
 									let shutdown = server.shutdown.clone();
 									let acceptor = acceptor.clone();
 									async move {
+										// The USB tunnel sends many small packets, which must not wait.
+										let _ = connection.set_nodelay(true);
 										let address = connection.local_addr().ok().map(unmap_v4_mapped);
 										let mac_address = if let Some(address) = address {
 											get_mac_address(address.ip()).unwrap_or(None)
@@ -389,6 +391,8 @@ impl Webserver {
 															)
 														}),
 													)
+													// The USB tunnel leaves HTTP.
+													.with_upgrades()
 													.await;
 											})
 											.await;
