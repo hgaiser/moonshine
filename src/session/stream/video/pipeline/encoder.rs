@@ -304,7 +304,8 @@ impl PyroWaveStream {
 /// the 4:2:0 frames it converts itself.
 fn pyrowave_color(color: StreamColor) -> PyroWaveColor {
 	let (base, range) = match color {
-		StreamColor::Sdr { range } => (PyroWaveColor::SDR, range),
+		// The header has no BT.601 bit, so PyroWave stays BT.709.
+		StreamColor::Sdr { range } | StreamColor::Sdr601 { range } => (PyroWaveColor::SDR, range),
 		StreamColor::Hdr10 { range } => (PyroWaveColor::HDR10, range),
 		// The header has no HLG bit; the client knows it from the format it asked for.
 		StreamColor::Hlg { range } => (PyroWaveColor::HLG, range),

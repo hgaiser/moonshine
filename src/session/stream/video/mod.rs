@@ -555,6 +555,9 @@ pub struct VideoStreamContext {
 	/// limited-range (16-235) luma.
 	pub full_range: bool,
 
+	/// Whether the client asked for SDR in Rec.601 rather than Rec.709.
+	pub rec601: bool,
+
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 

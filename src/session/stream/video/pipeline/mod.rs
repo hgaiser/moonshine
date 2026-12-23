@@ -115,28 +115,44 @@ fn hdr_color(range: ColorRange, format: HdrFormat) -> StreamColor {
 	}
 }
 
+/// The SDR stream colour of a session: BT.709, or BT.601 for a client that asked for it.
+fn sdr_color(range: ColorRange, rec601: bool) -> StreamColor {
+	if rec601 {
+		StreamColor::Sdr601 { range }
+	} else {
+		StreamColor::Sdr { range }
+	}
+}
+
 /// What a session's frames hold and what its stream says, before any frame
-/// says otherwise: sRGB as BT.709, or PQ as HDR10 (or HLG).
-fn session_colors(dynamic_range: VideoDynamicRange, format: HdrFormat, full_range: bool) -> (ColorSpec, StreamColor) {
+/// says otherwise: sRGB as BT.709 (or BT.601), or PQ as HDR10 (or HLG).
+fn session_colors(
+	dynamic_range: VideoDynamicRange,
+	format: HdrFormat,
+	full_range: bool,
+	rec601: bool,
+) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match dynamic_range {
-		VideoDynamicRange::Sdr => (ColorSpec::Srgb, StreamColor::Sdr { range }),
+		VideoDynamicRange::Sdr => (ColorSpec::Srgb, sdr_color(range, rec601)),
 		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 	}
 }
 
 /// What an HDR session's frame holds, and what the stream becomes for it: SDR
-/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG). With `always_hdr`, SDR frames do too.
+/// frames stay BT.709 (or BT.601), HDR frames become BT.2020+PQ (or HLG). With
+/// `always_hdr`, SDR frames do too.
 fn frame_colors(
 	frame: FrameColorSpace,
 	format: HdrFormat,
 	full_range: bool,
+	rec601: bool,
 	always_hdr: bool,
 ) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match frame {
 		FrameColorSpace::Srgb if always_hdr => (ColorSpec::Srgb, hdr_color(range, format)),
-		FrameColorSpace::Srgb => (ColorSpec::Srgb, StreamColor::Sdr { range }),
+		FrameColorSpace::Srgb => (ColorSpec::Srgb, sdr_color(range, rec601)),
 		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, format)),
 	}
@@ -963,7 +979,7 @@ impl VideoPipelineInner {
 		// The stream's colour, and the RGB frames the compositor hands over. The
 		// frames' real format and colour space are only known per frame; the
 		// encoding loop reconfigures the encoder to them as they arrive.
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
 
 		// Create encode configuration.
 		let config = match codec {
@@ -1047,7 +1063,7 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv420 => PyroWaveChroma::Yuv420,
 			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
 		};
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
 		let mut stream = PyroWaveStream::new(
 			context.clone(),
 			shape.width,
@@ -1075,9 +1091,12 @@ impl VideoPipelineInner {
 
 #[cfg(test)]
 mod tests {
-	use super::drm_fourcc_to_input;
+	use super::{drm_fourcc_to_input, frame_colors, session_colors};
+	use crate::extensions::HdrFormat;
+	use crate::session::compositor::frame::FrameColorSpace;
+	use crate::session::stream::video::VideoDynamicRange;
 	use ash::vk;
-	use pixelforge::RgbFormat;
+	use pixelforge::{ColorRange, RgbFormat, StreamColor};
 
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
@@ -1093,5 +1112,20 @@ mod tests {
 			assert_eq!(fmt, RgbFormat::RGBA16F);
 			assert_eq!(vk, vk::Format::R16G16B16A16_SFLOAT);
 		}
+	}
+
+	#[test]
+	fn rec601_is_only_for_sdr_frames() {
+		let range = ColorRange::Limited;
+		let session = |dynamic_range, rec601| session_colors(dynamic_range, HdrFormat::Pq, false, rec601).1;
+		assert_eq!(session(VideoDynamicRange::Sdr, true), StreamColor::Sdr601 { range });
+		assert_eq!(session(VideoDynamicRange::Sdr, false), StreamColor::Sdr { range });
+		assert_eq!(session(VideoDynamicRange::Hdr, true), StreamColor::Hdr10 { range });
+
+		let frame = |content, always_hdr| frame_colors(content, HdrFormat::Pq, false, true, always_hdr).1;
+		assert_eq!(frame(FrameColorSpace::Srgb, false), StreamColor::Sdr601 { range });
+		assert_eq!(frame(FrameColorSpace::Srgb, true), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::Bt2020Pq, false), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::ScrgbLinear, false), StreamColor::Hdr10 { range });
 	}
 }
