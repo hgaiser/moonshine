@@ -73,8 +73,9 @@ pub(crate) struct LaunchSpec<'a> {
 	pub sandbox: &'a SandboxConfig,
 	/// The application's name, for its lines in the journal.
 	pub name: &'a str,
-	/// Tags the session's pads (see [`super::device_tag`]).
 	pub session_name: &'a str,
+	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
+	pub device_name: &'a str,
 	pub command: &'a [String],
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
@@ -194,8 +195,8 @@ impl SandboxedApplication {
 			.collect();
 		// The uinput proxy, at /dev/uinput in the sandbox.
 		let uinput_proxy = {
-			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
-			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag))
+			let (name, tag) = (spec.device_name.to_string(), super::device_tag(spec.device_name));
+			tokio::task::spawn_blocking(move || UinputProxy::start(&name, &tag))
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)
@@ -334,7 +335,7 @@ impl SandboxedApplication {
 
 		// 6. The device task.
 		let devices = DeviceTask::start(
-			super::device_tag(spec.session_name),
+			super::device_tag(spec.device_name),
 			helper_socket,
 			spec.host_gamepads,
 			bound_nodes,
@@ -1160,6 +1161,7 @@ mod tests {
 			sandbox,
 			name: "app",
 			session_name: "moonshine",
+			device_name: "moonshine",
 			command: &[],
 			envs,
 			working_directory: None,

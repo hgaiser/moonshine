@@ -233,8 +233,10 @@ pub(crate) struct ApplicationContext {
 	pub extra_env: HashMap<String, String>,
 	/// The sandbox settings for this session.
 	pub sandbox: SandboxConfig,
-	/// Names the session; tags its pads for the sandbox.
+	/// Names the session.
 	pub session_name: String,
+	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
+	pub device_name: String,
 }
 
 /// An application in its sandbox. Dropping it stops the application.
@@ -275,6 +277,7 @@ impl Application {
 				sandbox: &context.sandbox,
 				name: &config.title,
 				session_name: &context.session_name,
+				device_name: &context.device_name,
 				command: &config.command,
 				envs: all_envs,
 				working_directory,
@@ -538,6 +541,7 @@ mod tests {
 			extra_env: HashMap::new(),
 			sandbox: Default::default(),
 			session_name: "moonshine".to_string(),
+			device_name: "moonshine".to_string(),
 		}
 	}
 

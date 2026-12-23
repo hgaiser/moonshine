@@ -192,10 +192,17 @@ pub(crate) fn host_steam_client_running() -> bool {
 	})
 }
 
+/// A name for the devices of one session. The kernel shows every device to all containers, so a
+/// Moonshine in another container must not take them for its own.
+pub(crate) fn unique_device_name(session_name: &str) -> String {
+	let id = uuid::Uuid::new_v4().simple().to_string();
+	format!("{session_name}-{}", &id[..8])
+}
+
 /// The pads of a session are tagged with this `phys` prefix, so the udev rule and the device task
 /// can recognize them.
-pub(crate) fn device_tag(session_name: &str) -> String {
-	format!("moonshine/{session_name}/")
+pub(crate) fn device_tag(device_name: &str) -> String {
+	format!("moonshine/{device_name}/")
 }
 
 /// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
@@ -218,6 +225,7 @@ pub async fn run_test_sandbox(
 			sandbox: &config,
 			name: session_name,
 			session_name,
+			device_name: session_name,
 			command,
 			envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
 			working_directory: None,

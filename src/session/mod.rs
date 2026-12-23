@@ -157,6 +157,7 @@ pub(crate) struct InitializedSession {
 	/// Names the application's systemd unit and the audio socket directory
 	/// (see `SessionManager::new`).
 	session_name: String,
+	device_name: String,
 	compositor: Compositor,
 	audio_stream: AudioStream,
 	video_stream: VideoStream,
@@ -226,7 +227,8 @@ impl InitializedSession {
 		.await?;
 		// The pads carry the session's tag, so the udev rule and the sandbox's device task can find
 		// them.
-		let device_tag = crate::sandbox::device_tag(&session_name);
+		let device_name = crate::sandbox::unique_device_name(&session_name);
+		let device_tag = crate::sandbox::device_tag(&device_name);
 		// The virtual pad the client picked for its pads, at launch.
 		let mut control_config = control_config;
 		control_config.gamepad.profile_override = context.extensions.gamepad;
@@ -247,6 +249,7 @@ impl InitializedSession {
 		Ok(Self {
 			context,
 			session_name,
+			device_name,
 			compositor,
 			audio_stream: audio,
 			video_stream,
@@ -266,6 +269,7 @@ impl InitializedSession {
 		let Self {
 			context,
 			session_name,
+			device_name,
 			compositor,
 			audio_stream: audio,
 			video_stream,
@@ -302,6 +306,7 @@ impl InitializedSession {
 				.collect(),
 				sandbox,
 				session_name,
+				device_name,
 			},
 			stop,
 		)
