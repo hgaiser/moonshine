@@ -13,6 +13,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
 - **Controllers and profiles**
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
+  - [Use a wired virtual DualSense](#use-a-wired-virtual-dualsense)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
@@ -179,6 +180,29 @@ The sandbox has some effects on applications:
 - Programs that need setuid or file capabilities do not work in it, because bubblewrap sets `NO_NEW_PRIVS`. Examples are `sudo`, `pkexec`, snap applications, and the capabilities of `gamescope`. Pre and post commands run outside the sandbox, so they can use `sudo` and `pkexec`.
 - AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
+
+### Use a wired virtual DualSense
+
+#### How to
+
+Moonshine's virtual DualSense is a Bluetooth pad. Some games and some versions of Proton only use a DualSense, or its haptics, when it is wired. To make a wired one:
+
+1. Load the kernel module `vhci-hcd`: `sudo modprobe vhci-hcd`. To load it at each start of the computer, write `vhci-hcd` to `/etc/modules-load.d/vhci-hcd.conf`.
+2. Check that Moonshine can write to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`. The rule `60-moonshine.rules` gives them to the `moonshine` group.
+3. Set this in the configuration file, and restart Moonshine:
+
+   ```toml
+   [stream.control.gamepad]
+   dualsense = "usbip"
+   ```
+
+If Moonshine cannot use `vhci-hcd`, it logs a warning and makes the Bluetooth pad.
+
+#### Details
+
+`vhci-hcd` is the kernel's USB/IP driver. Moonshine emulates the USB device and attaches it on the same computer, with no network. The kernel then makes the same devices as for a real pad: a USB HID device and a USB sound card. Wine and Proton look for the sound card that has the same USB parent as the pad, so Moonshine gives its own card for the pad the USB card's place in sysfs. The game plays to Moonshine's card, not to the USB one.
+
+The USB sound card is a normal sound card of the computer, so the desktop's sound settings show it while the pad is connected.
 
 ### Use another Steam account in the stream
 

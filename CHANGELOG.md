@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Several Moonshine instances on one computer, such as in containers, no longer get each other's gamepads.
 - The desktop no longer uses the stream's gamepads, such as a DualSense's touchpad as a mouse. Install the new `72-moonshine-isolation.rules`.
 - When a client loses several frames in a short time, Moonshine spreads the packets of each frame, so a slow network port or adapter in front of the client can take them (#284). It stops when no more frames are lost. If frames get lost again after that, it stays on.
+- Add `dualsense = "usbip"` to the `[stream.control.gamepad]` table: the virtual DualSense is a wired pad on the kernel's `vhci-hcd` driver, not a Bluetooth one, so that Proton links the pad's sound card (its haptics) to it. It is off by default. See [TIPS.md](TIPS.md#use-a-wired-virtual-dualsense), @Gunnm92 (#324)
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.

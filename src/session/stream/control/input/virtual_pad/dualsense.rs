@@ -1,6 +1,6 @@
-//! A DualSense (PS5) pad over Bluetooth.
+//! A DualSense (PS5) pad over Bluetooth, and the reports that a wired one shares with it.
 //!
-//! Such a pad gets its sound in output reports 0x32 to 0x39: a sequence byte, then packets, each
+//! A Bluetooth pad gets its sound in output reports 0x32 to 0x39: a sequence byte, then packets, each
 //! with a type (its top bit set), a length and its data, then the CRC. The host reads the packets
 //! with the output state, with the actuators' samples (3 kHz, 8-bit, stereo) and with the
 //! speaker's Opus packet, which lasts as long as 32 of those samples.
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::session::stream::control::input::pad_sound::{Frame, Stream};
 
+const USB_INPUT_REPORT: u8 = 0x01;
 const INPUT_REPORT: u8 = 0x31;
 const INPUT_REPORT_SIZE: usize = 78;
 const USB_OUTPUT_REPORT: u8 = 0x02;
@@ -34,6 +35,9 @@ const SPEAKER_TIME: usize = 512;
 const CALIBRATION_REPORT: u8 = 0x05;
 const PAIRING_REPORT: u8 = 0x09;
 const FIRMWARE_REPORT: u8 = 0x20;
+
+/// The size of the input report's part that USB and Bluetooth share.
+const COMMON_INPUT_SIZE: usize = 63;
 
 /// The size of the output report's part that USB and Bluetooth share.
 const COMMON_OUTPUT_SIZE: usize = 47;
@@ -401,6 +405,59 @@ impl DualSense {
 			speaker: None,
 		}
 	}
+
+	/// The part of the input report that USB and Bluetooth share.
+	fn input_state(&mut self, state: &PadState) -> [u8; COMMON_INPUT_SIZE] {
+		self.sequence = if self.sequence >= 254 { 0 } else { self.sequence + 1 };
+		// The sensor timestamp counts in units of 1/3 µs.
+		let timestamp = (self.start.elapsed().as_nanos() / 333) as u32;
+
+		let mut common = [0u8; COMMON_INPUT_SIZE];
+		common[0] = axis_u8(state.left_stick.0);
+		common[1] = axis_u8_inverted(state.left_stick.1);
+		common[2] = axis_u8(state.right_stick.0);
+		common[3] = axis_u8_inverted(state.right_stick.1);
+		common[4] = state.left_trigger;
+		common[5] = state.right_trigger;
+		common[6] = self.sequence;
+		common[7] = buttons0(state);
+		common[8] = buttons1(state);
+		for (flag, bit) in [(buttons::HOME, 0x01), (buttons::TOUCHPAD, 0x02), (buttons::MISC, 0x04)] {
+			if state.pressed(flag) {
+				common[9] |= bit;
+			}
+		}
+		write_motion(&mut common, 15, state, GYRO_SCALE, ACCEL_SCALE);
+		common[27..31].copy_from_slice(&timestamp.to_le_bytes());
+		common[32..36].copy_from_slice(&touch_point(&state.touch[0], TOUCHPAD_HEIGHT));
+		common[36..40].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
+		common[52] = battery_byte(state);
+		common[53] = 0x0C;
+		common
+	}
+
+	/// The input report of a wired pad.
+	pub fn usb_input_report(&mut self, state: &PadState) -> [u8; 1 + COMMON_INPUT_SIZE] {
+		let mut report = [USB_INPUT_REPORT; 1 + COMMON_INPUT_SIZE];
+		report[1..].copy_from_slice(&self.input_state(state));
+		report
+	}
+
+	/// A feature report, without the CRC that Bluetooth needs.
+	pub fn feature(&self, number: u8) -> Option<Vec<u8>> {
+		match number {
+			CALIBRATION_REPORT => Some(CALIBRATION.to_vec()),
+			PAIRING_REPORT => {
+				let mut report = PAIRING.to_vec();
+				for (i, byte) in self.mac.iter().rev().enumerate() {
+					report[1 + i] = *byte;
+				}
+				Some(report)
+			},
+			FIRMWARE_REPORT => Some(FIRMWARE.to_vec()),
+			_ => None,
+		}
+	}
 }
 
 /// The PlayStation pads' battery byte: charge in tens of percent (low nibble) and state.
@@ -499,51 +556,15 @@ impl Profile for DualSense {
 	}
 
 	fn input_report(&mut self, state: &PadState) -> Vec<u8> {
-		self.sequence = if self.sequence >= 254 { 0 } else { self.sequence + 1 };
-		// The sensor timestamp counts in units of 1/3 µs.
-		let timestamp = (self.start.elapsed().as_nanos() / 333) as u32;
-
 		let mut report = vec![0u8; INPUT_REPORT_SIZE];
 		report[0] = INPUT_REPORT;
-		let p = 2;
-		report[p] = axis_u8(state.left_stick.0);
-		report[p + 1] = axis_u8_inverted(state.left_stick.1);
-		report[p + 2] = axis_u8(state.right_stick.0);
-		report[p + 3] = axis_u8_inverted(state.right_stick.1);
-		report[p + 4] = state.left_trigger;
-		report[p + 5] = state.right_trigger;
-		report[p + 6] = self.sequence;
-		report[p + 7] = buttons0(state);
-		report[p + 8] = buttons1(state);
-		for (flag, bit) in [(buttons::HOME, 0x01), (buttons::TOUCHPAD, 0x02), (buttons::MISC, 0x04)] {
-			if state.pressed(flag) {
-				report[p + 9] |= bit;
-			}
-		}
-		write_motion(&mut report, p + 15, state, GYRO_SCALE, ACCEL_SCALE);
-		report[p + 27..p + 31].copy_from_slice(&timestamp.to_le_bytes());
-		report[p + 32..p + 36].copy_from_slice(&touch_point(&state.touch[0], TOUCHPAD_HEIGHT));
-		report[p + 36..p + 40].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
-		report[p + 52] = battery_byte(state);
-		report[p + 53] = 0x0C;
+		report[2..2 + COMMON_INPUT_SIZE].copy_from_slice(&self.input_state(state));
 		crc::sign(crc::INPUT_SEED, &mut report);
 		report
 	}
 
 	fn feature_report(&mut self, number: u8) -> Option<Vec<u8>> {
-		let report = match number {
-			CALIBRATION_REPORT => CALIBRATION.to_vec(),
-			PAIRING_REPORT => {
-				let mut report = PAIRING.to_vec();
-				for (i, byte) in self.mac.iter().rev().enumerate() {
-					report[1 + i] = *byte;
-				}
-				report
-			},
-			FIRMWARE_REPORT => FIRMWARE.to_vec(),
-			_ => return None,
-		};
-		Some(signed_feature(report))
+		self.feature(number).map(signed_feature)
 	}
 
 	fn output_report(&mut self, report: &[u8], _state: &PadState, reaction: &mut Reaction) {
@@ -585,8 +606,7 @@ mod tests {
 		let mut pad = DualSense::new(MAC);
 		let state = PadState {
 			buttons: buttons::A
-				| buttons::Y
-				| buttons::UP
+				| buttons::Y | buttons::UP
 				| buttons::RIGHT
 				| buttons::LEFT_SHOULDER
 				| buttons::START
@@ -624,6 +644,22 @@ mod tests {
 		// x = 1919 = 0x77F, y = 1079 = 0x437.
 		assert_eq!(&report[34..38], &[0x05, 0x7F, 0x77, 0x43]);
 		assert_eq!(report[54], 0x15);
+	}
+
+	#[test]
+	fn a_wired_pad_sends_the_same_state() {
+		let state = PadState {
+			buttons: buttons::A | buttons::MISC,
+			left_stick: (32767, 32767),
+			gyro: [90.0, -45.0, 0.5],
+			..PadState::default()
+		};
+		let bluetooth = DualSense::new(MAC).input_report(&state);
+		let usb = DualSense::new(MAC).usb_input_report(&state);
+		assert_eq!(usb[0], USB_INPUT_REPORT);
+		// All but the timestamp.
+		assert_eq!(usb[1..28], bluetooth[2..29]);
+		assert_eq!(usb[32..], bluetooth[33..65]);
 	}
 
 	#[test]

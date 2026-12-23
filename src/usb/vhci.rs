@@ -140,7 +140,7 @@ fn parse_status(status: &str) -> Vec<Port> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
 	use std::os::fd::AsFd;
 
 	use super::*;

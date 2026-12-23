@@ -1,0 +1,9 @@
+[package]
+name = "ds5-usbip"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+libc = "0.2.186"
+tracing = "0.1.44"
