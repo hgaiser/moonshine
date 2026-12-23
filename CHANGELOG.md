@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The NixOS flake module now uses the packaged `moonshine@<user>.service` template. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`.
 - A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
 - Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
 
