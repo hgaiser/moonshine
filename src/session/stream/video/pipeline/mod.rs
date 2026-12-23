@@ -3,6 +3,7 @@
 //! This module handles video encoding with pixelforge
 //! and packetization for network transmission.
 
+mod bitrate_trim;
 mod content_rate;
 mod dmabuf;
 mod encode_loop;
@@ -42,6 +43,7 @@ use crate::session::stream::video::{
 	VideoDynamicRange, VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
 };
 
+use bitrate_trim::{BitrateTrim, Correction, FrameBudget};
 pub(crate) use dmabuf::KcmpProbe;
 use encode_loop::{EncodeLoop, EncodedFrames, Requests};
 use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
@@ -312,6 +314,8 @@ struct FrameContext {
 	hdr_metadata: Option<HdrMetadata>,
 	/// The color space of the captured frame; `None` for the IDR re-encode path.
 	content: Option<FrameColorSpace>,
+	/// What the frame should take of the stream's bitrate.
+	budget: FrameBudget,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -418,6 +422,7 @@ async fn run_packet_consumer(
 	config: VideoStreamConfig,
 	sink: watch::Receiver<VideoSink>,
 	light_rx: watch::Receiver<Option<Light>>,
+	mut bitrate_trim: Option<(BitrateTrim, watch::Sender<Option<Correction>>)>,
 	client: &'static str,
 ) {
 	let mut frame_number = 0u32;
@@ -473,6 +478,13 @@ async fn run_packet_consumer(
 		};
 		let t_packet_ready = std::time::Instant::now();
 		let encode_wait_dur = t_packet_ready.saturating_duration_since(frame_context.submitted_at);
+
+		// Closed-loop CBR: what the encoder wrote, before anything is added to it.
+		if let Some((trim, corrections)) = &mut bitrate_trim
+			&& let Some(correction) = trim.record(packet.data.len(), packet.key_frame, frame_context.budget)
+		{
+			corrections.send_replace(Some(correction));
+		}
 
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
@@ -883,11 +895,17 @@ impl VideoPipelineInner {
 		// governs admission, not the channel filling.
 		let (messages, message_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
 		let (light, light_rx) = watch::channel(None);
+		let (corrections, correction) = watch::channel(None);
+		// PyroWave holds every frame to its budget.
+		let bitrate_trim = (self.config.rate_control == RateControlMode::Cbr
+			&& ctx.video_format != VideoFormat::PyroWave)
+			.then(|| (BitrateTrim::new(), corrections));
 		let encoded = EncodedFrames {
 			messages,
 			in_flight: in_flight.clone(),
 			send_queue: packet_tx.downgrade(),
 			light,
+			correction,
 		};
 		// Pure async work with no blocking GPU calls, so it runs as a task on the main runtime.
 		// Only the capture and encode loop needs a real thread, as it blocks on the frame channel
@@ -904,6 +922,7 @@ impl VideoPipelineInner {
 			self.config.clone(),
 			sink,
 			light_rx,
+			bitrate_trim,
 			if self.scale_from.is_some() { "guest" } else { "owner" },
 		));
 		(consumer, encoded)

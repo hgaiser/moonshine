@@ -12,6 +12,7 @@ use pixelforge::{Frame, PixelForgeError, RgbFormat, Source, VideoContext};
 use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use super::bitrate_trim::{Correction, FrameBudget, trimmed};
 use super::content_rate::ContentRate;
 use super::dmabuf::{CachedImport, DmaBufImporter, DmaBufPlane};
 use super::encoder::StreamEncoder;
@@ -52,6 +53,8 @@ pub(super) struct EncodedFrames {
 	pub send_queue: mpsc::WeakSender<PacketBatch>,
 	/// The light of the newest picture that was measured.
 	pub light: watch::Sender<Option<Light>>,
+	/// The consumer's trim for a CBR encoder that misses its bitrate.
+	pub correction: watch::Receiver<Option<Correction>>,
 }
 
 impl EncodedFrames {
@@ -131,6 +134,8 @@ pub(super) struct EncodeLoop<'a> {
 	encoder: StreamEncoder,
 	/// The encoder's bitrate when the rate controller or the client changed it from the launch's.
 	encoder_bps: Option<u32>,
+	/// The share of its bitrate the encoder gets, so that its frames come out at the bitrate.
+	trim: f64,
 	/// The shape the encoder was made for, and the one the client asked for. The encoder is made
 	/// again with the first frame of the size asked for.
 	shape: Shape,
@@ -149,6 +154,8 @@ pub(super) struct EncodeLoop<'a> {
 	frame_interval: Duration,
 	/// The rate the frames come at, for the encoder's budget of each frame.
 	content_rate: ContentRate,
+	/// The rate the encoder budgets each frame for, in mHz.
+	budget_millihz: u32,
 	/// The pictures of a slower game, for a client that wants them on every beat.
 	slow_game: SlowGame,
 
@@ -200,6 +207,7 @@ impl<'a> EncodeLoop<'a> {
 			encoded,
 			encoder,
 			encoder_bps: None,
+			trim: 1.0,
 			shape,
 			wanted: shape,
 			numbers: FrameNumbers::default(),
@@ -209,6 +217,7 @@ impl<'a> EncodeLoop<'a> {
 			away: false,
 			frame_interval,
 			content_rate: ContentRate::new(shape.fps_millihz, now),
+			budget_millihz: shape.fps_millihz,
 			slow_game: SlowGame::new(frame_interval),
 			importer: None,
 			hdr_fallback: HdrMetadata::fallback_for(ctx.display_luminance),
@@ -234,6 +243,7 @@ impl<'a> EncodeLoop<'a> {
 			self.take_key_frame_requests();
 			self.take_reference_requests();
 			self.apply_changes();
+			self.follow_correction();
 
 			let repeat_at = (self.slow_game.due()).filter(|_| self.live.timing.repeats() && !self.away);
 			let wait = repeat_at.map_or(self.frame_interval, |at| {
@@ -414,10 +424,47 @@ impl<'a> EncodeLoop<'a> {
 		}
 	}
 
+	/// The bitrate the encoder's frames should take.
+	fn target_bps(&self) -> u32 {
+		self.encoder_bps.unwrap_or(self.ctx.bitrate as u32)
+	}
+
+	/// What a frame submitted now should take.
+	fn frame_budget(&self) -> FrameBudget {
+		FrameBudget {
+			bps: self.target_bps(),
+			fps_millihz: self.budget_millihz,
+		}
+	}
+
+	/// Take the consumer's trim for an encoder that misses its bitrate.
+	fn follow_correction(&mut self) {
+		if !self.encoded.correction.has_changed().unwrap_or(false) {
+			return;
+		}
+		let Some(correction) = *self.encoded.correction.borrow_and_update() else {
+			return;
+		};
+		let target = self.target_bps();
+		match self.encoder.set_bitrate(trimmed(target, correction.trim)) {
+			Ok(()) => {
+				self.trim = correction.trim;
+				tracing::info!(
+					"The encoder's frames take {:.1}% of their {:.1} Mb/s: encoding at {:.1}% of it (was {:.1}%).",
+					correction.ratio * 100.0,
+					f64::from(target) / 1e6,
+					correction.trim * 100.0,
+					correction.previous * 100.0
+				);
+			},
+			Err(e) => tracing::warn!("The encoder did not take a trimmed bitrate: {e}"),
+		}
+	}
+
 	/// Set the encoder's bitrate, from its next frame on and without a key frame. False when the
 	/// encoder refuses it.
 	fn set_bitrate(&mut self, encoder_bps: u32) -> bool {
-		match self.encoder.set_bitrate(encoder_bps) {
+		match self.encoder.set_bitrate(trimmed(encoder_bps, self.trim)) {
 			Ok(()) => {
 				self.encoder_bps = Some(encoder_bps);
 				true
@@ -465,7 +512,10 @@ impl<'a> EncodeLoop<'a> {
 			return;
 		};
 		match self.encoder.set_frame_rate(fps_millihz) {
-			Ok(()) => tracing::debug!("Budgeting each frame for {fps_millihz} mHz, the rate frames come at."),
+			Ok(()) => {
+				self.budget_millihz = fps_millihz;
+				tracing::debug!("Budgeting each frame for {fps_millihz} mHz, the rate frames come at.");
+			},
 			Err(e) => tracing::warn!("The encoder did not take a frame rate of {fps_millihz} mHz: {e}"),
 		}
 	}
@@ -512,6 +562,7 @@ impl<'a> EncodeLoop<'a> {
 					inject_hdr: injects_hdr(&self.encoder),
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: None,
+					budget: self.frame_budget(),
 				};
 				self.numbers.next += 1;
 				self.live.counters.repeated();
@@ -614,6 +665,7 @@ impl<'a> EncodeLoop<'a> {
 					inject_hdr,
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: Some(content),
+					budget: self.frame_budget(),
 				};
 				self.numbers.next += 1;
 				self.live.counters.submitted();
@@ -726,8 +778,9 @@ impl<'a> EncodeLoop<'a> {
 			.pipeline
 			.new_encoder(self.context.clone(), next, Some((width, height)))?;
 		// Made at the launch's bitrate, the peak; then at the one the stream runs at.
-		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
-			self.set_bitrate(bitrate);
+		let target = self.target_bps();
+		if target as usize != self.ctx.bitrate || self.trim < 1.0 {
+			self.set_bitrate(target);
 		}
 		tracing::info!(
 			"Encoding {}x{} at {} mHz from now on (was {}x{} at {} mHz).",
@@ -740,6 +793,7 @@ impl<'a> EncodeLoop<'a> {
 		);
 		self.shape = next;
 		self.content_rate = ContentRate::new(next.fps_millihz, Instant::now());
+		self.budget_millihz = next.fps_millihz;
 		self.frame_interval = interval(next.fps_millihz);
 		self.slow_game = SlowGame::new(self.frame_interval);
 		self.numbers.new_encoder();
