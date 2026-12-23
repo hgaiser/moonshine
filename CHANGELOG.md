@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Wait five seconds before systemd restarts Moonshine, so it also starts when the GPU driver is slow at boot, @repparw (#341)
 - Applications that send a notification, such as Heroic, no longer wait for minutes in the sandbox when KDE Plasma is installed (#305).
 - Encode SDR in Rec.601 for clients that ask for it, such as Moonlight on Apple TV, instead of always Rec.709, @freender (#346)
 - Show AV1 above 720p in the browser client on Chrome, which refused it, @hypertxtc (#349)
