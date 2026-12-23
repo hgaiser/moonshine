@@ -70,15 +70,15 @@ pub enum MotionProfile {
 	SteamController,
 }
 
-/// How the virtual DualSense is made.
+/// How the virtual DualSense is connected.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum DualSenseBackend {
-	/// A Bluetooth DualSense, on uhid.
-	#[default]
-	Uhid,
+pub enum DualSenseConnection {
 	/// A wired DualSense, on the kernel's USB/IP driver (`vhci-hcd`).
-	Usbip,
+	#[default]
+	Usb,
+	/// A Bluetooth DualSense, on uhid.
+	Bluetooth,
 }
 
 /// Configuration for gamepad input handling.
@@ -97,12 +97,12 @@ pub struct GamepadConfig {
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
 	pub motion_profile: MotionProfile,
 
-	/// How a virtual DualSense is made: `"uhid"` (the default), a Bluetooth pad, or `"usbip"`, a
-	/// wired pad with its USB sound card, for games and Protons that do not know the Bluetooth one.
+	/// How a virtual DualSense is connected: `"usb"` (the default), a wired pad with its USB sound
+	/// card, or `"bluetooth"`. Some games and Protons do not know the Bluetooth one.
 	///
-	/// `"usbip"` needs the kernel module `vhci-hcd`, and write access to its files, as USB
-	/// forwarding does (`[usb]`). Without them, the pad is a uhid one.
-	pub dualsense: DualSenseBackend,
+	/// `"usb"` needs the kernel module `vhci-hcd`, and write access to its files, as USB
+	/// forwarding does (`[usb]`). Without them, the pad is a Bluetooth one.
+	pub dualsense: DualSenseConnection,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
@@ -658,17 +658,21 @@ impl Gamepad {
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
 			}
 		};
-		let wired = if kind == ProfileKind::DualSense && config.dualsense == DualSenseBackend::Usbip {
+		let vhci = Vhci::new(vhci::CONTROLLER);
+		let wired = if kind != ProfileKind::DualSense || config.dualsense != DualSenseConnection::Usb {
+			None
+		} else if !vhci.available() {
+			tracing::info!(
+				"The virtual DualSense is a Bluetooth one: a wired one needs the kernel module vhci-hcd, and write access to its files."
+			);
+			None
+		} else {
 			let (tag, on_feedback) = (device_tag.to_string(), on_feedback.clone());
-			tokio::task::spawn_blocking(move || UsbPad::new(Vhci::new(vhci::CONTROLLER), &tag, mac, on_feedback))
+			tokio::task::spawn_blocking(move || UsbPad::new(vhci, &tag, mac, on_feedback))
 				.await
 				.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-				.map_err(|e| {
-					tracing::warn!("Failed to create a wired DualSense, using a Bluetooth one: {e}. Check that the module vhci-hcd is loaded, and that Moonshine may write to its files.");
-				})
+				.map_err(|e| tracing::warn!("Failed to create a wired DualSense, using a Bluetooth one: {e}"))
 				.ok()
-		} else {
-			None
 		};
 		let pad = match wired {
 			Some(pad) => Pad::Usb(pad),
@@ -922,11 +926,11 @@ mod tests {
 	}
 
 	#[test]
-	fn the_dualsense_is_a_uhid_pad_by_default() {
+	fn the_dualsense_is_a_wired_pad_by_default() {
 		let config: GamepadConfig = toml::from_str("").unwrap();
-		assert_eq!(config.dualsense, DualSenseBackend::Uhid);
-		let config: GamepadConfig = toml::from_str("dualsense = \"usbip\"").unwrap();
-		assert_eq!(config.dualsense, DualSenseBackend::Usbip);
+		assert_eq!(config.dualsense, DualSenseConnection::Usb);
+		let config: GamepadConfig = toml::from_str("dualsense = \"bluetooth\"").unwrap();
+		assert_eq!(config.dualsense, DualSenseConnection::Bluetooth);
 	}
 
 	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
