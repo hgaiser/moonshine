@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Do not check the sleep inhibitor when `inhibit_sleep` is off, @Gunnm92
 - Moonshine no longer crashes now and then when it stops.
 - A normal stop (Ctrl+C or SIGTERM) has exit code 0, so systemd no longer shows it as a failure.
 - Let Wine and Proton open a gamepad that connects while a game runs: its device is ready when its name appears in the sandbox, @porkloin (#329)
