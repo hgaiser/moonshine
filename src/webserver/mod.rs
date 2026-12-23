@@ -13,7 +13,7 @@ use std::{
 use async_shutdown::ShutdownManager;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-	Method, Request, Response, StatusCode,
+	Request, Response, StatusCode,
 	body::Bytes,
 	header::{self, HeaderValue},
 	service::service_fn,
@@ -41,6 +41,7 @@ use crate::{
 
 use self::launch_request::{LaunchRequest, ResumeRequest};
 use self::pairing::handle_pair_request;
+use self::routes::{Access, Route};
 
 use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
@@ -70,6 +71,7 @@ mod native;
 mod network_path;
 mod pairing;
 mod pake;
+mod routes;
 mod wake;
 
 /// Configuration for the embedded webserver.
@@ -482,112 +484,169 @@ impl Webserver {
 		https: bool,
 		peer_cert_fingerprint: Option<String>,
 	) -> Result<Response<ServedBody>, Infallible> {
-		if https && request.method() == Method::GET && request.uri().path() == bandwidth_probe::PATH {
-			tracing::debug!("Received GET request for {}.", bandwidth_probe::PATH);
-			return Ok(self.bandwidth_probe(request.uri().query(), &peer_cert_fingerprint));
+		let whole = |response: Response<Full<Bytes>>| response.map(http_body_util::Either::Left);
+		tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
+		let Some((route, access)) = routes::find(https, request.method(), request.uri().path()) else {
+			tracing::warn!(
+				"Unhandled {} request with URI '{}'",
+				request.method(),
+				request.uri().path()
+			);
+			return Ok(whole(not_found()));
+		};
+		if let Some(refusal) = self.refusal(route, access, &peer_cert_fingerprint) {
+			return Ok(whole(refusal));
 		}
-		if https && request.method() == Method::GET && request.uri().path() == bandwidth_probe::PYROWAVE_PATH {
-			tracing::debug!("Received GET request for {}.", bandwidth_probe::PYROWAVE_PATH);
-			return Ok(self
-				.may_probe(&peer_cert_fingerprint)
-				.unwrap_or_else(|| probe_response(bandwidth_probe::Probe::pyrowave())));
-		}
-		if https && request.method() == Method::GET && request.uri().path() == pace_probe::PATH {
-			tracing::debug!("Received GET request for {}.", pace_probe::PATH);
-			let peer = request.extensions().get::<PeerAddress>().map(|peer| peer.0.ip());
-			return Ok(self
-				.pace_probe(
-					request.uri().query(),
-					local_address.map(|local| local.ip()),
-					peer,
-					&peer_cert_fingerprint,
+		let device = &peer_cert_fingerprint;
+		let peer = request.extensions().get::<PeerAddress>().map(|peer| peer.0.ip());
+		let local_ip = local_address.map(|local| local.ip());
+		let params: HashMap<String, String> = request
+			.uri()
+			.query()
+			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
+			.unwrap_or_default();
+
+		let response = match route {
+			Route::BandwidthProbe => return Ok(self.bandwidth_probe(&params)),
+			Route::PyroWaveProbe => return Ok(probe_response(bandwidth_probe::Probe::pyrowave())),
+			Route::PaceProbe => return Ok(self.pace_probe(&params, local_ip, peer).await),
+			Route::Files => return Ok(self.serve_files(request, device).await),
+			Route::ServerInfo => self.server_info(local_address, mac_address, https, device).await,
+			Route::AppList => self.app_list().await,
+			Route::AppAsset => self.app_asset(params),
+			Route::Pair => {
+				handle_pair_request(
+					request,
+					params,
+					local_address,
+					&self.server_certs,
+					&self.client_manager,
+					self.webserver_config.port,
+					&self.shutdown,
 				)
-				.await);
+				.await
+			},
+			Route::PakeStart => {
+				pake::start(
+					request,
+					device,
+					local_address,
+					self.webserver_config.port,
+					&self.client_manager,
+					&self.shutdown,
+				)
+				.await
+			},
+			Route::PakeFinish => pake::finish(request, device, &self.client_manager).await,
+			Route::Pin => self.pin(params),
+			Route::SubmitPin => self.submit_pin(request).await,
+			Route::Unpair => self.unpair(params).await,
+			Route::Launch => self.launch(params, local_address, peer_cert_fingerprint).await,
+			Route::Resume => self.resume(params, local_address, peer_cert_fingerprint).await,
+			Route::Cancel => self.quit(&params, device).await,
+			Route::HardwareMetrics => self.hardware_metrics().await,
+			Route::Bitrate => self.bitrate(params, device.as_deref()).await,
+			Route::Clipboard => self.clipboard(request).await,
+			Route::NetworkPath => native::json_response(StatusCode::OK, &network_path::answer(peer).await),
+			Route::Wake => native::json_response(StatusCode::OK, &wake::status(local_ip)),
+			Route::SleepOffer => self.power_offer(device).await,
+			Route::Sleep => self.sleep(request, device).await,
+			Route::SleepMethod => self.power_reply(crate::power::Reply {
+				status: 405,
+				message: "Sleep takes a POST.".to_string(),
+				..Default::default()
+			}),
+			Route::Native => self.native_api(request, device).await,
+		};
+		Ok(whole(response))
+	}
+
+	/// The answer to a device that may not use a route, or `None` when it may.
+	fn refusal(&self, route: Route, access: Access, device: &Option<String>) -> Option<Response<Full<Bytes>>> {
+		match access {
+			Access::Anyone | Access::Power => None,
+			Access::Pairing if self.pairing_enabled() => None,
+			Access::Pairing => {
+				tracing::warn!("Pairing is disabled in configuration.");
+				Some(match route {
+					Route::PakeStart | Route::PakeFinish => {
+						text_response(StatusCode::FORBIDDEN, "Pairing is disabled.")
+					},
+					_ => bad_request("Pairing is disabled.".to_string()),
+				})
+			},
+			Access::Paired => self.verify_paired_client(device),
+			Access::Permitted(mask) => self
+				.verify_paired_client(device)
+				.or_else(|| self.verify_permission(device, mask)),
+			Access::Native => {
+				let paired =
+					(device.as_deref()).filter(|device| self.client_manager.is_cert_paired(device).unwrap_or(false));
+				match paired {
+					Some(device) => {
+						self.client_manager.record_seen(device);
+						None
+					},
+					None => Some(
+						native::Refusal::new(StatusCode::FORBIDDEN, "not_paired", "This device is not paired.")
+							.response(),
+					),
+				}
+			},
 		}
-		// File transfer streams files both ways, and a clip's download its file.
-		if https
-			&& let Some(route) = request.uri().path().strip_prefix(native::PREFIX)
-			&& (route == files::LIST_PATH
-				|| route == files::CONTENT_PATH
-				|| route == folders::PATH
-				|| route.starts_with("folders/")
-				|| (request.method() == Method::GET && clip_content(route).is_some()))
-		{
-			let route = route.to_string();
-			tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
-			let Some(fingerprint) = peer_cert_fingerprint
-				.as_deref()
-				.filter(|fingerprint| self.client_manager.is_cert_paired(fingerprint).unwrap_or(false))
-			else {
-				let refusal = native::Refusal::new(StatusCode::FORBIDDEN, "not_paired", "This device is not paired.");
-				return Ok(refusal.response().map(http_body_util::Either::Left));
-			};
-			self.client_manager.record_seen(fingerprint);
-			let permissions = self.client_manager.permissions(fingerprint).unwrap_or(Permissions(0));
-			let response = if let Some(id) = clip_content(&route) {
-				let range = request
-					.headers()
-					.get(header::RANGE)
-					.and_then(|range| range.to_str().ok());
-				self.native_dvr_download(id, range, permissions)
-					.await
-					.unwrap_or_else(|refusal| files::whole(refusal.response()))
-			} else if route.starts_with(folders::PATH) {
-				let name = self.device_name(fingerprint);
-				folders::serve(&self.files, request, &route, fingerprint, &name, permissions).await
-			} else {
-				files::serve(&self.files, request, &route, fingerprint, permissions).await
-			};
-			return Ok(response.map(|body| match body {
-				http_body_util::Either::Left(whole) => http_body_util::Either::Left(whole),
-				http_body_util::Either::Right(file) => {
-					http_body_util::Either::Right(http_body_util::Either::Right(file))
-				},
-			}));
-		}
-		let response = self
-			.serve_whole(request, local_address, mac_address, https, peer_cert_fingerprint)
-			.await;
-		response.map(|response| response.map(http_body_util::Either::Left))
+	}
+
+	/// File transfer, which streams files both ways, and a clip's download.
+	async fn serve_files(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		device: &Option<String>,
+	) -> Response<ServedBody> {
+		let route = request
+			.uri()
+			.path()
+			.strip_prefix(native::PREFIX)
+			.unwrap_or_default()
+			.to_string();
+		let device = device.as_deref().unwrap_or_default();
+		let permissions = self.client_manager.permissions(device).unwrap_or(Permissions(0));
+		let response = if let Some(id) = clip_content(&route) {
+			let range = request
+				.headers()
+				.get(header::RANGE)
+				.and_then(|range| range.to_str().ok());
+			self.native_dvr_download(id, range, permissions)
+				.await
+				.unwrap_or_else(|refusal| files::whole(refusal.response()))
+		} else if route.starts_with(folders::PATH) {
+			let name = self.device_name(device);
+			folders::serve(&self.files, request, &route, device, &name, permissions).await
+		} else {
+			files::serve(&self.files, request, &route, device, permissions).await
+		};
+		response.map(|body| match body {
+			http_body_util::Either::Left(whole) => http_body_util::Either::Left(whole),
+			http_body_util::Either::Right(file) => http_body_util::Either::Right(http_body_util::Either::Right(file)),
+		})
 	}
 
 	/// `GET /bandwidth-probe`, for a paired device that may view or launch.
-	fn bandwidth_probe(&self, query: Option<&str>, peer_cert_fingerprint: &Option<String>) -> Response<ServedBody> {
-		if let Some(refusal) = self.may_probe(peer_cert_fingerprint) {
-			return refusal;
-		}
-		let params: HashMap<String, String> = query
-			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
-			.unwrap_or_default();
+	fn bandwidth_probe(&self, params: &HashMap<String, String>) -> Response<ServedBody> {
 		let Some(bytes) = bandwidth_probe::requested(params.get("bytes").map(String::as_str)) else {
 			return bad_request("The bytes must be a number.".to_string()).map(http_body_util::Either::Left);
 		};
 		probe_response(bandwidth_probe::Probe::new(bytes))
 	}
 
-	/// The refusal of a network test for a device that may not view or launch.
-	fn may_probe(&self, peer_cert_fingerprint: &Option<String>) -> Option<Response<ServedBody>> {
-		self.verify_paired_client(peer_cert_fingerprint)
-			.or_else(|| self.verify_permission(peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH))
-			.map(|response| response.map(http_body_util::Either::Left))
-	}
-
 	/// `GET /pyrowave-udp-probe`, while no game streams.
 	async fn pace_probe(
 		&self,
-		query: Option<&str>,
+		params: &HashMap<String, String>,
 		local: Option<IpAddr>,
 		peer: Option<IpAddr>,
-		peer_cert_fingerprint: &Option<String>,
 	) -> Response<ServedBody> {
-		if let Some(refusal) = self.may_probe(peer_cert_fingerprint) {
-			return refusal;
-		}
 		let whole = |response: Response<Full<Bytes>>| response.map(http_body_util::Either::Left);
-		let params: HashMap<String, String> = query
-			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
-			.unwrap_or_default();
-		let Some(request) = pace_probe::Request::parse(&params) else {
+		let Some(request) = pace_probe::Request::parse(params) else {
 			return whole(bad_request(
 				"The network test's settings are outside its limits.".to_string(),
 			));
@@ -618,251 +677,42 @@ impl Webserver {
 		response
 	}
 
-	async fn serve_whole(
-		&self,
-		request: Request<hyper::body::Incoming>,
-		local_address: Option<SocketAddr>,
-		mac_address: Option<String>,
-		https: bool,
-		peer_cert_fingerprint: Option<String>,
-	) -> Result<Response<Full<Bytes>>, Infallible> {
-		let params = request
-			.uri()
-			.query()
-			.map(|v| url::form_urlencoded::parse(v.as_bytes()).into_owned().collect())
+	async fn hardware_metrics(&self) -> Response<Full<Bytes>> {
+		let sampler = self.hardware_metrics.clone();
+		let sample = tokio::task::spawn_blocking(move || sampler.sample())
+			.await
 			.unwrap_or_default();
+		let mut response = Response::new(Full::new(Bytes::from(sample.to_string())));
+		response
+			.headers_mut()
+			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+		response
+	}
 
-		tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
-
-		let response = if https {
-			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => {
-					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
-						.await
-				},
-				(&Method::GET, "/applist") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LIST) {
-						return Ok(resp);
-					}
-					self.app_list().await
-				},
-				(&Method::GET, "/appasset") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LIST) {
-						return Ok(resp);
-					}
-					self.app_asset(params)
-				},
-				(&Method::GET, "/pair") => {
-					if !self.pairing_enabled() {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					handle_pair_request(
-						request,
-						params,
-						local_address,
-						&self.server_certs,
-						&self.client_manager,
-						self.webserver_config.port,
-						&self.shutdown,
-					)
-					.await
-				},
-				(&Method::POST, crate::pake::START_PATH) => {
-					if !self.pairing_enabled() {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(text_response(StatusCode::FORBIDDEN, "Pairing is disabled."));
-					}
-					pake::start(
-						request,
-						&peer_cert_fingerprint,
-						local_address,
-						self.webserver_config.port,
-						&self.client_manager,
-						&self.shutdown,
-					)
-					.await
-				},
-				(&Method::POST, crate::pake::FINISH_PATH) => {
-					if !self.pairing_enabled() {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(text_response(StatusCode::FORBIDDEN, "Pairing is disabled."));
-					}
-					pake::finish(request, &peer_cert_fingerprint, &self.client_manager).await
-				},
-				(&Method::GET, network_path::PATH) => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					let peer = request.extensions().get::<PeerAddress>().map(|peer| peer.0.ip());
-					native::json_response(StatusCode::OK, &network_path::answer(peer).await)
-				},
-				(&Method::GET, path) if path.strip_prefix(native::PREFIX) == Some("wake") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					let local = local_address.map(|address| address.ip());
-					native::json_response(StatusCode::OK, &wake::status(local))
-				},
-				(_, path) if path.starts_with(native::PREFIX) => self.native_api(request, &peer_cert_fingerprint).await,
-				(&Method::GET, crate::power::CAPABILITIES_PATH) => self.power_offer(&peer_cert_fingerprint).await,
-				(&Method::POST, crate::power::SLEEP_PATH) => self.sleep(request, &peer_cert_fingerprint).await,
-				(_, crate::power::SLEEP_PATH) => self.power_reply(crate::power::Reply {
-					status: 405,
-					message: "Sleep takes a POST.".to_string(),
-					..Default::default()
-				}),
-				(&Method::GET, "/unpair") => self.unpair(params).await,
-				(&Method::GET, "/launch") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
-						return Ok(resp);
-					}
-					self.launch(params, local_address, peer_cert_fingerprint).await
-				},
-				(&Method::GET, "/resume") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) =
-						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
-					{
-						return Ok(resp);
-					}
-					self.resume(params, local_address, peer_cert_fingerprint).await
-				},
-				(&Method::GET, "/api/hardware-metrics") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) =
-						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
-					{
-						return Ok(resp);
-					}
-					let sampler = self.hardware_metrics.clone();
-					let sample = tokio::task::spawn_blocking(move || sampler.sample())
-						.await
-						.unwrap_or_default();
-					let mut response = Response::new(Full::new(Bytes::from(sample.to_string())));
-					response.headers_mut().insert(
-						hyper::header::CONTENT_TYPE,
-						HeaderValue::from_static("application/json"),
-					);
-					response
-				},
-				(&Method::GET, "/bitrate") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) =
-						self.verify_permission(&peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH)
-					{
-						return Ok(resp);
-					}
-					self.bitrate(params, peer_cert_fingerprint.as_deref()).await
-				},
-				(_, "/actions/clipboard") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					let needed = if request.method() == Method::POST {
-						Permissions::CLIPBOARD_SET
-					} else {
-						Permissions::CLIPBOARD_READ
-					};
-					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, needed) {
-						return Ok(resp);
-					}
-					self.clipboard(request).await
-				},
-				(&Method::GET, "/cancel") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					if let Some(resp) = self.verify_permission(&peer_cert_fingerprint, Permissions::LAUNCH) {
-						return Ok(resp);
-					}
-					// A second screen's quit ends the second screen alone.
-					if params
-						.get(crate::extensions::SECOND_SCREEN)
-						.is_some_and(|value| value == "1")
-					{
-						let closed = match peer_cert_fingerprint.as_deref() {
-							Some(fingerprint) => self.session_manager.leave_second_screen(fingerprint).await,
-							None => false,
-						};
-						if !closed {
-							tracing::debug!("A second screen that already ended asks to quit.");
-						}
-						return Ok(cancelled());
-					}
-					// As in Rubylight, only the device that started the game quits it: a guest's
-					// quit ends its own streams, and Nightjar tells it that another device started
-					// the game.
-					if let Some(fingerprint) = peer_cert_fingerprint.as_deref()
-						&& self.session_manager.leave_as_guest(fingerprint).await
-					{
-						return Ok(cancelled());
-					}
-					self.cancel().await
-				},
-				(method, uri) => {
-					tracing::warn!("Unhandled {method} request with URI '{uri}'");
-					not_found()
-				},
+	/// A device's `/cancel`.
+	async fn quit(&self, params: &HashMap<String, String>, device: &Option<String>) -> Response<Full<Bytes>> {
+		// A second screen's quit ends the second screen alone.
+		if params
+			.get(crate::extensions::SECOND_SCREEN)
+			.is_some_and(|value| value == "1")
+		{
+			let closed = match device {
+				Some(device) => self.session_manager.leave_second_screen(device).await,
+				None => false,
+			};
+			if !closed {
+				tracing::debug!("A second screen that already ended asks to quit.");
 			}
-		} else {
-			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => {
-					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
-						.await
-				},
-				(&Method::GET, "/pair") => {
-					if !self.pairing_enabled() {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					handle_pair_request(
-						request,
-						params,
-						local_address,
-						&self.server_certs,
-						&self.client_manager,
-						self.webserver_config.port,
-						&self.shutdown,
-					)
-					.await
-				},
-				(&Method::GET, "/pin") => {
-					if !self.pairing_enabled() {
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					self.pin(params)
-				},
-				(&Method::POST, "/submit-pin") => {
-					if !self.pairing_enabled() {
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					self.submit_pin(request).await
-				},
-				(&Method::GET, "/unpair") => self.unpair(params).await,
-				(method, uri) => {
-					tracing::warn!("Unhandled {method} request with URI '{uri}'");
-					not_found()
-				},
-			}
-		};
-
-		Ok(response)
+			return cancelled();
+		}
+		// As in Rubylight, only the device that started the game quits it: a guest's quit ends its
+		// own streams, and Nightjar tells it that another device started the game.
+		if let Some(device) = device
+			&& self.session_manager.leave_as_guest(device).await
+		{
+			return cancelled();
+		}
+		self.cancel().await
 	}
 
 	async fn app_list(&self) -> Response<Full<Bytes>> {
@@ -1751,9 +1601,11 @@ impl Webserver {
 	}
 
 	fn verify_permission(&self, peer_cert_fingerprint: &Option<String>, mask: u32) -> Option<Response<Full<Bytes>>> {
+		// Without a record of its permissions, a device has none.
 		let permissions = peer_cert_fingerprint
 			.as_deref()
-			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))?;
+			.and_then(|fingerprint| self.client_manager.permissions(fingerprint))
+			.unwrap_or(Permissions(0));
 		if permissions.allows(mask) {
 			return None;
 		}

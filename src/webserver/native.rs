@@ -467,13 +467,8 @@ impl Webserver {
 		request: Request<hyper::body::Incoming>,
 		peer_cert_fingerprint: &Option<String>,
 	) -> Response<Full<Bytes>> {
-		let Some(fingerprint) = peer_cert_fingerprint
-			.as_deref()
-			.filter(|fingerprint| self.client_manager.is_cert_paired(fingerprint).unwrap_or(false))
-		else {
-			return Refusal::new(StatusCode::FORBIDDEN, "not_paired", "This device is not paired.").response();
-		};
-		self.client_manager.record_seen(fingerprint);
+		// The route's access lets only paired devices in.
+		let fingerprint = peer_cert_fingerprint.as_deref().unwrap_or_default();
 		let permissions = self.client_manager.permissions(fingerprint).unwrap_or(Permissions(0));
 		let route = request
 			.uri()
