@@ -19,6 +19,10 @@ pub struct DeviceRecord {
 
 	/// What the device may do. A device paired before permissions existed may do everything.
 	pub permissions: crate::clients::Permissions,
+
+	/// The sandbox profile that Steam uses for this device, with a Steam account of its own.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub steam_profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

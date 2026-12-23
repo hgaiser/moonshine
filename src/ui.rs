@@ -799,6 +799,16 @@ impl UiBackend {
 					.push(format!("{} scanner", scanner_name(scanner)));
 			}
 		}
+		for device in self.client_manager.paired_devices().unwrap_or_default() {
+			if let Some(name) = device.steam_profile {
+				let device = if device.name.is_empty() {
+					default_device_name(&device.fingerprint)
+				} else {
+					device.name
+				};
+				used_by.entry(name).or_default().push(format!("Steam on {device}"));
+			}
+		}
 		let on_disk: BTreeMap<String, PathBuf> = profiles::list().into_iter().map(|p| (p.name, p.path)).collect();
 		let running = self
 			.session_manager
@@ -864,9 +874,14 @@ impl UiBackend {
 			|| config
 				.application_scanners
 				.iter()
-				.any(|scanner| scanner.profile() == Some(name));
+				.any(|scanner| scanner.profile() == Some(name))
+			|| self.client_manager.paired_devices().is_ok_and(|devices| {
+				devices
+					.iter()
+					.any(|device| device.steam_profile.as_deref() == Some(name))
+			});
 		Ok(if used {
-			format!("Deleted the profile \"{name}\". Its applications start with a new, empty profile.")
+			format!("Deleted the profile \"{name}\". What uses it starts with a new, empty profile.")
 		} else {
 			format!("Deleted the profile \"{name}\".")
 		})
@@ -1588,6 +1603,7 @@ impl Backend for UiBackend {
 				paired_at: device.paired_at.map(unix),
 				last_seen: device.last_seen.map(unix),
 				permissions: device.permissions.0,
+				steam_profile: device.steam_profile.unwrap_or_default(),
 				fingerprint: device.fingerprint,
 			})
 			.collect();
@@ -1744,6 +1760,17 @@ impl Backend for UiBackend {
 				),
 				Ok(false) => Err("This device is no longer paired.".to_string()),
 				Err(()) => Err("Failed to save the permissions. Check the logs.".to_string()),
+			},
+			Action::SetSteamProfile { fingerprint, profile } => {
+				let profile = Some(profile.trim().to_string()).filter(|name| !name.is_empty());
+				if let Some(name) = &profile {
+					profiles::validate_name(name)?;
+				}
+				match self.client_manager.set_steam_profile(&fingerprint, profile) {
+					Ok(true) => Ok("Saved. The next start of Steam from this device uses it.".to_string()),
+					Ok(false) => Err("This device is no longer paired.".to_string()),
+					Err(()) => Err("Failed to save the profile. Check the logs.".to_string()),
+				}
 			},
 			Action::UnpairDevice { fingerprint } => {
 				let streaming = self

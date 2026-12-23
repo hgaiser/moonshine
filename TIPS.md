@@ -209,11 +209,14 @@ The other scanners also have a `profile`, for example for a Heroic with another 
 
 The control panel shows the profiles on the Applications page, with their size. You can delete a profile there. That deletes its folder, with its login, its settings, its games, and saved games that are not in the cloud.
 
+To give each device its own account, set the profile on the device instead: on the Clients page of the control panel, open **Settings** of the device, and type a name under **Steam profile**. When this device starts Steam or a Steam game, Steam runs in that profile. An application with a `profile` keeps its own.
+
 #### Details
 
 A profile is a home folder of its own: `~/.local/share/moonshine/profiles/<name>`. The sandbox mounts it over your home folder, with its own `/tmp` and `/dev/shm`. So the profile's Steam and the desktop's Steam do not see each other, and person A can stream with their own account while person B uses Steam on the desktop.
 
 - A profile has its own Steam library. Each profile downloads its games again.
+- A game keeps the account it started with. When a device with another profile continues the game, Nightjar says so.
 - Steam lets one account play one game at a time. Two clients at the same time need two accounts.
 
 ## Games

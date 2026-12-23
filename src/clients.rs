@@ -214,6 +214,9 @@ pub struct PairedDevice {
 
 	/// What the device may do.
 	pub permissions: Permissions,
+
+	/// The sandbox profile that Steam uses for this device.
+	pub steam_profile: Option<String>,
 }
 
 /// How long a pairing request waits for its PIN before it is no longer listed.
@@ -355,6 +358,7 @@ impl ClientManager {
 				paired_at: from_unix_secs(record.paired_at),
 				last_seen: from_unix_secs(record.last_seen),
 				permissions: record.permissions,
+				steam_profile: record.steam_profile,
 			})
 			.collect())
 	}
@@ -371,6 +375,20 @@ impl ClientManager {
 		let permissions = permissions.known();
 		self.state
 			.update_device(fingerprint, |record| record.permissions = permissions, |_, _| true)
+	}
+
+	/// Set the sandbox profile that Steam uses for a paired device. Returns whether the device is
+	/// paired.
+	pub fn set_steam_profile(&self, fingerprint: &str, profile: Option<String>) -> Result<bool, ()> {
+		self.state
+			.update_device(fingerprint, |record| record.steam_profile = profile, |_, _| true)
+	}
+
+	/// The sandbox profile that Steam uses for a paired device, if it has one of its own.
+	pub fn steam_profile(&self, fingerprint: &str) -> Option<String> {
+		let devices = self.state.paired_devices().ok()?;
+		let (_, record) = devices.into_iter().find(|(paired, _)| paired == fingerprint)?;
+		record.steam_profile
 	}
 
 	/// What a paired device may do, or `None` when it is not paired.

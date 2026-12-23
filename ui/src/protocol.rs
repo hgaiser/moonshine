@@ -144,6 +144,8 @@ pub struct DeviceInfo {
 	pub streaming: bool,
 	/// What the device may do: Apollo's permission bits, which Nightjar reads too.
 	pub permissions: u32,
+	/// The profile that Steam uses for this device; empty for the application's own.
+	pub steam_profile: String,
 }
 
 /// An application that a client can stream.
@@ -310,6 +312,11 @@ pub enum Action {
 	SetPermissions {
 		fingerprint: String,
 		permissions: u32,
+	},
+	/// Set the profile that Steam uses for a paired device; empty for the application's own.
+	SetSteamProfile {
+		fingerprint: String,
+		profile: String,
 	},
 	SaveApplication {
 		index: Option<usize>,

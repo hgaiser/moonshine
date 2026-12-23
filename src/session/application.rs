@@ -182,6 +182,13 @@ impl ApplicationConfig {
 		(hasher.finish() as i32) & i32::MAX
 	}
 
+	/// Whether the application is Steam, or a game that Steam starts.
+	pub fn runs_steam(&self) -> bool {
+		let steam = |part: &String| part.starts_with("steam://");
+		let program = self.command.first().and_then(|program| Path::new(program).file_name());
+		program.is_some_and(|name| name == "steam") || self.command.iter().any(steam)
+	}
+
 	/// A UUID that stays with the title, as Apollo and Rubylight give their apps: the first 16
 	/// bytes of the SHA-256 of the title, as a version 8 (custom) UUID.
 	pub fn uuid(&self) -> String {
@@ -434,6 +441,27 @@ fn resolve_working_directory(directory: &Path) -> Result<String, ()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn knows_steam_and_its_games() {
+		let runs_steam = |command: &[&str]| {
+			let command = command.iter().map(|part| part.to_string()).collect();
+			ApplicationConfig {
+				command,
+				..Default::default()
+			}
+			.runs_steam()
+		};
+		assert!(runs_steam(&["/usr/bin/steam", "-bigpicture"]));
+		assert!(runs_steam(&[
+			"flatpak",
+			"run",
+			"com.valvesoftware.Steam",
+			"steam://rungameid/70"
+		]));
+		assert!(!runs_steam(&["/usr/bin/steamlink"]));
+		assert!(!runs_steam(&[]));
+	}
+
 	#[test]
 	fn stream_limits() {
 		let parsed: super::ApplicationConfig = toml::from_str(

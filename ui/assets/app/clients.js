@@ -27,6 +27,8 @@ const PERMISSIONS = [
 
 function permissionsPanel(c) {
   return `<div class="confirm permissions" data-permissions>
+    <form class="inline-edit" data-steam><label>Steam profile <input class="mono" value="${esc(c.steam_profile)}" placeholder="the application's own" list="steam-profiles"></label><button class="btn sm">Save</button></form>
+    <datalist id="steam-profiles">${(snap.profiles || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist>
     ${PERMISSIONS.map(([label, bit]) => `<label class="switch"><input type="checkbox" data-bit="${bit}" ${(c.permissions & bit) ? "checked" : ""}><span>${esc(label)}</span></label>`).join("")}
   </div>`;
 }
@@ -99,7 +101,7 @@ export function renderClients() {
           : `<div class="row-title">${esc(c.name)}${c.streaming ? '<span class="pill ok">Streaming</span>' : ""}</div>`}
         <div class="row-sub">Paired ${rel(c.paired_at)} · Last seen ${rel(c.last_seen)} · <span class="mono">${esc(c.fingerprint.slice(0, 8))}</span></div>
       </div>
-      <div class="row-actions">${editing.has(c.fingerprint) ? "" : `<button class="btn sm" data-edit>Rename</button><button class="btn sm" data-perms aria-expanded="${showingPermissions.has(c.fingerprint)}">Permissions</button><button class="btn sm danger" data-unpair>Unpair</button>`}</div>
+      <div class="row-actions">${editing.has(c.fingerprint) ? "" : `<button class="btn sm" data-edit>Rename</button><button class="btn sm" data-perms aria-expanded="${showingPermissions.has(c.fingerprint)}">Settings</button><button class="btn sm danger" data-unpair>Unpair</button>`}</div>
       ${showingPermissions.has(c.fingerprint) ? permissionsPanel(c) : ""}
       ${confirming.has(c.fingerprint) ? `<div class="confirm"><span>Unpair ${esc(c.name)}? It must pair again with a new PIN to stream.${c.streaming ? " Its stream stops." : ""}</span><button class="btn sm" data-keep>Keep</button><button class="btn sm danger solid" data-yes>Unpair</button></div>` : ""}
     </div>`).join("") : `<p class="empty-note">No devices are paired yet.</p>`;
@@ -114,6 +116,11 @@ export function renderClients() {
       const r = await act("set_permissions", { fingerprint: fp, permissions: mask });
       if (r.ok) prev.devices = null; else box.checked = !box.checked;
     });
+    if (b("[data-steam]")) b("[data-steam]").onsubmit = async e => {
+      e.preventDefault();
+      const r = await act("set_steam_profile", { fingerprint: fp, profile: $("input", e.target).value });
+      if (r.ok) prev.devices = null;
+    };
     if (b("[data-unpair]")) b("[data-unpair]").onclick = () => { confirming.add(fp); renderClients(); };
     if (b("[data-keep]")) b("[data-keep]").onclick = () => { confirming.delete(fp); renderClients(); };
     if (b("[data-yes]")) b("[data-yes]").onclick = async () => { confirming.delete(fp); await act("unpair_device", { fingerprint: fp }); };

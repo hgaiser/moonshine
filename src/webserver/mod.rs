@@ -1460,6 +1460,14 @@ impl Webserver {
 			}
 		}
 
+		let mut application = application;
+		if application.profile.is_none()
+			&& let Some(profile) = self.steam_profile(&application, &peer_cert_fingerprint)
+		{
+			tracing::info!("Steam uses the profile {profile}, which the settings give this device.");
+			application.profile = Some(profile);
+		}
+
 		let initialize_result = self
 			.session_manager
 			.initialize_session(SessionContext {
@@ -1645,7 +1653,7 @@ impl Webserver {
 			second_screen,
 		};
 		match self.join(&peer_cert_fingerprint, &keys, choices).await {
-			Join::Joins => return resume_response(local_address, self.rtsp_port, launched),
+			Join::Joins => return resume_response(local_address, self.rtsp_port, launched, None),
 			// A second screen needs the device's own stream; it never takes the game over.
 			Join::NotAGuest if second_screen => {
 				return xml_error(409, "Start the stream on the first screen before the second screen.");
@@ -1674,10 +1682,28 @@ impl Webserver {
 		}
 		let permissions = self.device_permissions(&peer_cert_fingerprint);
 		self.session_manager
-			.set_session_client(peer_cert_fingerprint, permissions)
+			.set_session_client(peer_cert_fingerprint.clone(), permissions)
 			.await;
 
-		resume_response(local_address, self.rtsp_port, launched)
+		let kept = self.session_manager.status().await.and_then(|status| {
+			let application = &status.context.application;
+			// A profile of the application's own comes first, at a launch too.
+			let own = (self.application_manager.find(status.context.application_id))
+				.is_some_and(|application| application.profile.is_some());
+			let chosen = (self.steam_profile(application, &peer_cert_fingerprint)).filter(|_| !own)?;
+			(application.profile.as_ref() != Some(&chosen)).then_some(STEAM_ACCOUNT_KEPT)
+		});
+		resume_response(local_address, self.rtsp_port, launched, kept)
+	}
+
+	/// The sandbox profile that the settings give a device for Steam, when `application` runs it.
+	fn steam_profile(
+		&self,
+		application: &crate::session::application::ApplicationConfig,
+		device: &Option<String>,
+	) -> Option<String> {
+		let device = device.as_deref().filter(|_| application.runs_steam())?;
+		self.client_manager.steam_profile(device)
 	}
 
 	async fn cancel(&self) -> Response<Full<Bytes>> {
@@ -1958,7 +1984,19 @@ fn probe_response(probe: bandwidth_probe::Probe) -> Response<ServedBody> {
 
 /// The answer to a `/resume`: where the client's RTSP handshake goes.
 /// The answer of a resume, or with `launched` of a launch that joined the running game.
-fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16, launched: bool) -> Response<Full<Bytes>> {
+/// The code and the text of a launch warning: the running game keeps its Steam account.
+const STEAM_ACCOUNT_KEPT: (&str, &str) = (
+	"steam_account_kept",
+	"This game runs with the Steam account it started with, not with the one for this device.",
+);
+
+/// `warning`: what the client shows once the stream runs, as a code and a text.
+fn resume_response(
+	local_address: Option<SocketAddr>,
+	rtsp_port: u16,
+	launched: bool,
+	warning: Option<(&str, &str)>,
+) -> Response<Full<Bytes>> {
 	let mut response = "<root status_code=\"200\">".to_string();
 	if launched {
 		response += "<gamesession>1</gamesession>";
@@ -1972,6 +2010,10 @@ fn resume_response(local_address: Option<SocketAddr>, rtsp_port: u16, launched: 
 	}
 	if !launched {
 		response += "<resume>1</resume>";
+	}
+	if let Some((code, message)) = warning {
+		response += &format!("<clientWarning>{code}</clientWarning>");
+		response += &format!("<clientWarningMessage>{message}</clientWarningMessage>");
 	}
 	response += "</root>";
 
