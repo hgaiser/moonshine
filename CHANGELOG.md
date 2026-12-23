@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Let Wine and Proton open a gamepad that connects while a game runs: its device is ready when its name appears in the sandbox, @porkloin (#329)
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
 - Pass gamepads into nested containers, such as Steam's runtime, on kernels built without `CONFIG_PROC_CHILDREN`, such as Unraid's, @Gunnm92 (#325)
