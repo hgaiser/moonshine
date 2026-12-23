@@ -12,6 +12,12 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 
+use mp4_atom::{
+	Atom, Audio, Av01, Av1c, Avc3, Avcc, Co64, Dinf, Dops, Dref, Edts, Elst, ElstEntry, Encode, Ftyp, Hdlr, Hev1,
+	HvcCArray, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, OpusChannelMapping, Smhd, Stbl, Stsc, StscEntry, Stsd, Stss,
+	Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Url, Visual, Vmhd,
+};
+
 /// The journal's first bytes.
 const JOURNAL_MAGIC: &[u8; 8] = b"MSDVRJ1\0";
 /// A journal record: the kind, the size, the duration and the delay.
@@ -23,6 +29,44 @@ pub enum Codec {
 	H264,
 	Hevc,
 	Av1,
+}
+
+/// The codec's configuration record, from the first keyframe.
+#[derive(Clone)]
+enum Config {
+	H264(Avcc),
+	Hevc(Hvcc),
+	Av1(Av1c),
+}
+
+impl Config {
+	fn new(codec: Codec, keyframe: &[u8]) -> Option<Self> {
+		match codec {
+			Codec::H264 => avc_config(keyframe).map(Self::H264),
+			Codec::Hevc => hevc_config(keyframe).map(Self::Hevc),
+			Codec::Av1 => av1_config(keyframe).map(Self::Av1),
+		}
+	}
+
+	/// The codec's number in the journal, and the record's bytes.
+	fn encode(&self) -> mp4_atom::Result<(u8, Vec<u8>)> {
+		let mut out = Vec::new();
+		let codec = match self {
+			Self::H264(config) => config.encode_body(&mut out).map(|()| 0),
+			Self::Hevc(config) => config.encode_body(&mut out).map(|()| 1),
+			Self::Av1(config) => config.encode_body(&mut out).map(|()| 2),
+		}?;
+		Ok((codec, out))
+	}
+
+	fn decode(codec: u8, mut record: &[u8]) -> Option<Self> {
+		match codec {
+			0 => Avcc::decode_body(&mut record).ok().map(Self::H264),
+			1 => Hvcc::decode_body(&mut record).ok().map(Self::Hevc),
+			2 => Av1c::decode_body(&mut record).ok().map(Self::Av1),
+			_ => None,
+		}
+	}
 }
 
 /// The video track's time scale (ticks a second), as RTP's.
@@ -54,6 +98,42 @@ impl Track {
 	fn duration(&self) -> u64 {
 		self.durations.iter().map(|&duration| u64::from(duration)).sum()
 	}
+
+	/// The index of the samples, each a chunk of its own.
+	fn stbl(&self, sample_entry: mp4_atom::Codec) -> Stbl {
+		let mut stts: Vec<SttsEntry> = Vec::new();
+		for &duration in &self.durations {
+			match stts.last_mut() {
+				Some(run) if run.sample_delta == duration => run.sample_count += 1,
+				_ => stts.push(SttsEntry {
+					sample_count: 1,
+					sample_delta: duration,
+				}),
+			}
+		}
+		Stbl {
+			stsd: Stsd {
+				codecs: vec![sample_entry],
+			},
+			stts: Stts { entries: stts },
+			stsc: Stsc {
+				entries: vec![StscEntry {
+					first_chunk: 1,
+					samples_per_chunk: 1,
+					sample_description_index: 1,
+				}],
+			},
+			stsz: Stsz {
+				samples: StszSamples::Different {
+					sizes: self.sizes.clone(),
+				},
+			},
+			co64: Some(Co64 {
+				entries: self.offsets.clone(),
+			}),
+			..Default::default()
+		}
+	}
 }
 
 /// An MP4 file being written.
@@ -62,11 +142,9 @@ pub struct Writer<W: Write + Seek> {
 	/// Where `mdat`'s 64-bit size goes.
 	mdat_start: u64,
 	position: u64,
-	codec: Codec,
+	config: Config,
 	width: u32,
 	height: u32,
-	/// The codec's configuration record, from the first keyframe.
-	config: Vec<u8>,
 	video: Track,
 	audio: Option<(OpusLayout, Track)>,
 	/// The journal's records not taken yet, when the writer keeps one.
@@ -83,24 +161,20 @@ impl<W: Write + Seek> Writer<W> {
 		keyframe: &[u8],
 		audio: Option<OpusLayout>,
 	) -> io::Result<Self> {
-		let config = match codec {
-			Codec::H264 => avc_config(keyframe),
-			Codec::Hevc => hevc_config(keyframe),
-			Codec::Av1 => av1_config(keyframe),
-		}
-		.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "The keyframe has no codec configuration."))?;
+		let config = Config::new(codec, keyframe).ok_or_else(|| invalid("The keyframe has no codec configuration."))?;
 		let brand = match codec {
 			Codec::H264 => b"avc1",
 			Codec::Hevc => b"hvc1",
 			Codec::Av1 => b"av01",
 		};
 		let mut ftyp = Vec::new();
-		ftyp.extend_from_slice(b"isom");
-		ftyp.extend_from_slice(&512u32.to_be_bytes());
-		for compatible in [b"isom", b"iso6", b"mp41", brand] {
-			ftyp.extend_from_slice(compatible);
+		Ftyp {
+			major_brand: b"isom".into(),
+			minor_version: 512,
+			compatible_brands: [b"isom", b"iso6", b"mp41", brand].map(Into::into).to_vec(),
 		}
-		let ftyp = boxed(b"ftyp", &ftyp);
+		.encode(&mut ftyp)
+		.map_err(invalid)?;
 		out.write_all(&ftyp)?;
 		// A large `mdat`: size 1, then the 64-bit size, filled in at the end.
 		out.write_all(&1u32.to_be_bytes())?;
@@ -111,10 +185,9 @@ impl<W: Write + Seek> Writer<W> {
 			out,
 			mdat_start,
 			position: mdat_start + 16,
-			codec,
+			config,
 			width,
 			height,
-			config,
 			video: Track::default(),
 			audio: audio.map(|layout| (layout, Track::default())),
 			journal: None,
@@ -122,19 +195,16 @@ impl<W: Write + Seek> Writer<W> {
 	}
 
 	/// Keep a journal from now on: its header, which the records taken later follow.
-	pub fn journal_header(&mut self) -> Vec<u8> {
+	pub fn journal_header(&mut self) -> io::Result<Vec<u8>> {
+		let (codec, config) = self.config.encode().map_err(invalid)?;
 		self.journal = Some(Vec::new());
 		let mut out = JOURNAL_MAGIC.to_vec();
-		out.push(match self.codec {
-			Codec::H264 => 0,
-			Codec::Hevc => 1,
-			Codec::Av1 => 2,
-		});
+		out.push(codec);
 		out.extend_from_slice(&self.width.to_le_bytes());
 		out.extend_from_slice(&self.height.to_le_bytes());
 		out.extend_from_slice(&self.mdat_start.to_le_bytes());
-		out.extend_from_slice(&(self.config.len() as u32).to_le_bytes());
-		out.extend_from_slice(&self.config);
+		out.extend_from_slice(&(config.len() as u32).to_le_bytes());
+		out.extend_from_slice(&config);
 		match &self.audio {
 			Some((layout, _)) => {
 				out.extend_from_slice(&[1, layout.channels, layout.streams, layout.coupled_streams]);
@@ -143,7 +213,7 @@ impl<W: Write + Seek> Writer<W> {
 			},
 			None => out.push(0),
 		}
-		out
+		Ok(out)
 	}
 
 	/// The journal's records since the last call.
@@ -167,9 +237,9 @@ impl<W: Write + Seek> Writer<W> {
 
 	/// Add a video sample (`duration` in [`VIDEO_TIMESCALE`] ticks), as the encoder wrote it.
 	pub fn video(&mut self, data: &[u8], keyframe: bool, duration: u32) -> io::Result<()> {
-		let sample = match self.codec {
-			Codec::H264 | Codec::Hevc => length_prefixed(data),
-			Codec::Av1 => without_temporal_delimiters(data),
+		let sample = match self.config {
+			Config::H264(_) | Config::Hevc(_) => length_prefixed(data),
+			Config::Av1(_) => without_temporal_delimiters(data),
 		};
 		if keyframe {
 			self.video.sync.push(self.video.sizes.len() as u32 + 1);
@@ -215,7 +285,8 @@ impl<W: Write + Seek> Writer<W> {
 	/// Write the index and finish the file: its size.
 	pub fn finish(mut self) -> io::Result<u64> {
 		let mdat_size = self.position - self.mdat_start;
-		let moov = self.moov();
+		let mut moov = Vec::new();
+		self.moov().encode(&mut moov).map_err(invalid)?;
 		self.out.write_all(&moov)?;
 		let end = self.position + moov.len() as u64;
 		self.out.seek(SeekFrom::Start(self.mdat_start + 8))?;
@@ -225,69 +296,72 @@ impl<W: Write + Seek> Writer<W> {
 		Ok(end)
 	}
 
-	fn moov(&self) -> Vec<u8> {
-		// The movie's time scale is the video's.
-		let video_duration = self.video.duration();
-		let audio_duration = self.audio.as_ref().map_or(0, |(_, track)| {
-			(track.delay + track.duration()) * u64::from(VIDEO_TIMESCALE) / u64::from(AUDIO_TIMESCALE)
-		});
-		let duration = video_duration.max(audio_duration);
-		let next_track = if self.audio.is_some() { 3 } else { 2 };
-		let mut moov = mvhd(duration, next_track);
-		moov.extend(self.video_trak());
-		if let Some((layout, track)) = &self.audio {
-			moov.extend(audio_trak(layout, track));
+	fn moov(&self) -> Moov {
+		let video = self.video_trak();
+		let audio = self.audio.as_ref().map(|(layout, track)| audio_trak(layout, track));
+		let trak: Vec<Trak> = std::iter::once(video).chain(audio).collect();
+		Moov {
+			mvhd: Mvhd {
+				// The movie's time scale is the video's.
+				timescale: VIDEO_TIMESCALE,
+				duration: trak.iter().filter_map(|trak| trak.tkhd.duration).max(),
+				rate: 1.into(),
+				volume: 1.into(),
+				next_track_id: trak.len() as u32 + 1,
+				..Default::default()
+			},
+			trak,
+			..Default::default()
 		}
-		boxed(b"moov", &moov)
 	}
 
-	fn video_trak(&self) -> Vec<u8> {
-		let entry_name = match self.codec {
-			Codec::H264 => b"avc3",
-			Codec::Hevc => b"hev1",
-			Codec::Av1 => b"av01",
+	fn video_trak(&self) -> Trak {
+		let visual = Visual {
+			data_reference_index: 1,
+			width: self.width as u16,
+			height: self.height as u16,
+			..Default::default()
 		};
-		let config_name = match self.codec {
-			Codec::H264 => b"avcC",
-			Codec::Hevc => b"hvcC",
-			Codec::Av1 => b"av1C",
+		let sample_entry = match self.config.clone() {
+			Config::H264(avcc) => Avc3 {
+				visual,
+				avcc,
+				..Default::default()
+			}
+			.into(),
+			Config::Hevc(hvcc) => Hev1 {
+				visual,
+				hvcc,
+				..Default::default()
+			}
+			.into(),
+			Config::Av1(av1c) => Av01 {
+				visual,
+				av1c,
+				..Default::default()
+			}
+			.into(),
 		};
-		let mut entry = Vec::new();
-		entry.extend_from_slice(&[0; 6]);
-		entry.extend_from_slice(&1u16.to_be_bytes()); // data reference index
-		entry.extend_from_slice(&[0; 16]);
-		entry.extend_from_slice(&(self.width as u16).to_be_bytes());
-		entry.extend_from_slice(&(self.height as u16).to_be_bytes());
-		entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 72 dpi
-		entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-		entry.extend_from_slice(&0u32.to_be_bytes());
-		entry.extend_from_slice(&1u16.to_be_bytes()); // frame count
-		entry.extend_from_slice(&[0; 32]); // compressor name
-		entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
-		entry.extend_from_slice(&(-1i16).to_be_bytes());
-		entry.extend(boxed(config_name, &self.config));
-		let stsd = sample_description(boxed(entry_name, &entry));
-		let mut stbl = stsd;
-		stbl.extend(stts(&self.video.durations));
-		stbl.extend(full_box(b"stss", 0, &table(&self.video.sync)));
-		stbl.extend(sample_tables(&self.video));
-		let mut vmhd = Vec::new();
-		vmhd.extend_from_slice(&[0; 8]);
-		let mut minf = full_box(b"vmhd", 1, &vmhd);
-		minf.extend(dinf());
-		minf.extend(boxed(b"stbl", &stbl));
-		let duration = self.video.duration();
-		trak(
-			1,
-			duration,
-			0,
-			(self.width, self.height),
-			b"vide",
-			VIDEO_TIMESCALE,
-			duration,
-			&minf,
-		)
+		let minf = Minf {
+			vmhd: Some(Vmhd::default()),
+			dinf: dinf(),
+			stbl: Stbl {
+				stss: Some(Stss {
+					entries: self.video.sync.clone(),
+				}),
+				..self.video.stbl(sample_entry)
+			},
+			..Default::default()
+		};
+		let mut trak = trak(1, b"vide", VIDEO_TIMESCALE, &self.video, minf);
+		trak.tkhd.width = (self.width as u16).into();
+		trak.tkhd.height = (self.height as u16).into();
+		trak
 	}
+}
+
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 /// Finish `file`, whose writer kept `journal` but stopped before the index: the samples the
@@ -295,23 +369,17 @@ impl<W: Write + Seek> Writer<W> {
 /// Its size and its video's length in [`VIDEO_TIMESCALE`] ticks; an error for a journal that
 /// cannot be read or names no whole video sample.
 pub fn recover(file: std::fs::File, journal: &[u8]) -> io::Result<(u64, u64)> {
-	let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
 	let mut reader = Reader(journal);
 	if reader.take(8) != Some(&JOURNAL_MAGIC[..]) {
 		return Err(invalid("not a DVR journal"));
 	}
-	let codec = match reader.byte() {
-		Some(0) => Codec::H264,
-		Some(1) => Codec::Hevc,
-		Some(2) => Codec::Av1,
-		_ => return Err(invalid("unknown codec")),
-	};
 	let header = (|| {
+		let codec = reader.byte()?;
 		let width = reader.u32()?;
 		let height = reader.u32()?;
 		let mdat_start = u64::from_le_bytes(reader.take(8)?.try_into().ok()?);
 		let config_len = reader.u32()? as usize;
-		let config = reader.take(config_len)?.to_vec();
+		let config = Config::decode(codec, reader.take(config_len)?)?;
 		let audio = match reader.byte()? {
 			0 => None,
 			_ => {
@@ -327,16 +395,15 @@ pub fn recover(file: std::fs::File, journal: &[u8]) -> io::Result<(u64, u64)> {
 		};
 		Some((width, height, mdat_start, config, audio))
 	})();
-	let (width, height, mdat_start, config, audio) = header.ok_or_else(|| invalid("short journal header"))?;
+	let (width, height, mdat_start, config, audio) = header.ok_or_else(|| invalid("not a whole journal header"))?;
 	let length = file.metadata()?.len();
 	let mut writer = Writer {
 		out: io::BufWriter::new(file.try_clone()?),
 		mdat_start,
 		position: mdat_start + 16,
-		codec,
+		config,
 		width,
 		height,
-		config,
 		video: Track::default(),
 		audio: audio.map(|layout| (layout, Track::default())),
 		journal: None,
@@ -397,192 +464,90 @@ impl<'a> Reader<'a> {
 	}
 }
 
-fn audio_trak(layout: &OpusLayout, track: &Track) -> Vec<u8> {
-	let mut dops = vec![0, layout.channels];
-	dops.extend_from_slice(&312u16.to_be_bytes()); // pre-skip
-	dops.extend_from_slice(&AUDIO_TIMESCALE.to_be_bytes());
-	dops.extend_from_slice(&0i16.to_be_bytes()); // gain
-	if layout.channels <= 2 && layout.streams == 1 {
-		dops.push(0);
-	} else {
-		dops.push(1);
-		dops.push(layout.streams);
-		dops.push(layout.coupled_streams);
-		dops.extend_from_slice(&layout.mapping[..usize::from(layout.channels).min(layout.mapping.len())]);
-	}
-	let mut entry = Vec::new();
-	entry.extend_from_slice(&[0; 6]);
-	entry.extend_from_slice(&1u16.to_be_bytes());
-	entry.extend_from_slice(&[0; 8]);
-	entry.extend_from_slice(&u16::from(layout.channels).to_be_bytes());
-	entry.extend_from_slice(&16u16.to_be_bytes()); // sample size
-	entry.extend_from_slice(&[0; 4]);
-	entry.extend_from_slice(&(AUDIO_TIMESCALE << 16).to_be_bytes());
-	entry.extend(boxed(b"dOps", &dops));
-	let mut stbl = sample_description(boxed(b"Opus", &entry));
-	stbl.extend(stts(&track.durations));
-	stbl.extend(sample_tables(track));
-	let mut minf = full_box(b"smhd", 0, &[0; 4]);
-	minf.extend(dinf());
-	minf.extend(boxed(b"stbl", &stbl));
-	let media = track.duration();
-	let delay = track.delay * u64::from(VIDEO_TIMESCALE) / u64::from(AUDIO_TIMESCALE);
-	let in_movie = media * u64::from(VIDEO_TIMESCALE) / u64::from(AUDIO_TIMESCALE);
-	trak(2, in_movie, delay, (0, 0), b"soun", AUDIO_TIMESCALE, media, &minf)
-}
-
-fn boxed(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(body.len() + 8);
-	out.extend_from_slice(&(body.len() as u32 + 8).to_be_bytes());
-	out.extend_from_slice(name);
-	out.extend_from_slice(body);
-	out
-}
-
-fn full_box(name: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
-	let mut full = (flags & 0x00FF_FFFF).to_be_bytes().to_vec();
-	full.extend_from_slice(body);
-	boxed(name, &full)
-}
-
-/// A version 1 full box (64-bit times).
-fn full_box_v1(name: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
-	let mut full = ((1 << 24) | (flags & 0x00FF_FFFF)).to_be_bytes().to_vec();
-	full.extend_from_slice(body);
-	boxed(name, &full)
-}
-
-const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
-
-fn mvhd(duration: u64, next_track: u32) -> Vec<u8> {
-	let mut body = Vec::new();
-	body.extend_from_slice(&[0; 16]); // creation and modification times
-	body.extend_from_slice(&VIDEO_TIMESCALE.to_be_bytes());
-	body.extend_from_slice(&duration.to_be_bytes());
-	body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
-	body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
-	body.extend_from_slice(&[0; 10]);
-	for value in MATRIX {
-		body.extend_from_slice(&value.to_be_bytes());
-	}
-	body.extend_from_slice(&[0; 24]);
-	body.extend_from_slice(&next_track.to_be_bytes());
-	full_box_v1(b"mvhd", 0, &body)
-}
-
-/// A track: `duration` and `delay` in the movie's time scale, the media's in `timescale`.
-#[allow(clippy::too_many_arguments)]
-fn trak(
-	id: u32,
-	duration: u64,
-	delay: u64,
-	(width, height): (u32, u32),
-	handler: &[u8; 4],
-	timescale: u32,
-	media_duration: u64,
-	minf: &[u8],
-) -> Vec<u8> {
-	let mut tkhd = Vec::new();
-	tkhd.extend_from_slice(&[0; 16]);
-	tkhd.extend_from_slice(&id.to_be_bytes());
-	tkhd.extend_from_slice(&[0; 4]);
-	tkhd.extend_from_slice(&(delay + duration).to_be_bytes());
-	tkhd.extend_from_slice(&[0; 8]);
-	tkhd.extend_from_slice(&0u16.to_be_bytes()); // layer
-	tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate group
-	let volume: u16 = if handler == b"soun" { 0x0100 } else { 0 };
-	tkhd.extend_from_slice(&volume.to_be_bytes());
-	tkhd.extend_from_slice(&[0; 2]);
-	for value in MATRIX {
-		tkhd.extend_from_slice(&value.to_be_bytes());
-	}
-	tkhd.extend_from_slice(&(width << 16).to_be_bytes());
-	tkhd.extend_from_slice(&(height << 16).to_be_bytes());
-	let mut trak = full_box_v1(b"tkhd", 3, &tkhd);
-	// The edit list: an empty edit for the delay, then the whole media.
-	let mut elst = Vec::new();
-	let edits: Vec<(u64, i64)> = if delay > 0 {
-		vec![(delay, -1), (duration, 0)]
-	} else {
-		vec![(duration, 0)]
+fn audio_trak(layout: &OpusLayout, track: &Track) -> Trak {
+	let table = layout.channels > 2 || layout.streams != 1;
+	let sample_entry = Opus {
+		audio: Audio {
+			data_reference_index: 1,
+			channel_count: layout.channels.into(),
+			sample_size: 16,
+			sample_rate: (AUDIO_TIMESCALE as u16).into(),
+		},
+		dops: Dops {
+			output_channel_count: layout.channels,
+			pre_skip: 312,
+			input_sample_rate: AUDIO_TIMESCALE,
+			output_gain: 0,
+			channel_mapping: table.then(|| OpusChannelMapping {
+				family: 1,
+				stream_count: layout.streams,
+				coupled_count: layout.coupled_streams,
+				channel_mapping: layout.mapping[..usize::from(layout.channels).min(layout.mapping.len())].to_vec(),
+			}),
+		},
+		btrt: None,
 	};
-	elst.extend_from_slice(&(edits.len() as u32).to_be_bytes());
-	for (segment, media_time) in edits {
-		elst.extend_from_slice(&segment.to_be_bytes());
-		elst.extend_from_slice(&media_time.to_be_bytes());
-		elst.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-	}
-	trak.extend(boxed(b"edts", &full_box_v1(b"elst", 0, &elst)));
-	let mut mdhd = Vec::new();
-	mdhd.extend_from_slice(&[0; 16]);
-	mdhd.extend_from_slice(&timescale.to_be_bytes());
-	mdhd.extend_from_slice(&media_duration.to_be_bytes());
-	mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // language: und
-	mdhd.extend_from_slice(&[0; 2]);
-	let mut mdia = full_box_v1(b"mdhd", 0, &mdhd);
-	let mut hdlr = vec![0; 4];
-	hdlr.extend_from_slice(handler);
-	hdlr.extend_from_slice(&[0; 12]);
-	hdlr.extend_from_slice(b"Moonshine\0");
-	mdia.extend(full_box(b"hdlr", 0, &hdlr));
-	mdia.extend(boxed(b"minf", minf));
-	trak.extend(boxed(b"mdia", &mdia));
-	boxed(b"trak", &trak)
+	let minf = Minf {
+		smhd: Some(Smhd::default()),
+		dinf: dinf(),
+		stbl: track.stbl(sample_entry.into()),
+		..Default::default()
+	};
+	let mut trak = trak(2, b"soun", AUDIO_TIMESCALE, track, minf);
+	trak.tkhd.volume = 1.into();
+	trak
 }
 
-fn dinf() -> Vec<u8> {
-	let mut dref = 1u32.to_be_bytes().to_vec();
-	dref.extend(full_box(b"url ", 1, &[]));
-	boxed(b"dinf", &full_box(b"dref", 0, &dref))
+fn trak(id: u32, handler: &[u8; 4], timescale: u32, track: &Track, minf: Minf) -> Trak {
+	let in_movie = |ticks: u64| ticks * u64::from(VIDEO_TIMESCALE) / u64::from(timescale);
+	let media = track.duration();
+	let (delay, duration) = (in_movie(track.delay), in_movie(media));
+	// The edit list: an empty edit for the delay, then the whole media.
+	let edit = |segment_duration, media_time| ElstEntry {
+		segment_duration,
+		media_time,
+		media_rate: 1.into(),
+	};
+	let mut entries = vec![edit(duration, Some(0))];
+	if delay > 0 {
+		entries.insert(0, edit(delay, None));
+	}
+	Trak {
+		tkhd: Tkhd {
+			track_id: id,
+			duration: Some(delay + duration),
+			enabled: true,
+			in_movie: true,
+			..Default::default()
+		},
+		edts: Some(Edts {
+			elst: Some(Elst { entries }),
+		}),
+		mdia: Mdia {
+			mdhd: Mdhd {
+				timescale,
+				duration: Some(media),
+				language: "und".to_string(),
+				..Default::default()
+			},
+			hdlr: Hdlr {
+				handler: handler.into(),
+				name: "Moonshine".to_string(),
+			},
+			minf,
+			..Default::default()
+		},
+		..Default::default()
+	}
 }
 
-fn sample_description(entry: Vec<u8>) -> Vec<u8> {
-	let mut stsd = 1u32.to_be_bytes().to_vec();
-	stsd.extend(entry);
-	full_box(b"stsd", 0, &stsd)
-}
-
-fn table(values: &[u32]) -> Vec<u8> {
-	let mut out = (values.len() as u32).to_be_bytes().to_vec();
-	for value in values {
-		out.extend_from_slice(&value.to_be_bytes());
+/// The media data is in the same file.
+fn dinf() -> Dinf {
+	Dinf {
+		dref: Dref {
+			entries: vec![Url::default().into()],
+		},
 	}
-	out
-}
-
-/// `stts`: runs of equal durations.
-fn stts(durations: &[u32]) -> Vec<u8> {
-	let mut runs: Vec<(u32, u32)> = Vec::new();
-	for &duration in durations {
-		match runs.last_mut() {
-			Some((count, last)) if *last == duration => *count += 1,
-			_ => runs.push((1, duration)),
-		}
-	}
-	let mut body = (runs.len() as u32).to_be_bytes().to_vec();
-	for (count, duration) in runs {
-		body.extend_from_slice(&count.to_be_bytes());
-		body.extend_from_slice(&duration.to_be_bytes());
-	}
-	full_box(b"stts", 0, &body)
-}
-
-/// `stsz`, `stsc` (a chunk per sample) and `co64`.
-fn sample_tables(track: &Track) -> Vec<u8> {
-	let mut stsz = 0u32.to_be_bytes().to_vec();
-	stsz.extend(table(&track.sizes));
-	let mut out = full_box(b"stsz", 0, &stsz);
-	let mut stsc = 1u32.to_be_bytes().to_vec();
-	for value in [1u32, 1, 1] {
-		stsc.extend_from_slice(&value.to_be_bytes());
-	}
-	out.extend(full_box(b"stsc", 0, &stsc));
-	let mut co64 = (track.offsets.len() as u32).to_be_bytes().to_vec();
-	for offset in &track.offsets {
-		co64.extend_from_slice(&offset.to_be_bytes());
-	}
-	out.extend(full_box(b"co64", 0, &co64));
-	out
 }
 
 /// The NAL units of an Annex B stream, without their start codes.
@@ -637,20 +602,11 @@ fn rbsp(unit: &[u8]) -> Vec<u8> {
 }
 
 /// `avcC` from the first SPS and PPS.
-fn avc_config(keyframe: &[u8]) -> Option<Vec<u8>> {
+fn avc_config(keyframe: &[u8]) -> Option<Avcc> {
 	let units = nal_units(keyframe);
 	let sps = units.iter().find(|unit| unit[0] & 0x1F == 7)?;
 	let pps = units.iter().find(|unit| unit[0] & 0x1F == 8)?;
-	if sps.len() < 4 {
-		return None;
-	}
-	let mut out = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
-	out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-	out.extend_from_slice(sps);
-	out.push(1);
-	out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-	out.extend_from_slice(pps);
-	Some(out)
+	Avcc::new(sps, pps).ok()
 }
 
 /// Reads bits, most significant first.
@@ -701,7 +657,7 @@ impl<'a> Bits<'a> {
 }
 
 /// `hvcC` from the first VPS, SPS and PPS.
-fn hevc_config(keyframe: &[u8]) -> Option<Vec<u8>> {
+fn hevc_config(keyframe: &[u8]) -> Option<Hvcc> {
 	let units = nal_units(keyframe);
 	let kind = |unit: &&[u8]| (unit[0] >> 1) & 0x3F;
 	let vps = units.iter().find(|unit| kind(unit) == 32)?;
@@ -745,24 +701,28 @@ fn hevc_config(keyframe: &[u8]) -> Option<Vec<u8>> {
 	}
 	let depth_luma = bits.ue()?;
 	let depth_chroma = bits.ue()?;
-	let mut out = vec![1];
-	out.extend_from_slice(ptl);
-	out.extend_from_slice(&0xF000u16.to_be_bytes()); // min spatial segmentation
-	out.push(0xFC); // parallelism
-	out.push(0xFC | (chroma_format as u8 & 0x03));
-	out.push(0xF8 | (depth_luma as u8 & 0x07));
-	out.push(0xF8 | (depth_chroma as u8 & 0x07));
-	out.extend_from_slice(&0u16.to_be_bytes()); // average frame rate
-	// Constant frame rate 0, temporal layers, nested, 4-byte lengths.
-	out.push(((max_sub_layers + 1) << 3) | (1 << 2) | 3);
-	out.push(3);
-	for (nal_type, unit) in [(32u8, vps), (33, sps), (34, pps)] {
-		out.push(0x80 | nal_type);
-		out.extend_from_slice(&1u16.to_be_bytes());
-		out.extend_from_slice(&(unit.len() as u16).to_be_bytes());
-		out.extend_from_slice(unit);
-	}
-	Some(out)
+	Some(Hvcc {
+		general_profile_space: ptl[0] >> 6,
+		general_tier_flag: ptl[0] & 0x20 != 0,
+		general_profile_idc: ptl[0] & 0x1F,
+		general_profile_compatibility_flags: ptl[1..5].try_into().ok()?,
+		general_constraint_indicator_flags: ptl[5..11].try_into().ok()?,
+		general_level_idc: ptl[11],
+		chroma_format_idc: chroma_format as u8,
+		bit_depth_luma_minus8: depth_luma as u8,
+		bit_depth_chroma_minus8: depth_chroma as u8,
+		num_temporal_layers: max_sub_layers + 1,
+		temporal_id_nested: true,
+		length_size_minus_one: 3,
+		arrays: [(32, vps), (33, sps), (34, pps)]
+			.map(|(nal_unit_type, unit)| HvcCArray {
+				completeness: true,
+				nal_unit_type,
+				nalus: vec![unit.to_vec()],
+			})
+			.to_vec(),
+		..Hvcc::new()
+	})
 }
 
 /// The OBUs of an AV1 sample: (type, the whole OBU).
@@ -812,7 +772,7 @@ fn without_temporal_delimiters(data: &[u8]) -> Vec<u8> {
 }
 
 /// `av1C` from the sequence header.
-fn av1_config(keyframe: &[u8]) -> Option<Vec<u8>> {
+fn av1_config(keyframe: &[u8]) -> Option<Av1c> {
 	let (_, obu) = obus(keyframe)
 		.into_iter()
 		.find(|(kind, _)| *kind == OBU_SEQUENCE_HEADER)?;
@@ -928,20 +888,19 @@ fn av1_config(keyframe: &[u8]) -> Option<Vec<u8>> {
 	{
 		position = b.bits(2)?;
 	}
-	let mut out = vec![
-		0x81,
-		((profile as u8) << 5) | (level as u8 & 0x1F),
-		((tier as u8) << 7)
-			| ((high_bitdepth as u8) << 6)
-			| ((twelve_bit as u8) << 5)
-			| ((monochrome as u8) << 4)
-			| ((subsampling_x as u8) << 3)
-			| ((subsampling_y as u8) << 2)
-			| (position as u8 & 0x03),
-		0,
-	];
-	out.extend_from_slice(obu);
-	Some(out)
+	Some(Av1c {
+		seq_profile: profile as u8,
+		seq_level_idx_0: level as u8,
+		seq_tier_0: tier == 1,
+		high_bitdepth: high_bitdepth == 1,
+		twelve_bit: twelve_bit == 1,
+		monochrome: monochrome == 1,
+		chroma_subsampling_x: subsampling_x == 1,
+		chroma_subsampling_y: subsampling_y == 1,
+		chroma_sample_position: position as u8,
+		initial_presentation_delay: None,
+		config_obus: obu.to_vec(),
+	})
 }
 
 #[cfg(test)]
@@ -963,7 +922,7 @@ mod tests {
 		let sample = length_prefixed(H264_KEY);
 		assert_eq!(&sample[..4], &7u32.to_be_bytes());
 		assert_eq!(rbsp(&[0, 0, 3, 1, 0, 0, 3]), vec![0, 0, 1, 0, 0]);
-		let config = avc_config(H264_KEY).unwrap();
+		let (_, config) = Config::new(Codec::H264, H264_KEY).unwrap().encode().unwrap();
 		assert_eq!(&config[..6], &[1, 0x64, 0x00, 0x29, 0xFF, 0xE1]);
 	}
 
@@ -986,7 +945,7 @@ mod tests {
 		sps.extend(writer.finish());
 		key.extend(sps);
 		key.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1]);
-		let config = hevc_config(&key).unwrap();
+		let (_, config) = Config::new(Codec::Hevc, &key).unwrap().encode().unwrap();
 		assert_eq!(config[0], 1);
 		assert_eq!(config[1], 0x01); // Main
 		assert_eq!(config[12], 0x78); // level 4
@@ -1069,7 +1028,7 @@ mod tests {
 		key.push(payload.len() as u8);
 		key.extend_from_slice(&payload);
 		key.extend_from_slice(&[0x32, 0x01, 0xAA]); // frame OBU
-		let config = av1_config(&key).unwrap();
+		let (_, config) = Config::new(Codec::Av1, &key).unwrap().encode().unwrap();
 		assert_eq!(&config[..4], &[0x81, 0x08, 0x0C, 0]);
 		assert_eq!(without_temporal_delimiters(&key).len(), key.len() - 2);
 	}
@@ -1112,7 +1071,7 @@ mod tests {
 		};
 		let file = std::fs::File::create(&path).unwrap();
 		let mut writer = Writer::new(io::BufWriter::new(file), Codec::H264, 1280, 720, H264_KEY, Some(layout)).unwrap();
-		let mut journal = writer.journal_header();
+		let mut journal = writer.journal_header().unwrap();
 		writer.video(H264_KEY, true, 1500).unwrap();
 		writer.audio(&[0xFC, 1, 2], 480, 960).unwrap();
 		writer.video(&[0, 0, 1, 0x41, 0x9A], false, 1500).unwrap();

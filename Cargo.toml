@@ -52,6 +52,7 @@ keyvalues-parser = "0.2.4"
 libc = "0.2.186"
 mdns-sd = "0.20.0"
 moonshine-ui = { path = "ui", optional = true }
+mp4-atom = "0.18.0"
 network-interface = "2.0.5"
 notify-rust = "4.17.0"
 nvml-wrapper = "0.13.0"

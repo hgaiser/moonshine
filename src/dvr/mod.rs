@@ -736,7 +736,7 @@ impl ClipWriter {
 		let summary = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
 		std::fs::write(path.with_extension("pending"), summary)?;
 		let mut out = BufWriter::new(std::fs::File::create_new(path)?);
-		out.write_all(&self.writer.journal_header())?;
+		out.write_all(&self.writer.journal_header()?)?;
 		out.flush()?;
 		self.journal = Some(Journal {
 			out,
