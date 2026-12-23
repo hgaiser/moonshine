@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+- Open the ports of mDNS discovery, the control panel, the browser stream and the microphone with the Nix module's `openFirewall`, @SuperSandro2000 (#303)
 
 ## [v0.22.0] - 07-12-2026
 
