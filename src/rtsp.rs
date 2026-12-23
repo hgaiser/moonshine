@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::extensions::{HdrFormat, LaunchExtensions, hdr_format as hdr_format_of};
+use crate::gpu::GpuContext;
 use crate::network_link::{self, NetworkLink};
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
@@ -97,9 +98,13 @@ pub struct RtspServer {
 	audio_config: AudioStreamConfig,
 	control_config: ControlStreamConfig,
 	session_manager: SessionManager,
+	/// The codecs the GPU can encode, as in `ServerCodecModeSupport`.
+	supported_codecs: u32,
+	gpu: GpuContext,
 }
 
 impl RtspServer {
+	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		address: String,
 		rtsp_port: u16,
@@ -107,6 +112,8 @@ impl RtspServer {
 		audio_config: AudioStreamConfig,
 		control_config: ControlStreamConfig,
 		session_manager: SessionManager,
+		supported_codecs: u32,
+		gpu: GpuContext,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Self {
 		let server = Self {
@@ -116,6 +123,8 @@ impl RtspServer {
 			audio_config: audio_config.clone(),
 			control_config: control_config.clone(),
 			session_manager,
+			supported_codecs,
+			gpu,
 		};
 
 		tokio::spawn({
@@ -242,6 +251,7 @@ impl RtspServer {
 				stream_dvr,
 				usb,
 				dynamic_hdr: self.video_config.dynamic_hdr,
+				packed444_modes: crate::extensions::packed444_modes(self.supported_codecs),
 			},
 		));
 
@@ -551,6 +561,40 @@ impl RtspServer {
 		let chroma_sampling_type: u32 =
 			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
 		let chroma_sampling_type = VideoChromaSampling::try_from(chroma_sampling_type).unwrap_or_default();
+		// Packed 4:4:4, version 1. A refusal that names it lets the client tell why.
+		let packed_444 = match get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].chromaPacking").unwrap_or(0u8) {
+			0 => false,
+			1 if chroma_sampling_type == VideoChromaSampling::Yuv420
+				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1)
+				&& hdr_format == HdrFormat::Pq =>
+			{
+				tracing::info!("Client asks for packed 4:4:4 in {video_format:?}.");
+				true
+			},
+			version => {
+				tracing::warn!(
+					"Client asked for packed 4:4:4 version {version} in {video_format:?}, which is not offered."
+				);
+				return packed_refusal(cseq, request.version(), "packed 4:4:4 is not offered for this stream");
+			},
+		};
+		// The packed picture is twice as high, which can be over the GPU's limit.
+		if packed_444 {
+			let gpu = self.gpu.clone();
+			let ten_bit = dynamic_range == VideoDynamicRange::Hdr;
+			let fits =
+				tokio::task::spawn_blocking(move || packed_444_fits(&gpu, video_format, ten_bit, width, height)).await;
+			if !matches!(fits, Ok(true)) {
+				tracing::warn!("Refusing packed 4:4:4 at {width}x{height}: the GPU cannot encode a picture that high.");
+				return packed_refusal(
+					cseq,
+					request.version(),
+					"packed 4:4:4 is too large for this GPU at this resolution",
+				);
+			}
+		}
+		let packed_hdr10_plus =
+			get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].packed444Hdr10Plus") == Some(1u8);
 		if video_format == VideoFormat::PyroWave {
 			tracing::info!(
 				"Client asks for PyroWave: {chroma_sampling_type:?}, {dynamic_range:?}, record framing {pyrowave_records}."
@@ -638,7 +682,9 @@ impl RtspServer {
 				&& !no_dynamic_hdr
 				&& dynamic_range == VideoDynamicRange::Hdr
 				&& hdr_format == HdrFormat::Pq
-				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1),
+				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1)
+				&& (!packed_444 || packed_hdr10_plus),
+			packed_444,
 			pyrowave_records,
 			capture_timing,
 			fec_gf16,
@@ -947,6 +993,36 @@ fn rtsp_response(
 	rtsp_types::Response::builder(version, status)
 		.header(headers::CSEQ, cseq.to_string())
 		.build(Vec::new())
+}
+
+/// A refusal of packed 4:4:4. The reason names it, so that the client can tell the player.
+fn packed_refusal(cseq: i32, version: rtsp_types::Version, reason: &str) -> rtsp_types::Response<Vec<u8>> {
+	rtsp_types::Response::builder(version, rtsp_types::StatusCode::BadRequest)
+		.reason_phrase(reason)
+		.header(headers::CSEQ, cseq.to_string())
+		.build(Vec::new())
+}
+
+/// Whether the GPU encodes a picture of `width` x `height` as packed 4:4:4.
+fn packed_444_fits(gpu: &GpuContext, format: VideoFormat, ten_bit: bool, width: u32, height: u32) -> bool {
+	let codec = match format {
+		VideoFormat::Hevc => pixelforge::Codec::H265,
+		VideoFormat::Av1 => pixelforge::Codec::AV1,
+		_ => return false,
+	};
+	let depth = if ten_bit {
+		pixelforge::BitDepth::Ten
+	} else {
+		pixelforge::BitDepth::Eight
+	};
+	let (width, height) = pixelforge::packed_yuv444_size(width, height);
+	match gpu.video_context() {
+		Ok(context) => context.supports_encode_size(codec, pixelforge::ChromaFormat::Yuv420, depth, width, height),
+		Err(e) => {
+			tracing::warn!("Failed to ask the GPU for its size limit: {e}");
+			false
+		},
+	}
 }
 
 /// The text of an SDP attribute, or `None` when it is absent or has no value.

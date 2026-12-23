@@ -2968,9 +2968,9 @@ dependencies = [
 
 [[package]]
 name = "pixelforge"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
+checksum = "bcd7c498a2442c91fc1078e97997b0a557a5ae946931fe19ee35a1b5dc56e792"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -4317,9 +4317,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-enet"
-version = "0.2.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "440d6b4514a9d582ec0820cbe36e2ec8f96b66214ad6b0877e2efba0f195f1fb"
+checksum = "517ea672644477df014755d79b42a2226035cb2943ace19d431656ab6a02faf9"
 dependencies = [
  "socket2",
  "thiserror",

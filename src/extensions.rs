@@ -308,6 +308,23 @@ pub struct HostOffers {
 	pub usb: bool,
 	/// The host measures each HDR picture (`[stream.video] dynamic_hdr`).
 	pub dynamic_hdr: bool,
+	/// The codecs that carry packed 4:4:4, see [`packed444_modes`].
+	pub packed444_modes: u8,
+}
+
+/// Packed 4:4:4: a 4:2:0 stream whose samples are a 4:4:4 picture, for a client that has no 4:4:4
+/// decoder. The modes that the GPU can encode (`codecs`, as in `ServerCodecModeSupport`).
+pub fn packed444_modes(codecs: u32) -> u8 {
+	use crate::healthcheck::{CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_HEVC, CODEC_HEVC_MAIN10};
+	[
+		(CODEC_HEVC, 1),
+		(CODEC_HEVC_MAIN10, 2),
+		(CODEC_AV1_MAIN8, 4),
+		(CODEC_AV1_MAIN10, 8),
+	]
+	.into_iter()
+	.filter(|(codec, _)| codecs & codec != 0)
+	.fold(0, |modes, (_, mode)| modes | mode)
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -375,6 +392,15 @@ pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String 
 		"a=x-rl-video.hdrFormats:{}\n",
 		hdr_formats(offers.dynamic_hdr)
 	));
+	// Packed 4:4:4, for a client that asks with `x-rl-video[0].chromaPacking:1`; with HDR10+ when it
+	// asks with `x-rl-video[0].packed444Hdr10Plus:1`.
+	if offers.packed444_modes != 0 {
+		lines.push_str("a=x-rl-video.packed444Version:1\n");
+		lines.push_str(&format!("a=x-rl-video.packed444Modes:{}\n", offers.packed444_modes));
+		if offers.dynamic_hdr {
+			lines.push_str("a=x-rl-video.packed444Hdr10Plus:1\n");
+		}
+	}
 	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
 	lines.push_str("a=x-rl-video.fecGf16:1\n");
 	// Wi-Fi keep-awake datagrams in video gaps, for a client that asks with
@@ -521,6 +547,7 @@ mod tests {
 		stream_dvr: false,
 		usb: false,
 		dynamic_hdr: false,
+		packed444_modes: 0,
 	};
 
 	#[test]
@@ -713,6 +740,25 @@ mod tests {
 		assert_eq!(hdr_format(16, VideoFormat::Hevc, true), None);
 		assert_eq!(hdr_format(4, VideoFormat::Hevc, false), None);
 		assert_eq!(hdr_format(8, VideoFormat::Hevc, true), None);
+	}
+
+	#[test]
+	fn packed_444_is_offered_for_the_gpus_codecs() {
+		// HEVC and HEVC Main10.
+		let modes = super::packed444_modes(0x301);
+		assert_eq!(modes, 3);
+		let lines = |packed444_modes, dynamic_hdr| {
+			let offers = super::HostOffers {
+				packed444_modes,
+				dynamic_hdr,
+				..Default::default()
+			};
+			describe_lines(&LaunchExtensions::default(), &offers)
+		};
+		assert!(lines(modes, false).contains("a=x-rl-video.packed444Version:1\na=x-rl-video.packed444Modes:3\n"));
+		assert!(lines(modes, true).contains("a=x-rl-video.packed444Hdr10Plus:1\n"));
+		assert!(!lines(modes, false).contains("Hdr10Plus"));
+		assert!(!lines(0, true).contains("packed444"));
 	}
 
 	#[test]

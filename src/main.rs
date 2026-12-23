@@ -278,6 +278,7 @@ impl Moonshine {
 	) -> Result<Self, ()> {
 		let (cert, pkey) = moonshine::tls::load_or_create_certificate(&config)?;
 
+		let rtsp_gpu = gpu.clone();
 		let session_manager = SessionManager::new(
 			config.compositor.clone(),
 			config.stream.video.clone(),
@@ -328,6 +329,8 @@ impl Moonshine {
 				config.stream.audio.clone(),
 				config.stream.control.clone(),
 				session_manager.clone(),
+				supported_codecs,
+				rtsp_gpu,
 				shutdown.clone(),
 			),
 			_session_manager: session_manager,

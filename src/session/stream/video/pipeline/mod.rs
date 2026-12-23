@@ -131,16 +131,26 @@ fn session_colors(dynamic_range: VideoDynamicRange, format: HdrFormat, full_rang
 }
 
 /// What an HDR session's frame holds, and what the stream becomes for it: SDR
-/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG). A Dolby Vision decoder needs its
-/// data with every frame, so there the stream stays BT.2020+PQ for SDR frames too.
-fn frame_colors(frame: FrameColorSpace, format: HdrFormat, full_range: bool) -> (ColorSpec, StreamColor) {
+/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG). With `always_hdr`, SDR frames do too.
+fn frame_colors(
+	frame: FrameColorSpace,
+	format: HdrFormat,
+	full_range: bool,
+	always_hdr: bool,
+) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match frame {
-		FrameColorSpace::Srgb if format == HdrFormat::DolbyVision => (ColorSpec::Srgb, hdr_color(range, format)),
+		FrameColorSpace::Srgb if always_hdr => (ColorSpec::Srgb, hdr_color(range, format)),
 		FrameColorSpace::Srgb => (ColorSpec::Srgb, StreamColor::Sdr { range }),
 		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, format)),
 	}
+}
+
+/// Whether an HDR stream stays HDR for SDR frames: a Dolby Vision decoder needs its data with every
+/// frame, and a packed 4:4:4 stream does not say what its samples are.
+fn always_hdr(ctx: &VideoStreamContext) -> bool {
+	ctx.hdr_format == HdrFormat::DolbyVision || ctx.packed_444
 }
 
 /// What a stream tells the screen about each of its pictures, if anything.
@@ -485,7 +495,8 @@ async fn run_packet_consumer(
 
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
-		if packet.key_frame && frame_context.inject_hdr {
+		// Nor do the frames of a packed 4:4:4 stream: its samples are not a picture for a decoder.
+		if packet.key_frame && frame_context.inject_hdr && !ctx.packed_444 {
 			// The frame carries its content's metadata, or, for content that declares none (e.g.
 			// scRGB swapchains), that of the client's display now, as the control stream's HDR
 			// mode message does.
@@ -1060,6 +1071,12 @@ impl VideoPipelineInner {
 		.with_acknowledged_references(ctx.acknowledged_references)
 		.with_virtual_buffer_size_ms(1_000_000 / shape.fps_millihz.max(1))
 		.with_initial_virtual_buffer_size_ms(0);
+
+		let config = if ctx.packed_444 {
+			config.with_packed_yuv444()
+		} else {
+			config
+		};
 
 		// Acknowledged references take two more DPB slots, which a large frame at a low level
 		// may not have. The stream goes on without them then.
@@ -1647,7 +1664,7 @@ impl VideoPipelineInner {
 				let content = color_space(&frame.info.colour);
 				let (frame_source, stream_color) = match ctx.dynamic_range {
 					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
-					VideoDynamicRange::Hdr => frame_colors(content, ctx.hdr_format, ctx.full_range),
+					VideoDynamicRange::Hdr => frame_colors(content, ctx.hdr_format, ctx.full_range, always_hdr(ctx)),
 				};
 				let was_hdr = is_hdr(&encoder);
 				encoder

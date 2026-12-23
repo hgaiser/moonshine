@@ -588,6 +588,8 @@ impl ResumeState {
 			(running.hdr_format != video.hdr_format
 				&& (running.hdr_format, video.hdr_format) != (HdrFormat::DolbyVision, HdrFormat::Pq))
 				.then(|| format!("HDR format {:?} (asked: {:?})", running.hdr_format, video.hdr_format)),
+			(running.packed_444 != video.packed_444)
+				.then(|| format!("packed 4:4:4 {} (asked: {})", running.packed_444, video.packed_444)),
 			(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
 				format!(
 					"chroma {:?} (asked: {:?})",
@@ -1018,6 +1020,7 @@ mod tests {
 				jumbo_packets: false,
 				hdr_format: Default::default(),
 				hdr10_plus: false,
+				packed_444: false,
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,

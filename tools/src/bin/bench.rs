@@ -791,6 +791,7 @@ async fn run_benchmark(
 		},
 		hdr_format: Default::default(),
 		hdr10_plus: false,
+		packed_444: false,
 		pyrowave_records: false,
 		capture_timing: false,
 		fec_gf16: false,

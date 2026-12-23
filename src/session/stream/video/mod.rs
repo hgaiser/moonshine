@@ -518,6 +518,10 @@ pub struct VideoStreamContext {
 	/// Whether an HDR10 stream tells the screen about each picture, as HDR10+ does.
 	pub hdr10_plus: bool,
 
+	/// Whether the 4:2:0 stream carries a 4:4:4 picture as its samples (Nightjar's
+	/// `x-rl-video[0].chromaPacking`).
+	pub packed_444: bool,
+
 	/// How fast the packets of a frame leave, in bits per second; `None`: as fast as they go.
 	pub pace: Option<u64>,
 	/// The packets are larger than an ordinary network carries, on a link that has room for

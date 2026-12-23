@@ -500,7 +500,12 @@ impl SessionManager {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				let (mut video_stream_context, mut audio_stream_context) = (video_stream_context, audio_stream_context);
 				// The DVR takes the owner's stream.
-				if let Some(dvr) = &guard.dvr {
+				// A player cannot show the samples of a packed 4:4:4 stream.
+				let packed_444 = video_stream_context.packed_444;
+				if packed_444 && guard.dvr.is_some() {
+					tracing::debug!("Stream DVR does not record this stream: it is packed 4:4:4.");
+				}
+				if let Some(dvr) = guard.dvr.as_ref().filter(|_| !packed_444) {
 					let tap = dvr.tap(crate::dvr::facts(
 						&video_stream_context,
 						&launched.context().application.title,
@@ -1105,6 +1110,7 @@ impl SessionManager {
 			// A browser plays HDR as PQ.
 			hdr_format: Default::default(),
 			hdr10_plus: false,
+			packed_444: false,
 			// The browser frames PyroWave itself.
 			pyrowave_records: false,
 			capture_timing: false,
