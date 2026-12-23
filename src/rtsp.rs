@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
 use crate::extensions::LaunchExtensions;
+use crate::network_link::{self, NetworkLink};
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
@@ -30,6 +31,7 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
+use crate::session::stream::video::pacing;
 use crate::session::stream::video::video_bitrate_within;
 
 /// The SETUP answer's header with the payload of the client's video or audio PINGs.
@@ -367,6 +369,7 @@ impl RtspServer {
 		&self,
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
+		link: NetworkLink,
 	) -> rtsp_types::Response<Vec<u8>> {
 		let context = self.session_manager.get_session_context().await.ok().flatten();
 		let surround_params = context.as_ref().and_then(|context| context.surround_params);
@@ -375,7 +378,11 @@ impl RtspServer {
 			Some(dvr) => dvr.config().enabled,
 			None => false,
 		};
-		let description = self.description(&extensions, surround_params, stream_dvr);
+		let mut description = self.description(&extensions, surround_params, stream_dvr);
+		// Larger packets, for a client whose own link and path carry them too.
+		if let Some(size) = link.jumbo_packet(self.video_config.max_packet_size) {
+			description.push_str(&format!("a=x-rl-max-packet-size:{size}\n"));
+		}
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -386,6 +393,7 @@ impl RtspServer {
 		&self,
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
+		link: NetworkLink,
 	) -> rtsp_types::Response<Vec<u8>> {
 		let sdp_session = match sdp_types::Session::parse(request.body()) {
 			Ok(sdp_session) => sdp_session,
@@ -522,6 +530,16 @@ impl RtspServer {
 		if fec_gf16 {
 			tracing::info!("Client asks for GF(2^16) video FEC.");
 		}
+		let mbps = |name| get_optional_sdp_attribute(&sdp_session, name).unwrap_or(0);
+		let pace = pacing::pace(
+			mbps("x-ss-video[0].pyrowaveLinkMbps"),
+			match video_format {
+				VideoFormat::PyroWave => mbps("x-ss-video[0].pyrowavePaceMbps"),
+				_ => 0,
+			},
+			link.mbps,
+			bitrate,
+		);
 		let wifi_keep_awake = crate::session::stream::video::keep_awake::interval(
 			get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].wifiKeepAwake").unwrap_or(0),
 		);
@@ -623,6 +641,9 @@ impl RtspServer {
 			audio_repeat_bps: None,
 			counters: Default::default(),
 			timing: Default::default(),
+			pace,
+			jumbo_packets: network_link::is_jumbo(packet_size)
+				&& link.jumbo_packet(self.video_config.max_packet_size).is_some(),
 			fec_choice,
 			acknowledged_references,
 			fec_percent: Default::default(),
@@ -827,9 +848,12 @@ impl RtspServer {
 					.parse()
 					.map_err(|e| tracing::warn!("Failed to parse CSeq header: {}", e))?;
 
+				let link = connection
+					.local_addr()
+					.map_or_else(|_| NetworkLink::default(), |local| NetworkLink::of(local.ip()));
 				match request.method() {
-					Method::Announce => self.handle_announce_request(request, cseq).await,
-					Method::Describe => self.handle_describe_request(request, cseq).await,
+					Method::Announce => self.handle_announce_request(request, cseq, link).await,
+					Method::Describe => self.handle_describe_request(request, cseq, link).await,
 					Method::Options => self.handle_options_request(request, cseq),
 					Method::Setup => {
 						let ids = self.session_manager.client_ids().await;

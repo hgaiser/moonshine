@@ -1113,6 +1113,8 @@ impl SessionManager {
 			audio_repeat_bps: None,
 			counters: Default::default(),
 			timing: Default::default(),
+			pace: None,
+			jumbo_packets: false,
 			fec_choice: Default::default(),
 			acknowledged_references: false,
 			fec_percent: Default::default(),
@@ -1375,6 +1377,17 @@ impl SessionManager {
 		} else {
 			active.guest_of(caller).map(|_| false)
 		}
+	}
+
+	/// The port of the video stream.
+	pub(crate) async fn video_port(&self) -> u16 {
+		self.inner.lock().await.video_config.port
+	}
+
+	/// The video's FEC share in percent, and the largest video packet by configuration (0: any).
+	pub(crate) async fn fec_share_and_packet_cap(&self) -> (u8, usize) {
+		let guard = self.inner.lock().await;
+		(guard.video_config.fec_percentage, guard.video_config.max_packet_size)
 	}
 
 	/// The video of the owner's stream, while it runs.

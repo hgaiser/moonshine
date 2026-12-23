@@ -1000,6 +1000,8 @@ mod tests {
 				dvr: None,
 				wifi_keep_awake: None,
 				timing: Default::default(),
+				pace: None,
+				jumbo_packets: false,
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,

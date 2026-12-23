@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 
+use crate::network_link::NetworkLink;
+
 use crate::session::stream::audio::pcm;
 use crate::session::stream::cipher;
 use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
@@ -443,6 +445,26 @@ pub fn serverinfo_fields() -> String {
 		crate::session::stream::video::keep_awake::VERSION,
 		crate::hardware_metrics::VERSION,
 		crate::webserver::BANDWIDTH_PROBE_VERSION
+	)
+}
+
+/// The fields of `/serverinfo` about the network: what the host's link carries, and the tests
+/// that measure the way to the client.
+pub fn network_fields(link: NetworkLink, packet_cap: usize, fec_percent: u8) -> String {
+	let jumbo = link
+		.jumbo_packet(packet_cap)
+		.map_or_else(String::new, |size| format!("<MaxVideoPacket>{size}</MaxVideoPacket>"));
+	format!(
+		"{jumbo}\
+		 <PyroWaveHostLinkMbps>{}</PyroWaveHostLinkMbps>\
+		 <PyroWaveBandwidthProbeBytes>{}</PyroWaveBandwidthProbeBytes>\
+		 <PyroWaveUdpProbeVersion>1</PyroWaveUdpProbeVersion>\
+		 <PyroWaveUdpHandshakeVersion>1</PyroWaveUdpHandshakeVersion>\
+		 <PyroWaveUdpProbeBurstVersion>1</PyroWaveUdpProbeBurstVersion>\
+		 <PyroWaveWireBudgetVersion>1</PyroWaveWireBudgetVersion>\
+		 <PyroWaveCriticalFecPercentage>{fec_percent}</PyroWaveCriticalFecPercentage>",
+		link.mbps,
+		crate::webserver::PYROWAVE_PROBE_BYTES,
 	)
 }
 

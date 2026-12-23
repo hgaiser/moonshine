@@ -14,6 +14,16 @@ use hyper::body::{Body, Frame, SizeHint};
 
 pub(crate) const PATH: &str = "/bandwidth-probe";
 
+/// `GET /pyrowave-bandwidth-probe`: the same with a size of its own, which the client wants
+/// whole.
+pub(crate) const PYROWAVE_PATH: &str = "/pyrowave-bandwidth-probe";
+
+/// The size of the PyroWave probe (`PyroWaveBandwidthProbeBytes`).
+pub(crate) const PYROWAVE_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long a client waits for the PyroWave probe.
+const PYROWAVE_SEND_FOR: Duration = Duration::from_secs(30);
+
 /// The version in `/serverinfo`.
 pub(crate) const VERSION: u32 = 1;
 
@@ -77,6 +87,10 @@ pub(crate) struct Probe {
 impl Probe {
 	pub(crate) fn new(bytes: usize) -> Self {
 		Self::until(bytes, Instant::now() + SEND_FOR)
+	}
+
+	pub(crate) fn pyrowave() -> Self {
+		Self::until(PYROWAVE_BYTES, Instant::now() + PYROWAVE_SEND_FOR)
 	}
 
 	fn until(bytes: usize, deadline: Instant) -> Self {

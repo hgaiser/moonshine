@@ -802,6 +802,8 @@ async fn run_benchmark(
 		audio_repeat_bps: None,
 		counters: Default::default(),
 		timing: Default::default(),
+		pace: None,
+		jumbo_packets: false,
 		fec_choice: Default::default(),
 		acknowledged_references: false,
 		fec_percent: Default::default(),

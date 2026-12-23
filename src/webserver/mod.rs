@@ -28,6 +28,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 use crate::clients::Permissions;
+use crate::network_link::NetworkLink;
 use crate::power::Power;
 use crate::session::stream::control::guests::GuestMedia;
 use crate::{
@@ -45,12 +46,19 @@ use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::manager::{GUEST_HANDSHAKE, Join};
 
 mod bandwidth_probe;
+mod pace_probe;
 
 /// The `BandwidthProbeVersion` of `/serverinfo`.
 pub(crate) const BANDWIDTH_PROBE_VERSION: u32 = bandwidth_probe::VERSION;
 
+/// The size of the PyroWave bandwidth probe, in `/serverinfo`.
+pub(crate) const PYROWAVE_PROBE_BYTES: usize = bandwidth_probe::PYROWAVE_BYTES;
+
 /// The body of an answer: whole, or the bandwidth probe's stream.
-type ServedBody = http_body_util::Either<Full<Bytes>, http_body_util::Either<bandwidth_probe::Probe, files::FileBody>>;
+type ServedBody = http_body_util::Either<
+	Full<Bytes>,
+	http_body_util::Either<http_body_util::Either<bandwidth_probe::Probe, pace_probe::Answer>, files::FileBody>,
+>;
 mod clipboard;
 mod doctor;
 pub mod files;
@@ -135,6 +143,8 @@ pub struct Webserver {
 	headphones_next: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 	/// Stream Doctor 2.0: the owner's frame timings and step-down.
 	doctor: Arc<doctor::Doctor>,
+	/// The network test with UDP packets.
+	pace_probes: pace_probe::PaceProbes,
 	shutdown: ShutdownManager<ShutdownReason>,
 }
 
@@ -190,6 +200,7 @@ impl Webserver {
 			hub: Arc::new(hub::Hub::new()),
 			headphones_next: Default::default(),
 			doctor,
+			pace_probes: Default::default(),
 			shutdown: shutdown.clone(),
 		};
 
@@ -469,6 +480,24 @@ impl Webserver {
 			tracing::debug!("Received GET request for {}.", bandwidth_probe::PATH);
 			return Ok(self.bandwidth_probe(request.uri().query(), &peer_cert_fingerprint));
 		}
+		if https && request.method() == Method::GET && request.uri().path() == bandwidth_probe::PYROWAVE_PATH {
+			tracing::debug!("Received GET request for {}.", bandwidth_probe::PYROWAVE_PATH);
+			return Ok(self
+				.may_probe(&peer_cert_fingerprint)
+				.unwrap_or_else(|| probe_response(bandwidth_probe::Probe::pyrowave())));
+		}
+		if https && request.method() == Method::GET && request.uri().path() == pace_probe::PATH {
+			tracing::debug!("Received GET request for {}.", pace_probe::PATH);
+			let peer = request.extensions().get::<PeerAddress>().map(|peer| peer.0.ip());
+			return Ok(self
+				.pace_probe(
+					request.uri().query(),
+					local_address.map(|local| local.ip()),
+					peer,
+					&peer_cert_fingerprint,
+				)
+				.await);
+		}
 		// File transfer streams files both ways, and a clip's download its file.
 		if https
 			&& let Some(route) = request.uri().path().strip_prefix(native::PREFIX)
@@ -518,11 +547,8 @@ impl Webserver {
 
 	/// `GET /bandwidth-probe`, for a paired device that may view or launch.
 	fn bandwidth_probe(&self, query: Option<&str>, peer_cert_fingerprint: &Option<String>) -> Response<ServedBody> {
-		let refusal = self
-			.verify_paired_client(peer_cert_fingerprint)
-			.or_else(|| self.verify_permission(peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH));
-		if let Some(response) = refusal {
-			return response.map(http_body_util::Either::Left);
+		if let Some(refusal) = self.may_probe(peer_cert_fingerprint) {
+			return refusal;
 		}
 		let params: HashMap<String, String> = query
 			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
@@ -530,15 +556,60 @@ impl Webserver {
 		let Some(bytes) = bandwidth_probe::requested(params.get("bytes").map(String::as_str)) else {
 			return bad_request("The bytes must be a number.".to_string()).map(http_body_util::Either::Left);
 		};
-		let mut response = Response::new(bandwidth_probe::Probe::new(bytes));
-		response.headers_mut().insert(
-			header::CONTENT_TYPE,
-			HeaderValue::from_static("application/octet-stream"),
-		);
+		probe_response(bandwidth_probe::Probe::new(bytes))
+	}
+
+	/// The refusal of a network test for a device that may not view or launch.
+	fn may_probe(&self, peer_cert_fingerprint: &Option<String>) -> Option<Response<ServedBody>> {
+		self.verify_paired_client(peer_cert_fingerprint)
+			.or_else(|| self.verify_permission(peer_cert_fingerprint, Permissions::VIEW | Permissions::LAUNCH))
+			.map(|response| response.map(http_body_util::Either::Left))
+	}
+
+	/// `GET /pyrowave-udp-probe`, while no game streams.
+	async fn pace_probe(
+		&self,
+		query: Option<&str>,
+		local: Option<IpAddr>,
+		peer: Option<IpAddr>,
+		peer_cert_fingerprint: &Option<String>,
+	) -> Response<ServedBody> {
+		if let Some(refusal) = self.may_probe(peer_cert_fingerprint) {
+			return refusal;
+		}
+		let whole = |response: Response<Full<Bytes>>| response.map(http_body_util::Either::Left);
+		let params: HashMap<String, String> = query
+			.map(|query| url::form_urlencoded::parse(query.as_bytes()).into_owned().collect())
+			.unwrap_or_default();
+		let Some(request) = pace_probe::Request::parse(&params) else {
+			return whole(bad_request(
+				"The network test's settings are outside its limits.".to_string(),
+			));
+		};
+		// Unlike a launch's, the client reads this answer's HTTP status.
+		let refused = |message: &str| {
+			let mut response = xml_error(503, message);
+			*response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+			whole(response)
+		};
+		let (Some(local), Some(peer)) = (local, peer) else {
+			return refused("The network test needs a direct connection.");
+		};
+		if !matches!(self.session_manager.get_session_context().await, Ok(None)) {
+			return refused("The network test does not run while a game streams.");
+		}
+		let port = self.session_manager.video_port().await;
+		let Some((port, answer)) = self.pace_probes.start(request, local, peer, port) else {
+			return refused("Another network test runs.");
+		};
+		let mut response = Response::new(http_body_util::Either::Right(http_body_util::Either::Left(
+			http_body_util::Either::Right(answer),
+		)));
+		let headers = response.headers_mut();
+		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+		headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+		headers.insert(pace_probe::PORT_HEADER, HeaderValue::from(port));
 		response
-			.headers_mut()
-			.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-		response.map(|probe| http_body_util::Either::Right(http_body_util::Either::Left(probe)))
 	}
 
 	async fn serve_whole(
@@ -1001,6 +1072,9 @@ impl Webserver {
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
 		response += &crate::extensions::serverinfo_fields();
+		let (fec_share, packet_cap) = self.session_manager.fec_share_and_packet_cap().await;
+		let link = local_address.map_or_else(NetworkLink::default, |local| NetworkLink::of(local.ip()));
+		response += &crate::extensions::network_fields(link, packet_cap, fec_share);
 		if let Some(dvr) = self.session_manager.dvr().await
 			&& dvr.config().enabled
 		{
@@ -1223,6 +1297,8 @@ impl Webserver {
 				.join_or_resume(params, local_address, peer_cert_fingerprint, true)
 				.await;
 		}
+		// The game needs the network, and the video's port.
+		let _no_probe = self.pace_probes.stop().await;
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
 			None => {
@@ -1863,6 +1939,20 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 		},
 		IpAddr::V4(_) => addr,
 	}
+}
+
+/// A bandwidth probe's answer.
+fn probe_response(probe: bandwidth_probe::Probe) -> Response<ServedBody> {
+	let mut response = Response::new(http_body_util::Either::Right(http_body_util::Either::Left(
+		http_body_util::Either::Left(probe),
+	)));
+	let headers = response.headers_mut();
+	headers.insert(
+		header::CONTENT_TYPE,
+		HeaderValue::from_static("application/octet-stream"),
+	);
+	headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	response
 }
 
 /// The answer to a `/resume`: where the client's RTSP handshake goes.

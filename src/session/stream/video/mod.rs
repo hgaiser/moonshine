@@ -23,6 +23,7 @@ pub(crate) mod host_timing;
 pub(crate) mod http_bitrate;
 pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
+pub mod pacing;
 mod packetizer;
 mod pipeline;
 pub(crate) mod pipeline_rates;
@@ -508,6 +509,11 @@ pub struct VideoStreamContext {
 	/// Whether HDR is HLG rather than PQ (Nightjar's `x-rl-video[0].hdrFormat`).
 	pub hlg: bool,
 
+	/// How fast the packets of a frame leave, in bits per second; `None`: as fast as they go.
+	pub pace: Option<u64>,
+	/// The packets are larger than an ordinary network carries, on a link that has room for
+	/// them: they go whole or not at all.
+	pub jumbo_packets: bool,
 	/// Whether a native client takes PyroWave frames with record framing
 	/// (`x-ss-video[0].pyrowaveFeatures:1`).
 	pub pyrowave_records: bool,
@@ -953,6 +959,16 @@ impl VideoPort {
 			socket.set_send_buffer(config.send_buffer_size);
 		}
 
+		if context.jumbo_packets {
+			socket.refuse_fragments();
+		}
+		if let Some(pace) = context.pace {
+			tracing::info!(
+				"Video packets leave at {} Mb/s, for the client's link.",
+				pace / 1_000_000
+			);
+		}
+
 		// Gate for pipeline + packet handler.
 		let start = StartSignal::new();
 
@@ -1016,6 +1032,7 @@ impl VideoPort {
 			timing.clone(),
 			context.encrypt_video,
 			keep_awake_rx,
+			context.pace.map(pacing::Pacer::new),
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1102,6 +1119,7 @@ fn spawn_handle_video_packets(
 	timing: Arc<host_timing::HostTiming>,
 	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
+	mut pacer: Option<pacing::Pacer>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1191,16 +1209,32 @@ fn spawn_handle_video_packets(
 								// The send time of each datagram, for the client's arrival reports.
 								// Taken before the send, so a full socket buffer counts as a queue.
 								let now = std::time::Instant::now();
-								for shard in shards.as_bytes().chunks(shards.shard_size().max(1)) {
-									if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
-										send_log.record(id, shard.len(), now);
+								let shard_size = shards.shard_size();
+								let record = |bytes: &[u8]| {
+									let now = std::time::Instant::now();
+									for shard in bytes.chunks(shard_size) {
+										if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
+											send_log.record(id, shard.len(), now);
+										}
 									}
-								}
+								};
 
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown.
 								let sent = stop_session_manager
-									.wrap_cancel(socket.send_batch(&shards, addr))
+									.wrap_cancel(async {
+										let Some(pacer) = pacer.as_mut() else {
+											record(shards.as_bytes());
+											return socket.send_batch(&shards, addr).await;
+										};
+										let mut failed_chunks = 0;
+										for group in shards.as_bytes().chunks(pacer.group(shard_size) * shard_size) {
+											pacer.wait(group.len() / shard_size, shard_size).await;
+											record(group);
+											failed_chunks += socket.send_part(group, shard_size, addr).await;
+										}
+										failed_chunks
+									})
 									.await;
 								last_send = tokio::time::Instant::now();
 								match sent {
@@ -1279,6 +1313,7 @@ mod tests {
 			Default::default(),
 			false,
 			watch::channel(None).1,
+			None,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1310,6 +1345,7 @@ mod tests {
 			Default::default(),
 			false,
 			watch::channel(None).1,
+			None,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

@@ -124,27 +124,36 @@ impl UdpGsoSocket {
 	/// GSO availability is re-checked on every call: quinn-udp disables it at
 	/// runtime if the kernel or NIC rejects a segmented send.
 	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
+		self.send_part(batch.as_bytes(), batch.shard_size(), addr).await
+	}
+
+	/// Send the shards in `bytes`, a part of a batch, as [`Self::send_batch`] does.
+	pub async fn send_part(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
 		if self.udp_state.max_gso_segments() > 1 {
-			self.send_batch_gso(batch, addr).await
+			self.send_gso(bytes, shard_size, addr).await
 		} else {
-			self.send_shards(batch.as_bytes(), batch.shard_size(), addr).await;
+			self.send_shards(bytes, shard_size, addr).await;
 			0
 		}
+	}
+
+	/// Send datagrams whole or not at all.
+	pub fn refuse_fragments(&self) {
+		crate::network_link::refuse_fragments(&self.socket);
 	}
 
 	/// Send a batch as GSO chunks sized to the kernel's segment and datagram
 	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
 	/// `send` masks every error except `WouldBlock` as success, silently
 	/// discarding the batch.
-	async fn send_batch_gso(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
-		let shard_size = batch.shard_size();
+	async fn send_gso(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
 		if shard_size == 0 {
 			return 0;
 		}
 		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
 
 		let mut failed_chunks = 0u32;
-		for chunk in batch.as_bytes().chunks(segments_per_send * shard_size) {
+		for chunk in bytes.chunks(segments_per_send * shard_size) {
 			let transmit = Transmit {
 				destination: addr,
 				ecn: None,
