@@ -8,7 +8,7 @@
 //! pause started u64 (Unix ms). The host answers a request with its id and sends a change no
 //! request of that client caused with id 0. Bytes after these are ignored.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -257,6 +257,44 @@ impl QuickSuspend {
 impl Status {
 	fn with_state(self, state: State) -> Self {
 		Self { state, ..self }
+	}
+}
+
+/// Quick Suspend's messages with the client that plays.
+pub(crate) struct SuspendMessages {
+	quick_suspend: Arc<QuickSuspend>,
+	changes: watch::Receiver<u64>,
+}
+
+impl SuspendMessages {
+	pub fn new(quick_suspend: Arc<QuickSuspend>) -> Self {
+		Self {
+			changes: quick_suspend.changes(),
+			quick_suspend,
+		}
+	}
+
+	/// The game's state, when another device paused it or let it go on.
+	pub fn poll(&mut self) -> Option<Vec<u8>> {
+		if !self.changes.has_changed().unwrap_or(false) {
+			return None;
+		}
+		self.changes.borrow_and_update();
+		Some(self.quick_suspend.status().encode(0))
+	}
+
+	/// Do what the client asks for, and give the answer. A game that guests play is not paused.
+	pub fn handle(&mut self, body: &[u8], guests: bool) -> Option<Vec<u8>> {
+		let request = Request::parse(body)?;
+		let status = match request.op {
+			Op::Query => self.quick_suspend.status(),
+			Op::Suspend if guests => Status::refused(Reason::GuestsActive),
+			Op::Suspend => self.quick_suspend.suspend(None),
+			Op::Resume => self.quick_suspend.resume("The device that plays"),
+		};
+		// Its own change is answered here, not sent again.
+		self.changes.borrow_and_update();
+		Some(status.encode(request.id))
 	}
 }
 

@@ -13,13 +13,13 @@ use crate::session::stream::client_ids::Connect;
 use client::Client;
 use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
 pub use guests::{GuestJoin, GuestPermission};
+use owner::OwnerFeatures;
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeysReceiver;
-use crate::session::accessibility::FocusWatch;
 use crate::session::compositor::{
 	frame::{HdrMetadata, HdrModeState},
 	input::CompositorInput,
@@ -28,7 +28,6 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
-use ferriscope::TextFieldChange;
 
 pub(crate) mod capture_timing;
 mod client;
@@ -41,6 +40,7 @@ pub(crate) mod guests;
 pub(crate) mod input;
 pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
+mod owner;
 pub(crate) mod phase_lock;
 pub(crate) mod repeat_input;
 mod roaming;
@@ -662,14 +662,12 @@ fn send_cursor(host: &mut Host, owner: &mut Client, message: cursor::Message) {
 fn owner_connected(
 	owner: &mut Client,
 	peer_id: tokio_enet::PeerId,
-	usb: Option<&mut crate::usb::UsbStream>,
+	features: &mut OwnerFeatures,
 	guest_links: &GuestLinks,
 ) {
 	owner.peer = Some(peer_id);
 	owner.repeat_input.connected();
-	if let Some(usb) = usb {
-		usb.reconnected();
-	}
+	features.connected();
 	guest_links.set_owner_connected(true);
 	owner.video.set_away(false);
 }
@@ -692,10 +690,6 @@ async fn run_control_loop(
 	quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
 	dvr: Option<Arc<crate::dvr::Dvr>>,
 ) {
-	// Stream DVR: its state goes to the client when it changes.
-	let mut dvr_changes = dvr.as_ref().map(|dvr| dvr.subscribe());
-	// Pauses of the game another device caused, for this device.
-	let mut suspend_changes = quick_suspend.as_ref().map(|quick_suspend| quick_suspend.changes());
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -716,30 +710,18 @@ async fn run_control_loop(
 		input_handler.clone(),
 		context.hdr.then_some(hdr_metadata_rx),
 	);
-	let feedback_tx = owner.feedback_tx.clone();
-	// The client's USB devices, which go with this stream.
-	let mut usb = (context.usb.as_ref()).map(|usb| usb.stream(input_handler.device_tag(), feedback_tx.clone()));
-	let mut extensions = extension::Extensions::new(
-		feedback_tx.clone(),
+	let mut features = OwnerFeatures::new(
+		&context,
+		owner.feedback_tx.clone(),
 		video_handle.clone(),
-		input_handler.compositor().clone(),
-		input_handler.permissions(),
-		context.hdr.then_some(context.display_luminance),
+		input_handler,
 		commands,
+		quick_suspend,
+		dvr,
 	);
-	// What the session's apps copy, for clipboard sync.
-	let mut copies = input_handler.compositor().copies();
-	// The cursor, for a client that draws it.
-	let mut cursor_updates = input_handler.compositor().cursor_updates();
-	// The apps' focused text field, for a client that shows its own keyboard.
-	let mut text_fields = input_handler.compositor().text_fields();
-	let mut wayland_field = TextFieldChange::Lowered;
-	// The same for X11 apps, while the client wants to know.
-	let mut focus_watch: Option<FocusWatch> = None;
 
 	// Moves the session when the client's address changes.
 	let mut roaming = roaming::Roaming::new();
-	let app_focused = input_handler.compositor().app_focused();
 	// Peers that connected without connect data. Anybody can, so the client takes its place only
 	// once a message of it opens with its key.
 	let mut unproven: HashSet<tokio_enet::PeerId> = HashSet::new();
@@ -783,125 +765,16 @@ async fn run_control_loop(
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
 			guest_links.set_owner_connected(false);
 			// The cursor and the frame timing go back to the session, for the browser.
-			extensions.client_left();
+			features.left();
 			owner.stream.reset();
 			owner.send_termination(&mut host);
 			owner.peer = None;
 		}
 
-		// The apps' copies, for a client that syncs the clipboard.
-		loop {
-			match copies.try_recv() {
-				Ok(copy) => {
-					if let Some(command) = extensions.copied(&copy) {
-						let _ = feedback_tx.try_send(command);
-					}
-				},
-				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-				Err(_) => break,
-			}
-		}
-
-		// The apps' text fields, for a client that asked for their notices. Only the newest state
-		// goes, so a move from one field to the next keeps the client's keyboard up, and changes
-		// lost to a lag cannot leave it in a stale state.
-		let mut field = None;
-		loop {
-			match text_fields.try_recv() {
-				Ok(change) => field = Some(change),
-				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-				Err(_) => break,
-			}
-		}
-		if !extensions.wants_text_fields() {
-			focus_watch = None;
-		} else if focus_watch.is_none() {
-			focus_watch = context.sandbox_root.clone().map(FocusWatch::new);
-			wayland_field = TextFieldChange::Lowered;
-		}
-		let x11_changed = focus_watch
-			.as_ref()
-			.is_some_and(|watch| watch.changes.has_changed().unwrap_or(false));
-		if field.is_some() || x11_changed {
-			wayland_field = field.unwrap_or(wayland_field);
-			let x11_field = focus_watch.as_mut().map(|watch| *watch.changes.borrow_and_update());
-			// The compositor knows more about a field than the accessibility bus, but some apps
-			// (GTK 3) do not tell it that a field is for a password.
-			let change = match (wayland_field, x11_field) {
-				(TextFieldChange::Lowered, Some(x11_field)) => x11_field,
-				(_, Some(TextFieldChange::Raised(x11_field))) if x11_field.sensitive => {
-					TextFieldChange::Raised(x11_field)
-				},
-				_ => wayland_field,
-			};
-			if let Some(command) = extensions.text_field(&change) {
-				let _ = feedback_tx.try_send(command);
-			}
-		}
-
-		// The cursor's changes, for a client that draws it. Only the newest position goes.
-		let mut position = None;
-		loop {
-			let update = match cursor_updates.try_recv() {
-				Ok(update) => update,
-				Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-					// Changes were lost: ask for the whole state again.
-					if extensions.cursor_active() {
-						input_handler.compositor().set_cursor_separate(true);
-					}
-					continue;
-				},
-				Err(_) => break,
-			};
-			if matches!(update, ferriscope::CursorUpdate::Position { .. }) {
-				position = Some(update);
-				continue;
-			}
-			// A position before a change of look goes first.
-			for update in position.take().into_iter().chain([update]) {
-				for message in extensions.cursor(&update) {
-					send_cursor(&mut host, &mut owner, message);
-				}
-			}
-		}
-		if let Some(update) = position {
-			for message in extensions.cursor(&update) {
-				send_cursor(&mut host, &mut owner, message);
-			}
-		}
-
-		if owner.peer.is_some()
-			&& let Some(body) = context
-				.launch_curtain
-				.poll(*app_focused.borrow(), std::time::Instant::now())
-		{
-			tracing::debug!("Sending the launch curtain's state, phase {}.", body[1]);
-			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
-				kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
-				body,
-			});
-		}
-
-		// A change of the DVR (a clip or recording from here or from the native API).
-		if let (Some(dvr), Some(changes)) = (dvr.as_ref(), dvr_changes.as_mut())
-			&& changes.has_changed().unwrap_or(false)
-		{
-			changes.borrow_and_update();
-			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
-				kind: crate::dvr::message::MESSAGE,
-				body: crate::dvr::message::state(0, &dvr.status()),
-			});
-		}
-
-		// A pause or resume from another device (the native API).
-		if let (Some(quick_suspend), Some(changes)) = (quick_suspend.as_ref(), suspend_changes.as_mut())
-			&& changes.has_changed().unwrap_or(false)
-		{
-			changes.borrow_and_update();
-			let _ = feedback_tx.try_send(FeedbackCommand::Extension {
-				kind: crate::session::quick_suspend::MESSAGE,
-				body: quick_suspend.status().encode(0),
-			});
+		// What changed in the session, for the owner's device.
+		features.poll(owner.peer.is_some());
+		for message in features.cursor() {
+			send_cursor(&mut host, &mut owner, message);
 		}
 
 		// Send what waits for each client, with its keys.
@@ -910,7 +783,7 @@ async fn run_control_loop(
 				pad_sound_at = Some(Instant::now());
 			}
 			client.confirm_input(&mut host, Instant::now());
-			client.send_hdr(&mut host, || extensions.hdr_fallback());
+			client.send_hdr(&mut host, || features.hdr_fallback());
 		}
 
 		// Wake up for a confirmation of repeated input that is due before.
@@ -947,7 +820,7 @@ async fn run_control_loop(
 						unproven.insert(peer_id);
 					},
 					Connect::Ours => {
-						owner_connected(&mut owner, peer_id, usb.as_mut(), &guest_links);
+						owner_connected(&mut owner, peer_id, &mut features, &guest_links);
 					},
 					Connect::Other => match guest_links.find(data) {
 						Some(link) => {
@@ -979,7 +852,7 @@ async fn run_control_loop(
 					owner.peer = None;
 					guest_links.set_owner_connected(false);
 					video_handle.set_away(true);
-					extensions.client_left();
+					features.left();
 					owner.stream.reset();
 				}
 			},
@@ -1032,7 +905,7 @@ async fn run_control_loop(
 					continue;
 				};
 				if unproven.remove(&peer_id) {
-					owner_connected(&mut owner, peer_id, usb.as_mut(), &guest_links);
+					owner_connected(&mut owner, peer_id, &mut features, &guest_links);
 				}
 				// A message of a connection the client left would count for the one it has now.
 				if owner.peer != Some(peer_id) {
@@ -1050,81 +923,11 @@ async fn run_control_loop(
 					ControlMessage::Ping => {
 						keepalive.touch();
 					},
-					ControlMessage::Extension {
-						kind: crate::usb::message::MESSAGE,
-						body,
-					} if usb.is_some() => {
-						if let Some(usb) = &usb {
-							usb.message(body, input_handler.may_send_all_input());
-						}
-					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
 					},
-					ControlMessage::Extension {
-						kind: capture_timing::CLOCK_REQUEST_MESSAGE,
-						body,
-					} if context.capture_timing => {
-						if let Some(reply) = capture_timing::clock_reply(body, Instant::now()) {
-							owner.extension(capture_timing::CLOCK_REPLY_MESSAGE, reply.to_vec());
-						}
-					},
-					ControlMessage::Extension {
-						kind: crate::dvr::message::MESSAGE,
-						body,
-					} if dvr.is_some() => {
-						use crate::dvr::message::{self, Op, Request};
-						if let Some(request) = Request::parse(body) {
-							// A clip takes a while: its answer comes from its own task.
-							let dvr = dvr.clone().expect("checked");
-							let answers = feedback_tx.clone();
-							tokio::spawn(async move {
-								let body = match request.op {
-									Op::Query => message::state(request.id, &dvr.status()),
-									Op::StartRecord => match dvr.start_recording() {
-										Ok(()) => message::state(request.id, &dvr.status()),
-										Err(reason) => message::clip(request.id, &Err(reason)),
-									},
-									Op::SaveClip => {
-										let seconds = (request.seconds > 0).then_some(u32::from(request.seconds));
-										message::clip(request.id, &dvr.save_clip(seconds).await)
-									},
-									Op::StopRecord => message::clip(request.id, &dvr.stop_recording().await),
-								};
-								let _ = answers
-									.send(FeedbackCommand::Extension {
-										kind: message::MESSAGE,
-										body,
-									})
-									.await;
-							});
-						}
-					},
-					ControlMessage::Extension {
-						kind: crate::session::quick_suspend::MESSAGE,
-						body,
-					} if quick_suspend.is_some() => {
-						use crate::session::quick_suspend::{Op, Reason, Request, Status};
-						let quick_suspend = quick_suspend.as_ref().expect("checked");
-						if let Some(request) = Request::parse(body) {
-							let status = match request.op {
-								Op::Query => quick_suspend.status(),
-								Op::Suspend if !guests.is_empty() => Status::refused(Reason::GuestsActive),
-								Op::Suspend => quick_suspend.suspend(None),
-								Op::Resume => quick_suspend.resume("The device that plays"),
-							};
-							// Its own change is answered here, not sent again.
-							if let Some(changes) = suspend_changes.as_mut() {
-								changes.borrow_and_update();
-							}
-							let _ = feedback_tx.try_send(FeedbackCommand::Extension {
-								kind: crate::session::quick_suspend::MESSAGE,
-								body: status.encode(request.id),
-							});
-						}
-					},
 					ControlMessage::Extension { kind, body } => {
-						extensions.handle(kind, body);
+						features.handle(kind, body, !guests.is_empty());
 					},
 					skipped_message => {
 						tracing::trace!("Skipped control message: {skipped_message:?}");
@@ -1136,7 +939,7 @@ async fn run_control_loop(
 		}
 	}
 
-	extensions.client_left();
+	features.left();
 	owner.stream.reset();
 	tracing::debug!("Control stream stopped.");
 

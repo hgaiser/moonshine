@@ -8,7 +8,12 @@
 //! used u64, quota u64. A clip's result (kind 3): outcome u8 (0 saved, 1 refused, 2 failed),
 //! reason u8, seconds u16, bytes u64, id length u16, id.
 
-use super::{Clip, Reason, Status};
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, watch};
+
+use super::{Clip, Dvr, Reason, Status};
+use crate::session::stream::control::FeedbackCommand;
 
 /// The message type, both ways.
 pub const MESSAGE: u16 = 0x554A;
@@ -98,6 +103,55 @@ pub fn clip(id: u32, result: &Result<Clip, Reason>) -> Vec<u8> {
 		},
 	}
 	out
+}
+
+/// The DVR's messages with the client of one stream.
+pub(crate) struct DvrMessages {
+	dvr: Arc<Dvr>,
+	changes: watch::Receiver<u64>,
+	answers: mpsc::Sender<FeedbackCommand>,
+}
+
+impl DvrMessages {
+	pub fn new(dvr: Arc<Dvr>, answers: mpsc::Sender<FeedbackCommand>) -> Self {
+		Self {
+			changes: dvr.subscribe(),
+			dvr,
+			answers,
+		}
+	}
+
+	/// The DVR's state, when it changed (a clip or recording from here or from the native API).
+	pub fn poll(&mut self) -> Option<Vec<u8>> {
+		if !self.changes.has_changed().unwrap_or(false) {
+			return None;
+		}
+		self.changes.borrow_and_update();
+		Some(state(0, &self.dvr.status()))
+	}
+
+	/// Do what the client asks for. A clip takes a while, so the answer comes from its own task.
+	pub fn handle(&self, body: &[u8]) {
+		let Some(request) = Request::parse(body) else {
+			return;
+		};
+		let (dvr, answers) = (self.dvr.clone(), self.answers.clone());
+		tokio::spawn(async move {
+			let body = match request.op {
+				Op::Query => state(request.id, &dvr.status()),
+				Op::StartRecord => match dvr.start_recording() {
+					Ok(()) => state(request.id, &dvr.status()),
+					Err(reason) => clip(request.id, &Err(reason)),
+				},
+				Op::SaveClip => {
+					let seconds = (request.seconds > 0).then_some(u32::from(request.seconds));
+					clip(request.id, &dvr.save_clip(seconds).await)
+				},
+				Op::StopRecord => clip(request.id, &dvr.stop_recording().await),
+			};
+			let _ = answers.send(FeedbackCommand::Extension { kind: MESSAGE, body }).await;
+		});
+	}
 }
 
 #[cfg(test)]

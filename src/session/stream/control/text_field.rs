@@ -42,7 +42,13 @@
 //! notices off and on never sees a serial go back. A change that repeats the last notice is not
 //! sent again.
 
+use std::path::PathBuf;
+
 use ferriscope::{TextField, TextFieldChange, TextPurpose};
+use tokio::sync::broadcast;
+
+use super::owner::next;
+use crate::session::accessibility::FocusWatch;
 
 /// Control message type of the request and the notices.
 pub const TEXT_FIELD_MESSAGE: u16 = 0x553B;
@@ -159,6 +165,56 @@ fn describe(field: &TextField) -> (u8, u8) {
 		bits |= flags::ENTER_SUBMITS;
 	}
 	(input_type, bits)
+}
+
+/// The apps' focused text field: what the compositor knows of it, and for X11 apps what the
+/// session's accessibility bus says, while the client wants to know.
+pub(crate) struct FocusedField {
+	changes: broadcast::Receiver<TextFieldChange>,
+	wayland: TextFieldChange,
+	x11: Option<FocusWatch>,
+	/// The file system of the app's sandbox, where the accessibility bus is.
+	sandbox_root: Option<PathBuf>,
+}
+
+impl FocusedField {
+	pub fn new(changes: broadcast::Receiver<TextFieldChange>, sandbox_root: Option<PathBuf>) -> Self {
+		Self {
+			changes,
+			wayland: TextFieldChange::Lowered,
+			x11: None,
+			sandbox_root,
+		}
+	}
+
+	/// The field now, when it changed since the last call. Only the newest state counts, so a move
+	/// from one field to the next keeps the client's keyboard up, and changes lost to a lag cannot
+	/// leave it in a stale state.
+	pub fn poll(&mut self, wanted: bool) -> Option<TextFieldChange> {
+		let mut change = None;
+		while let Some(newer) = next(&mut self.changes, || {}) {
+			change = Some(newer);
+		}
+		if !wanted {
+			self.x11 = None;
+		} else if self.x11.is_none() {
+			self.x11 = self.sandbox_root.clone().map(FocusWatch::new);
+			self.wayland = TextFieldChange::Lowered;
+		}
+		let x11_changed = (self.x11.as_ref()).is_some_and(|watch| watch.changes.has_changed().unwrap_or(false));
+		if change.is_none() && !x11_changed {
+			return None;
+		}
+		self.wayland = change.unwrap_or(self.wayland);
+		let x11 = (self.x11.as_mut()).map(|watch| *watch.changes.borrow_and_update());
+		// The compositor knows more about a field than the accessibility bus, but some apps (GTK 3)
+		// do not tell it that a field is for a password.
+		Some(match (self.wayland, x11) {
+			(TextFieldChange::Lowered, Some(x11)) => x11,
+			(_, Some(TextFieldChange::Raised(x11))) if x11.sensitive => TextFieldChange::Raised(x11),
+			_ => self.wayland,
+		})
+	}
 }
 
 #[cfg(test)]
