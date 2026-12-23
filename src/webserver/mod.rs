@@ -57,8 +57,10 @@ pub mod files;
 mod folders;
 mod hub;
 mod native;
+mod network_path;
 mod pairing;
 mod pake;
+mod wake;
 
 /// Configuration for the embedded webserver.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -617,6 +619,20 @@ impl Webserver {
 					}
 					pake::finish(request, &peer_cert_fingerprint, &self.client_manager).await
 				},
+				(&Method::GET, network_path::PATH) => {
+					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					let peer = request.extensions().get::<PeerAddress>().map(|peer| peer.0.ip());
+					native::json_response(StatusCode::OK, &network_path::answer(peer).await)
+				},
+				(&Method::GET, path) if path.strip_prefix(native::PREFIX) == Some("wake") => {
+					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
+						return Ok(resp);
+					}
+					let local = local_address.map(|address| address.ip());
+					native::json_response(StatusCode::OK, &wake::status(local))
+				},
 				(_, path) if path.starts_with(native::PREFIX) => self.native_api(request, &peer_cert_fingerprint).await,
 				(&Method::GET, crate::power::CAPABILITIES_PATH) => self.power_offer(&peer_cert_fingerprint).await,
 				(&Method::POST, crate::power::SLEEP_PATH) => self.sleep(request, &peer_cert_fingerprint).await,
@@ -975,6 +991,7 @@ impl Webserver {
 			// Nightjar's native API: restart and shut down, and the library and session it reads
 			// with them.
 			response += &format!("<NativeApiVersion>{}</NativeApiVersion>", native::VERSION);
+			response += &format!("<NetworkPathVersion>{}</NetworkPathVersion>", network_path::VERSION);
 		}
 		// Why the host ended this device's stream (it removed a guest, or the game ended), as
 		// Rubylight tells it: Nightjar shows it, and does not try to stream again.
@@ -1344,6 +1361,28 @@ impl Webserver {
 			tracing::info!("The application streams in SDR only; the client asked for HDR.");
 		}
 		let hdr = hdr && limits.hdr;
+
+		// A client that asks its user before it closes the running game says whether they agreed.
+		if let Some(agreed) = params.get("rlConfirmReplace").map(|value| value == "1")
+			&& let Some(running) = self.session_manager.status().await
+		{
+			let own = running.client.is_some() && running.client == peer_cert_fingerprint;
+			if !native::may_close_game(own, self.device_permissions(&peer_cert_fingerprint)) {
+				return xml_error(
+					403,
+					"Another device started the running app, and this device may not close it.",
+				);
+			}
+			if !agreed {
+				tracing::info!("An app runs already; the client asks whether to close it.");
+				return xml_error(410, REPLACE_PROMPT);
+			}
+			tracing::info!("The client confirmed to close the running app for another one.");
+			if self.session_manager.stop_session().await.is_err() {
+				return xml_error(500, "The running app could not be closed.");
+			}
+		}
+
 		let initialize_result = self
 			.session_manager
 			.initialize_session(SessionContext {
@@ -1902,6 +1941,11 @@ fn text_response(status: StatusCode, message: &'static str) -> Response<Full<Byt
 		.body(Full::new(Bytes::from(message)))
 		.unwrap()
 }
+
+/// Asks a client to confirm that the running app closes. Nightjar knows the question by its exact
+/// words, which are Rubylight's.
+const REPLACE_PROMPT: &str =
+	"An app is already running. Launch this app again within 60 seconds to confirm that you want to close it.";
 
 fn xml_error(status_code: u16, message: &str) -> Response<Full<Bytes>> {
 	// Always return HTTP 200 so that Moonlight (Qt) reads the response body.

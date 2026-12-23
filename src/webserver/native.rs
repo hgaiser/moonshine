@@ -194,11 +194,16 @@ impl SessionAction {
 	}
 }
 
+/// Whether a device may close the running game: its own with the launch permission, and anyone's
+/// with Host control.
+pub(super) fn may_close_game(own: bool, permissions: Permissions) -> bool {
+	permissions.allows(Permissions::HOST_CONTROL) || (own && permissions.allows(Permissions::LAUNCH))
+}
+
 /// The session actions for the caller, `owner` as [`session`] says it. The device that plays may
 /// disconnect (the game runs on), and end the session or close the game with the launch
 /// permission; a device with Host control may close the game anyone plays.
 fn actions(owner: &str, streaming: bool, permissions: Permissions) -> Vec<SessionAction> {
-	let host_control = permissions.allows(Permissions::HOST_CONTROL);
 	let launch = permissions.allows(Permissions::LAUNCH);
 	let own = owner == "you";
 	let owner_only = |allowed: bool| {
@@ -210,7 +215,7 @@ fn actions(owner: &str, streaming: bool, permissions: Permissions) -> Vec<Sessio
 			None
 		}
 	};
-	let close = if host_control || (own && launch) {
+	let close = if may_close_game(own, permissions) {
 		None
 	} else if own {
 		Some("permission_required")
@@ -567,6 +572,7 @@ impl Webserver {
 			"session",
 			"session.continue_here",
 			"session.close_game",
+			"wake",
 			"clipboard.image",
 			"session.mic_only",
 			"audio.night_mode",
