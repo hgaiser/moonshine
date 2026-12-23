@@ -22,6 +22,7 @@
 //! This uses `open_tree` and `move_mount` (Linux 5.2). It must run single-threaded: `setns` into a
 //! user namespace refuses a process with more than one thread.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -291,7 +292,8 @@ impl DeviceHelper {
 	/// One process for each mount namespace in the sandbox, other than the sandbox's own.
 	fn nested_namespaces(&self) -> Vec<i32> {
 		let own = self.namespace_id(self.init_pid);
-		let mut seen = std::collections::HashSet::new();
+		let mut children = self.children();
+		let mut seen = HashSet::new();
 		let mut pids = Vec::new();
 		let mut stack = vec![self.init_pid];
 		while let Some(pid) = stack.pop() {
@@ -301,7 +303,7 @@ impl DeviceHelper {
 			{
 				pids.push(pid);
 			}
-			stack.extend(self.children(pid));
+			stack.extend(children.remove(&pid).unwrap_or_default());
 		}
 		pids
 	}
@@ -314,14 +316,16 @@ impl DeviceHelper {
 		(result == 0).then_some(stat.st_ino)
 	}
 
-	fn children(&self, pid: i32) -> Vec<i32> {
-		let mut children = Vec::new();
-		let Ok(tasks) = read_dir_at(&self.host_proc, &format!("{pid}/task")) else {
-			return children;
-		};
-		for task in tasks {
-			if let Ok(text) = read_at(&self.host_proc, &format!("{pid}/task/{task}/children")) {
-				children.extend(text.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
+	/// The children of each process, by the parent in its `<pid>/stat`. Not `<pid>/task/<tid>/children`:
+	/// kernels without `CONFIG_PROC_CHILDREN` (Unraid's, for one) do not have it.
+	fn children(&self) -> HashMap<i32, Vec<i32>> {
+		let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+		for entry in read_dir_at(&self.host_proc, ".").unwrap_or_default() {
+			if let Ok(pid) = entry.parse::<i32>()
+				&& let Ok(stat) = read_at(&self.host_proc, &format!("{pid}/stat"))
+				&& let Some(parent) = parent_of(&stat)
+			{
+				children.entry(parent).or_default().push(pid);
 			}
 		}
 		children
@@ -436,12 +440,20 @@ fn openat(dir: &OwnedFd, path: &str, flags: libc::c_int) -> io::Result<OwnedFd> 
 	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// The parent pid in the text of `/proc/<pid>/stat`. The command name (field 2) is in parentheses
+/// and can hold spaces and `)`, so the fields are counted from its last `)`: state, then ppid.
+fn parent_of(stat: &str) -> Option<i32> {
+	let rest = &stat[stat.rfind(')')? + 1..];
+	rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Read a file relative to an fd. Not UTF-8 is fine: the kernel can cut a process's name in the
+/// middle of a character.
 fn read_at(dir: &OwnedFd, path: &str) -> io::Result<String> {
-	let fd = openat(dir, path, libc::O_RDONLY)?;
-	let mut file = std::fs::File::from(fd);
-	let mut text = String::new();
-	io::Read::read_to_string(&mut file, &mut text)?;
-	Ok(text)
+	let mut file = std::fs::File::from(openat(dir, path, libc::O_RDONLY)?);
+	let mut bytes = Vec::new();
+	io::Read::read_to_end(&mut file, &mut bytes)?;
+	Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// List a directory relative to an fd. Paths such as `/proc/self/fd/N` do not work here: after
@@ -503,6 +515,15 @@ mod tests {
 			std::fs::remove_file(&mounted).unwrap();
 		}
 	}
+
+	#[test]
+	fn parent_of_stat() {
+		assert_eq!(parent_of("353 (steam) S 313 353 1 0 -1"), Some(313));
+		// A command name with spaces and parentheses.
+		assert_eq!(parent_of("42 (a b) (c)) R 7 42 1 0"), Some(7));
+		assert_eq!(parent_of("garbage"), None);
+	}
+
 	#[test]
 	fn requests_are_parsed() {
 		assert_eq!(

@@ -69,6 +69,21 @@ pub const CODEC_HEVC_REXT_8444: u32 = 0x00080000;
 pub const CODEC_HEVC_REXT_10444: u32 = 0x00100000;
 pub const CODEC_AV1_HIGH_8444: u32 = 0x00200000;
 pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
+// PyroWave, as Nightjar reads it from `ServerCodecModeSupport`.
+pub const CODEC_PYROWAVE: u32 = 0x00800000;
+pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
+pub const CODEC_PYROWAVE_MAIN10: u32 = 0x02000000;
+pub const CODEC_PYROWAVE_MAIN10_444: u32 = 0x04000000;
+
+/// The PyroWave bits of `ServerCodecModeSupport`: 8-bit with a GPU that runs PyroWave, 10-bit
+/// with HDR as well.
+pub fn pyrowave_codecs(pyrowave_supported: bool, hdr_supported: bool) -> u32 {
+	match (pyrowave_supported, hdr_supported) {
+		(false, _) => 0,
+		(true, false) => CODEC_PYROWAVE | CODEC_PYROWAVE_444,
+		(true, true) => CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_MAIN10 | CODEC_PYROWAVE_MAIN10_444,
+	}
+}
 
 impl HealthReport {
 	fn add(&mut self, name: &'static str, outcome: CheckOutcome, message: String, duration_ms: u64) {
@@ -318,6 +333,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 		check_dirs(&mut report, config);
 	}
 	check_sandbox(&mut report);
+	check_audio_server(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -704,10 +720,10 @@ fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>) {
 
 	report.supported_codecs = supported;
 
-	// PyroWave runs on compute shaders, for the browser stream only.
+	// PyroWave runs on compute shaders, for the browser stream and Nightjar clients.
 	report.pyrowave_supported = ctx.supports_pyrowave();
 	if report.pyrowave_supported {
-		names.push("PyroWave (browser only)");
+		names.push("PyroWave (browser and Nightjar)");
 	}
 
 	if names.is_empty() {
@@ -941,6 +957,28 @@ const ISOLATION_RULE_PATHS: &[&str] = &[
 /// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
 /// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
 /// `moonshine` group that rule gives them to.
+/// Each session runs a PipeWire and a WirePlumber of its own: the applications' audio server.
+fn check_audio_server(report: &mut HealthReport) {
+	let start = Instant::now();
+	match crate::session::stream::audio::pipewire::daemon::check_wireplumber() {
+		Ok((major, minor, patch)) => report.add_passed(
+			"Audio server",
+			format!("pipewire and WirePlumber {major}.{minor}.{patch} are installed"),
+			start.elapsed().as_millis() as u64,
+		),
+		Err(e) => report.add_failed(
+			"Audio server",
+			format!(
+				"  {e}. Each session runs its own pipewire and wireplumber (0.5 or later) for the applications' audio.\n  \
+				 Debian/Ubuntu: `sudo apt install pipewire wireplumber`\n  \
+				 Fedora: `sudo dnf install pipewire wireplumber`\n  \
+				 Arch: `sudo pacman -S pipewire wireplumber`"
+			),
+			start.elapsed().as_millis() as u64,
+		),
+	}
+}
+
 fn check_sandbox(report: &mut HealthReport) {
 	let start = Instant::now();
 	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;

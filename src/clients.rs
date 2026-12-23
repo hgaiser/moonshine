@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,23 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::Notify;
 use x509_parser::prelude::*;
+use zeroize::Zeroizing;
 
+use crate::pake::{self, PakeHost};
 use crate::state::PersistentState;
+
+/// How a pending client pairs.
+pub(crate) enum PairingKind {
+	/// Moonlight's pairing: the PIN becomes an AES key with the client's salt.
+	Legacy,
+	/// Nightjar's PAKE pairing: the PIN goes into a SPAKE2 exchange.
+	Pake {
+		/// The PIN, once the user typed it.
+		pin: Option<Zeroizing<String>>,
+		/// The fingerprint of the client certificate of the request.
+		client: pake::Fingerprint,
+	},
+}
 
 /// A client that is not yet paired, but in the pairing process.
 pub(crate) struct PendingClient {
@@ -49,13 +65,26 @@ pub(crate) struct PendingClient {
 
 	/// When the client asked to pair.
 	pub(crate) since: SystemTime,
+
+	/// How the client pairs.
+	pub(crate) kind: PairingKind,
+
+	/// The name the device sent for itself, if any.
+	pub(crate) name: String,
+
+	/// Where the request came from.
+	pub(crate) address: Option<std::net::IpAddr>,
 }
 
 impl PendingClient {
 	/// Whether the client still waits for its PIN: it has none yet, and asked recently enough
 	/// that it hasn't given up.
 	fn waits_for_pin(&self) -> bool {
-		self.key.is_none() && self.since.elapsed().is_ok_and(|age| age < PAIRING_REQUEST_TIMEOUT)
+		let has_pin = match &self.kind {
+			PairingKind::Legacy => self.key.is_some(),
+			PairingKind::Pake { pin, .. } => pin.is_some(),
+		};
+		!has_pin && self.since.elapsed().is_ok_and(|age| age < PAIRING_REQUEST_TIMEOUT)
 	}
 
 	/// Store the key made from the PIN, and wake the pairing request that waits for it.
@@ -81,6 +110,91 @@ pub struct PairingRequest {
 
 	/// When the client asked to pair.
 	pub since: SystemTime,
+
+	/// The name the device sent for itself; empty when it sent none.
+	pub name: String,
+
+	/// Where the request came from.
+	pub address: Option<std::net::IpAddr>,
+}
+
+/// What a paired device may do, as a bit mask. The bits are Apollo's (`crypto::PERM`), which
+/// Nightjar and other clients read from the `Permission` field of `/serverinfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Permissions(pub u32);
+
+impl Permissions {
+	/// Controller input.
+	pub const CONTROLLER: u32 = 1 << 8;
+	/// Touch input.
+	pub const TOUCH: u32 = 1 << 9;
+	/// Pen input.
+	pub const PEN: u32 = 1 << 10;
+	/// Mouse input.
+	pub const MOUSE: u32 = 1 << 11;
+	/// Keyboard input.
+	pub const KEYBOARD: u32 = 1 << 12;
+	/// Write the host's clipboard.
+	pub const CLIPBOARD_SET: u32 = 1 << 16;
+	/// Read the host's clipboard.
+	pub const CLIPBOARD_READ: u32 = 1 << 17;
+	/// Send files to the transfer folder (`[files] transfer`). Off unless the user turns it on.
+	pub const FILE_UPLOAD: u32 = 1 << 18;
+	/// Take files from the transfer folder. Off unless the user turns it on.
+	pub const FILE_DOWNLOAD: u32 = 1 << 19;
+	/// Run the commands the user named in the config (`crate::server_commands`). Off unless the
+	/// user turns it on.
+	pub const SERVER_COMMAND: u32 = 1 << 20;
+	/// See the applications.
+	pub const LIST: u32 = 1 << 24;
+	/// Watch the running stream (resume it).
+	pub const VIEW: u32 = 1 << 25;
+	/// Start and stop applications.
+	pub const LAUNCH: u32 = 1 << 26;
+	/// Approve and deny other devices' pairing requests (Nightjar's "Approve new devices").
+	/// Moonshine's own bit, which `/serverinfo` leaves out; off unless the user turns it on.
+	pub const APPROVE_PAIRING: u32 = 1 << 30;
+	/// Control this computer (Nightjar's Host control): close the game another device plays, and
+	/// approve new devices. Moonshine's own bit, which `/serverinfo` leaves out; off unless the
+	/// user turns it on.
+	pub const HOST_CONTROL: u32 = 1 << 29;
+
+	/// Every input.
+	pub const INPUT: u32 = Self::CONTROLLER | Self::TOUCH | Self::PEN | Self::MOUSE | Self::KEYBOARD;
+	/// The bits a running session checks: input and the clipboard.
+	pub const SESSION: u32 = Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ;
+	/// The bits a device's stream checks: those of the session and server commands.
+	pub const STREAM: u32 = Self::SESSION | Self::SERVER_COMMAND;
+	/// Every Apollo permission Moonshine knows: what a new device gets.
+	pub const ALL: Permissions =
+		Permissions(Self::INPUT | Self::CLIPBOARD_SET | Self::CLIPBOARD_READ | Self::LIST | Self::VIEW | Self::LAUNCH);
+	/// Every Apollo permission Moonshine knows, server commands included.
+	pub const APOLLO: Permissions =
+		Permissions(Self::ALL.0 | Self::SERVER_COMMAND | Self::FILE_UPLOAD | Self::FILE_DOWNLOAD);
+	/// Every permission Moonshine knows, its own included.
+	pub const KNOWN: Permissions = Permissions(Self::APOLLO.0 | Self::APPROVE_PAIRING | Self::HOST_CONTROL);
+
+	/// Whether any bit of `mask` is allowed.
+	pub fn allows(self, mask: u32) -> bool {
+		self.0 & mask != 0
+	}
+
+	/// Only the bits Moonshine knows.
+	pub fn known(self) -> Self {
+		Self(self.0 & Self::KNOWN.0)
+	}
+
+	/// Only Apollo's bits, as `/serverinfo` gives them.
+	pub fn apollo(self) -> Self {
+		Self(self.0 & Self::APOLLO.0)
+	}
+}
+
+impl Default for Permissions {
+	fn default() -> Self {
+		Self::ALL
+	}
 }
 
 /// A paired device.
@@ -97,10 +211,16 @@ pub struct PairedDevice {
 
 	/// When the device last made a request, if known.
 	pub last_seen: Option<SystemTime>,
+
+	/// What the device may do.
+	pub permissions: Permissions,
+
+	/// The sandbox profile that Steam uses for this device.
+	pub steam_profile: Option<String>,
 }
 
 /// How long a pairing request waits for its PIN before it is no longer listed.
-const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How often a device's last-seen time is saved to disk while it makes requests.
 const LAST_SEEN_SAVE_INTERVAL_SECS: u64 = 10 * 60;
@@ -120,19 +240,75 @@ fn from_unix_secs(secs: u64) -> Option<SystemTime> {
 #[derive(Clone)]
 pub struct ClientManager {
 	pending_clients: Arc<RwLock<BTreeMap<String, PendingClient>>>,
+	pake: Arc<Mutex<PakeHost>>,
+	/// The one-time PIN the control panel made, while it waits.
+	one_time: Arc<Mutex<crate::one_time_pin::OneTimePin>>,
 	state: PersistentState,
 	server_cert_pem: String,
 	server_private_key_pem: String,
 }
 
+/// Why a PAKE pairing request is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PakeRequestError {
+	/// A request with the same unique id waits for its PIN.
+	InProgress,
+	/// The lock of the pending requests is poisoned.
+	Internal,
+}
+
 impl ClientManager {
 	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
+		Self::with_state(server_cert_pem, server_private_key_pem, PersistentState::new()?)
+	}
+
+	fn with_state(server_cert_pem: String, server_private_key_pem: String, state: PersistentState) -> Result<Self, ()> {
+		let host_fingerprint = pake::leaf_fingerprint(&server_cert_pem)
+			.ok_or_else(|| tracing::error!("The server certificate has no certificate to pair with."))?;
 		Ok(Self {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
-			state: PersistentState::new()?,
+			pake: Arc::new(Mutex::new(PakeHost::new(host_fingerprint))),
+			one_time: Default::default(),
+			state,
 			server_cert_pem,
 			server_private_key_pem,
 		})
+	}
+
+	/// Make a one-time PIN, which replaces the one that waits.
+	pub fn create_one_time_pin(&self) -> Result<crate::one_time_pin::Shown, ()> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.create(std::time::Instant::now())
+	}
+
+	/// The one-time PIN that waits, if any.
+	pub fn one_time_pin(&self) -> Option<crate::one_time_pin::Shown> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.shown(std::time::Instant::now())
+	}
+
+	/// Stop the one-time PIN that waits.
+	pub fn cancel_one_time_pin(&self) {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.cancel();
+	}
+
+	/// A client's one-time PIN answer for its `salt`: the PIN, used up, when it matches.
+	pub(crate) fn redeem_one_time_pin(
+		&self,
+		salt: &[u8],
+		auth: &str,
+	) -> Result<Zeroizing<String>, crate::one_time_pin::Refusal> {
+		self.one_time
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.redeem(salt, auth, std::time::Instant::now())
 	}
 
 	pub fn persistent_state(&self) -> &PersistentState {
@@ -162,6 +338,8 @@ impl ClientManager {
 			.map(|client| PairingRequest {
 				id: client.id.clone(),
 				since: client.since,
+				name: client.name.clone(),
+				address: client.address,
 			})
 			.collect();
 		requests.sort_by_key(|request| request.since);
@@ -179,6 +357,8 @@ impl ClientManager {
 				name: record.name,
 				paired_at: from_unix_secs(record.paired_at),
 				last_seen: from_unix_secs(record.last_seen),
+				permissions: record.permissions,
+				steam_profile: record.steam_profile,
 			})
 			.collect())
 	}
@@ -188,6 +368,37 @@ impl ClientManager {
 		let name = name.trim().to_string();
 		self.state
 			.update_device(fingerprint, |record| record.name = name, |_, _| true)
+	}
+
+	/// Set what a paired device may do. Returns whether the device is paired.
+	pub fn set_permissions(&self, fingerprint: &str, permissions: Permissions) -> Result<bool, ()> {
+		let permissions = permissions.known();
+		self.state
+			.update_device(fingerprint, |record| record.permissions = permissions, |_, _| true)
+	}
+
+	/// Set the sandbox profile that Steam uses for a paired device. Returns whether the device is
+	/// paired.
+	pub fn set_steam_profile(&self, fingerprint: &str, profile: Option<String>) -> Result<bool, ()> {
+		self.state
+			.update_device(fingerprint, |record| record.steam_profile = profile, |_, _| true)
+	}
+
+	/// The sandbox profile that Steam uses for a paired device, if it has one of its own.
+	pub fn steam_profile(&self, fingerprint: &str) -> Option<String> {
+		let devices = self.state.paired_devices().ok()?;
+		let (_, record) = devices.into_iter().find(|(paired, _)| paired == fingerprint)?;
+		record.steam_profile
+	}
+
+	/// What a paired device may do, or `None` when it is not paired.
+	pub fn permissions(&self, fingerprint: &str) -> Option<Permissions> {
+		self.state
+			.paired_devices()
+			.ok()?
+			.into_iter()
+			.find(|(paired, _)| paired == fingerprint)
+			.map(|(_, record)| record.permissions)
 	}
 
 	/// Unpair a device: it must pair again to stream. Returns whether the device was paired.
@@ -210,6 +421,40 @@ impl ClientManager {
 		self.register_pin(id, pin)
 	}
 
+	/// The fingerprint the device of a waiting pairing request gets once it pairs: lowercase hex
+	/// of its certificate's SHA-256. `None` when no request with `id` waits for its PIN.
+	pub(crate) fn waiting_fingerprint(&self, id: &str) -> Option<String> {
+		let inner = self.pending_clients.read().ok()?;
+		let client = inner.get(id).filter(|client| client.waits_for_pin())?;
+		match &client.kind {
+			PairingKind::Pake { client, .. } => Some(hex::encode(client)),
+			PairingKind::Legacy => pake::leaf_fingerprint(&client.pem).map(hex::encode),
+		}
+	}
+
+	/// Deny a waiting pairing request: it ends at once, unpaired. Returns whether one waited.
+	pub fn deny_pairing(&self, id: &str) -> bool {
+		let Ok(mut inner) = self.pending_clients.write() else {
+			return false;
+		};
+		if !inner.get(id).is_some_and(|client| client.waits_for_pin()) {
+			return false;
+		}
+		let Some(client) = inner.remove(id) else {
+			return false;
+		};
+		tracing::info!("The pairing request of {id} was denied.");
+		client.pin_notify.notify_one();
+		true
+	}
+
+	/// Whether the classic pairing request `id` has its key, so it may go on.
+	pub(crate) fn has_key(&self, id: &str) -> bool {
+		self.pending_clients
+			.read()
+			.is_ok_and(|inner| inner.get(id).is_some_and(|client| client.key.is_some()))
+	}
+
 	pub(crate) fn register_pin(&self, id: &str, pin: &str) -> Result<(), ()> {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
@@ -222,6 +467,11 @@ impl ClientManager {
 		if !client.waits_for_pin() {
 			tracing::warn!("The pairing request from {id} no longer waits for a PIN.");
 			return Err(());
+		}
+		if let PairingKind::Pake { pin: slot, .. } = &mut client.kind {
+			*slot = Some(Zeroizing::new(pin.to_string()));
+			client.pin_notify.notify_one();
+			return Ok(());
 		}
 		let key = create_key(&client.salt, pin).map_err(|e| tracing::warn!("Failed to create client key: {e}"))?;
 		client.accept_key(key);
@@ -319,21 +569,31 @@ impl ClientManager {
 
 		let fingerprint = cert_pem_fingerprint(&client.pem);
 		if let Some(fp) = &fingerprint {
-			self.state
-				.add_paired_cert(fp.clone())
-				.map_err(|_| tracing::warn!("Failed to persist paired certificate: {fp}"))?;
-			let now = unix_secs(SystemTime::now());
-			let _ = self.state.update_device(
-				fp,
-				|record| {
-					record.paired_at = now;
-					record.last_seen = now;
-				},
-				|_, _| true,
-			);
-			tracing::info!("Paired a new device ({}).", &fp[..fp.len().min(8)]);
+			self.persist_paired_cert(fp)?;
 		}
 
+		self.persist_client_id(id)
+	}
+
+	/// Store a paired certificate, so its device is recognized as any paired device is.
+	fn persist_paired_cert(&self, fp: &str) -> Result<(), ()> {
+		self.state
+			.add_paired_cert(fp.to_string())
+			.map_err(|_| tracing::warn!("Failed to persist paired certificate: {fp}"))?;
+		let now = unix_secs(SystemTime::now());
+		let _ = self.state.update_device(
+			fp,
+			|record| {
+				record.paired_at = now;
+				record.last_seen = now;
+			},
+			|_, _| true,
+		);
+		tracing::info!("Paired a new device ({}).", &fp[..fp.len().min(8)]);
+		Ok(())
+	}
+
+	fn persist_client_id(&self, id: &str) -> Result<(), ()> {
 		let has_client = self
 			.state
 			.has_client(id.to_string())
@@ -345,6 +605,118 @@ impl ClientManager {
 		}
 
 		Ok(())
+	}
+
+	/// Whether PAKE pairing is locked after too many attempts.
+	pub(crate) fn pake_locked(&self) -> bool {
+		self.pake.lock().map(|pake| pake.locked()).unwrap_or(true)
+	}
+
+	/// Forget the PAKE attempts and the open PAKE exchanges.
+	pub(crate) fn reset_pake(&self) {
+		if let Ok(mut pake) = self.pake.lock() {
+			pake.reset();
+		}
+	}
+
+	/// List a PAKE pairing request from the client with certificate `client`, so the user can
+	/// send its PIN as for a legacy one. Returns the notification that the PIN has come.
+	pub(crate) fn start_pake_request(
+		&self,
+		id: &str,
+		client: &pake::Fingerprint,
+		name: String,
+		address: Option<std::net::IpAddr>,
+	) -> Result<Arc<Notify>, PakeRequestError> {
+		let mut inner = self.pending_clients.write().map_err(|poison| {
+			tracing::error!("RwLock poisoned: {poison}");
+			PakeRequestError::Internal
+		})?;
+		if let Some(waiting) = inner.get(id).filter(|pending| pending.waits_for_pin()) {
+			match &waiting.kind {
+				// The same client asks again, for example after it gave up: the new request
+				// replaces the old one, which wakes up and ends.
+				PairingKind::Pake { client: other, .. } if other == client => waiting.pin_notify.notify_one(),
+				// Moonlight clients share one unique id, so another client's request keeps its place.
+				_ => return Err(PakeRequestError::InProgress),
+			}
+		}
+		let notify = Arc::new(Notify::new());
+		inner.insert(
+			id.to_string(),
+			PendingClient {
+				id: id.to_string(),
+				pem: String::new(),
+				salt: [0; 16],
+				pin_notify: notify.clone(),
+				key: None,
+				server_secret: None,
+				server_challenge: None,
+				client_hash: None,
+				since: SystemTime::now(),
+				kind: PairingKind::Pake {
+					pin: None,
+					client: *client,
+				},
+				name,
+				address,
+			},
+		);
+		Ok(notify)
+	}
+
+	/// Take the PIN of the PAKE request that `notify` belongs to, and end that request. `None`
+	/// when the request has no PIN, or another request has replaced it. With `None` the request
+	/// ends too.
+	pub(crate) fn take_pake_pin(&self, id: &str, notify: &Arc<Notify>) -> Option<Zeroizing<String>> {
+		let mut inner = self.pending_clients.write().ok()?;
+		let client = inner.get_mut(id)?;
+		if !Arc::ptr_eq(&client.pin_notify, notify) {
+			return None;
+		}
+		let pin = match &mut client.kind {
+			PairingKind::Pake { pin, .. } => pin.take(),
+			PairingKind::Legacy => None,
+		};
+		inner.remove(id);
+		pin
+	}
+
+	/// Answer a PAKE start with the PIN the user typed. This uses an attempt.
+	pub(crate) fn pake_answer(
+		&self,
+		pin: &str,
+		client: &pake::Fingerprint,
+		unique_id: &str,
+		client_message: &[u8],
+	) -> Result<(pake::Answer, u32), pake::StartError> {
+		let mut pake = self.pake.lock().map_err(|_| pake::StartError::Locked)?;
+		let answer = pake.answer(pin, client, unique_id, client_message, std::time::Instant::now())?;
+		Ok((answer, pake.attempts_left()))
+	}
+
+	/// Check a PAKE finish, and pair the client certificate when its tag is right.
+	pub(crate) fn pake_finish(
+		&self,
+		session_id: &str,
+		client: &pake::Fingerprint,
+		client_confirm: &[u8],
+	) -> Result<Result<(), pake::FinishError>, ()> {
+		let result = {
+			let mut pake = self
+				.pake
+				.lock()
+				.map_err(|_| tracing::error!("The PAKE lock is poisoned."))?;
+			pake.finish(session_id, client, client_confirm, std::time::Instant::now())
+		};
+		match result {
+			Ok(unique_id) => {
+				self.persist_paired_cert(&hex::encode(client))?;
+				self.persist_client_id(&unique_id)?;
+				Ok(Ok(()))
+			},
+			Err(e) => Ok(Err(e)),
+		}
 	}
 }
 
@@ -483,6 +855,8 @@ fn cert_pem_fingerprint(pem: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	use aws_lc_rs::hmac;
+
 	use super::*;
 
 	fn pending(since: SystemTime) -> PendingClient {
@@ -496,19 +870,10 @@ mod tests {
 			server_challenge: None,
 			client_hash: None,
 			since,
+			kind: PairingKind::Legacy,
+			name: String::new(),
+			address: None,
 		}
-	}
-
-	#[test]
-	fn a_new_request_waits_for_its_pin() {
-		assert!(pending(SystemTime::now()).waits_for_pin());
-	}
-
-	#[test]
-	fn a_request_with_a_pin_no_longer_waits() {
-		let mut client = pending(SystemTime::now());
-		client.key = Some([0; 16]);
-		assert!(!client.waits_for_pin());
 	}
 
 	#[tokio::test]
@@ -530,9 +895,139 @@ mod tests {
 		assert!(!is_valid_pin("١٢٣٤"));
 	}
 
+	/// A client manager with its state in `dir`, and a new host certificate.
+	fn manager(dir: &tempfile::TempDir) -> (ClientManager, pake::Fingerprint) {
+		let host = rcgen::generate_simple_self_signed(vec!["host".to_string()]).unwrap();
+		let state = PersistentState::load(dir.path().join("state.toml")).unwrap();
+		let manager = ClientManager::with_state(host.cert.pem(), host.signing_key.serialize_pem(), state).unwrap();
+		(manager, pake::fingerprint(host.cert.der()))
+	}
+
 	#[test]
-	fn an_abandoned_request_no_longer_waits() {
-		let client = pending(SystemTime::now() - PAIRING_REQUEST_TIMEOUT - Duration::from_secs(1));
-		assert!(!client.waits_for_pin());
+	fn a_denied_request_ends_and_names_its_device() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let address = Some(std::net::IpAddr::from([10, 0, 0, 7]));
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], "Phone".to_string(), address)
+			.unwrap();
+		let requests = manager.pairing_requests();
+		assert_eq!((requests[0].name.as_str(), requests[0].address), ("Phone", address));
+		assert_eq!(manager.waiting_fingerprint("ABC"), Some(hex::encode([1; 32])));
+		assert!(manager.deny_pairing("ABC"));
+		assert!(manager.pairing_requests().is_empty());
+		assert!(manager.waiting_fingerprint("ABC").is_none());
+		// The request wakes, and finds no PIN.
+		assert!(manager.take_pake_pin("ABC", &notify).is_none());
+		assert!(!manager.deny_pairing("ABC"));
+	}
+
+	#[test]
+	fn a_pake_request_waits_for_its_pin_as_a_legacy_one() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
+		// Another client with the same unique id must wait.
+		assert_eq!(
+			manager.start_pake_request("ABC", &[2; 32], String::new(), None).err(),
+			Some(PakeRequestError::InProgress)
+		);
+		let requests = manager.pairing_requests();
+		assert_eq!(requests.len(), 1);
+		assert_eq!(requests[0].id, "ABC");
+		// The legacy steps cannot use a PAKE request.
+		assert!(manager.client_challenge("ABC", vec![0; 32]).is_err());
+
+		manager.submit_pin("ABC", "1234").unwrap();
+		assert!(manager.pairing_requests().is_empty());
+		assert!(manager.submit_pin("ABC", "5678").is_err());
+		assert_eq!(
+			manager.take_pake_pin("ABC", &notify).as_deref().map(String::as_str),
+			Some("1234")
+		);
+		// The request has ended.
+		assert!(manager.take_pake_pin("ABC", &notify).is_none());
+		assert!(manager.start_pake_request("ABC", &[2; 32], String::new(), None).is_ok());
+	}
+
+	#[tokio::test]
+	async fn a_replaced_pake_request_gets_no_pin() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		let old = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
+		// The same client asks again: the old request wakes up, and gets no PIN.
+		let notify = manager
+			.start_pake_request("ABC", &[1; 32], String::new(), None)
+			.unwrap();
+		tokio::time::timeout(Duration::from_secs(1), old.notified())
+			.await
+			.expect("the replaced request was not woken");
+		manager.submit_pin("ABC", "1234").unwrap();
+		assert!(manager.take_pake_pin("ABC", &old).is_none());
+		assert!(manager.take_pake_pin("ABC", &notify).is_some());
+	}
+
+	#[test]
+	fn a_pake_pairing_is_recognized_as_a_legacy_one() {
+		use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, host) = manager(&dir);
+		let client = [0x42; 32];
+		let client_hex = hex::encode(client);
+		assert!(!manager.is_cert_paired(&client_hex).unwrap());
+
+		let (state, message) =
+			Spake2::<Ed25519Group>::start_a(&Password::new(b"1234"), &Identity::new(&client), &Identity::new(&host));
+		let (answer, left) = manager.pake_answer("1234", &client, "ABC", &message).unwrap();
+		assert_eq!(left, pake::MAX_ATTEMPTS - 1);
+		let key = state.finish(&answer.host_message).unwrap();
+		let tag = hmac::sign(
+			&hmac::Key::new(hmac::HMAC_SHA256, &key),
+			&[&b"rubylight-pair-client-v1"[..], &client, &host].concat(),
+		);
+		// A wrong tag does not pair.
+		let (_, message) =
+			Spake2::<Ed25519Group>::start_a(&Password::new(b"0000"), &Identity::new(&client), &Identity::new(&host));
+		let (other, _) = manager.pake_answer("1234", &client, "ABC", &message).unwrap();
+		assert_eq!(
+			manager.pake_finish(&other.session_id, &client, tag.as_ref()),
+			Ok(Err(pake::FinishError::WrongConfirmation))
+		);
+		assert!(!manager.is_cert_paired(&client_hex).unwrap());
+
+		assert_eq!(
+			manager.pake_finish(&answer.session_id, &client, tag.as_ref()),
+			Ok(Ok(()))
+		);
+		assert!(manager.is_cert_paired(&client_hex).unwrap());
+		assert!(manager.state.has_client("ABC".to_string()).unwrap());
+		assert_eq!(manager.permissions(&client_hex), Some(Permissions::ALL));
+		// It is saved: a new manager on the same file knows it.
+		let state = PersistentState::load(dir.path().join("state.toml")).unwrap();
+		assert!(state.has_paired_cert(client_hex).unwrap());
+	}
+
+	#[test]
+	fn a_device_paired_before_permissions_may_do_everything() {
+		let record: crate::state::DeviceRecord = toml::from_str("name = \"TV\"\npaired_at = 1\n").unwrap();
+		assert_eq!(record.permissions, Permissions::ALL);
+	}
+
+	#[test]
+	fn permissions_keep_apollos_bits() {
+		// Nightjar reads these bits from `Permission`: input 0x1f00, view and launch.
+		assert_eq!(Permissions::INPUT, 0x0000_1f00);
+		assert_eq!(Permissions::VIEW | Permissions::LAUNCH, 0x0600_0000);
+		assert_eq!(Permissions(u32::MAX).known(), Permissions::KNOWN);
+		assert_eq!(Permissions(u32::MAX).apollo(), Permissions::APOLLO);
+		assert!(!Permissions::default().allows(Permissions::APPROVE_PAIRING));
+		assert!(!Permissions::default().allows(Permissions::SERVER_COMMAND));
+		assert!(Permissions(Permissions::VIEW).allows(Permissions::VIEW | Permissions::LAUNCH));
+		assert!(!Permissions(Permissions::LIST).allows(Permissions::LAUNCH));
 	}
 }

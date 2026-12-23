@@ -20,6 +20,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
 - **Host**
   - [Prevent the host from suspending while streaming](#prevent-the-host-from-suspending-while-streaming)
   - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
@@ -208,11 +209,14 @@ The other scanners also have a `profile`, for example for a Heroic with another 
 
 The control panel shows the profiles on the Applications page, with their size. You can delete a profile there. That deletes its folder, with its login, its settings, its games, and saved games that are not in the cloud.
 
+To give each device its own account, set the profile on the device instead: on the Clients page of the control panel, open **Settings** of the device, and type a name under **Steam profile**. When this device starts Steam or a Steam game, Steam runs in that profile. An application with a `profile` keeps its own.
+
 #### Details
 
 A profile is a home folder of its own: `~/.local/share/moonshine/profiles/<name>`. The sandbox mounts it over your home folder, with its own `/tmp` and `/dev/shm`. So the profile's Steam and the desktop's Steam do not see each other, and person A can stream with their own account while person B uses Steam on the desktop.
 
 - A profile has its own Steam library. Each profile downloads its games again.
+- A game keeps the account it started with. When a device with another profile continues the game, Nightjar says so.
 - Steam lets one account play one game at a time. Two clients at the same time need two accounts.
 
 ## Games
@@ -285,6 +289,146 @@ The service unit runs Moonshine with this group (`SupplementaryGroups=moonshine`
 The packages create the group and install the rule. For a build from source, see [BUILDING.md](BUILDING.md).
 If Moonshine cannot get the inhibitor, it logs a warning, and streaming still works. `moonshine healthcheck` shows the result in its "Sleep inhibit" check. Run from a terminal, this check fails if your user is not in the group, even when the service works.
 
+### Put the host to sleep, restart or shut it down from a client
+
+#### How to
+
+Nightjar shows "Sleep PC", "Hibernate", "Restart" and "Shut down" in the PC's options. They work while no stream runs, for a paired device with the launch permission.
+The packaged service allows them by default. To turn them off, turn off "Let devices put the computer to sleep" or "Let devices restart and shut down the computer" in the control panel, or set `allow_sleep = false` or `allow_restart_shutdown = false` at the top of `config.toml`.
+Wake the computer again with Wake-on-LAN, which Moonlight and Nightjar send. After a shut down, Wake-on-LAN works only if the network card and the firmware keep it on when the computer is off.
+
+#### Details
+
+Moonshine asks logind to suspend, hibernate, reboot or power off (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`), as `systemctl suspend`, `hibernate`, `reboot` and `poweroff` do. "Hibernate" follows the sleep setting, and logind offers it only when the computer has enough swap for it.
+Moonshine runs without a login session, so logind asks for an administrator's password unless polkit allows the action. The polkit rule that comes with Moonshine (`51-moonshine-power.rules`) allows these four actions for processes in the `moonshine` group, as the sleep inhibitor rule does. It allows the plain actions only: logind still refuses while another user is logged in.
+Before it hands out the token that a client spends to confirm, Moonshine checks that no stream runs and that no other program blocks the action (logind's inhibitors, for example Steam during a download). The client shows the reason when it cannot.
+Hibernate, restart and shut down use Nightjar's native API. Moonshine serves the part of it that Nightjar reads with them: the host's capabilities, its library (the same apps as the app list) and its session.
+To check the rule, run `sudo systemd-run --uid=$USER -p SupplementaryGroups=moonshine --pipe --wait busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff`. It prints `s "yes"` with the rule and `s "challenge"` without it.
+To take the right away from Moonshine, delete `/etc/polkit-1/rules.d/51-moonshine-power.rules` (or `/usr/share/polkit-1/rules.d/51-moonshine-power.rules` from a package). Clients then show that the PC cannot sleep, hibernate, restart or shut down.
+
+### Send files to and from a client
+
+#### How to
+
+1. Set `transfer = true` under `[files]` in `config.toml`.
+2. On the Clients page, turn on "Send files to this computer" or "Take files from this computer" for the device.
+
+Nightjar then sends files to the transfer folder and takes them from it. The folder is `Moonshine` in your download folder. To use another folder, set `folder` under `[files]`.
+
+#### Details
+
+`max_file_mib` under `[files]` sets the largest file a device can send (4096 MiB by default).
+Moonshine writes an upload to a hidden part file first. It renames the file only when all of it came, and it never replaces a file: a taken name gets a number, for example `photo (2).jpg`.
+
+### Save clips of your game (Stream DVR)
+
+#### How to
+
+1. Add this to `config.toml`:
+
+   ```toml
+   [dvr]
+   enabled = true
+   ring_seconds = 30   # how far back a clip can go
+   quota_gb = 20       # the most the clips may take
+   ```
+
+2. Start a game from Nightjar.
+3. Open the stream menu, and select "Save clip" or "Start recording".
+
+The clips go to `Moonshine` in your video folder, as MP4 files.
+
+#### Details
+
+While the DVR is on, the encoder writes a keyframe every 2 seconds, so the stream uses a little more bitrate.
+Set `keyframe_seconds` to a larger value to use less bitrate. Then a clip can start up to that many seconds earlier than you asked for.
+
+If Moonshine stops during a recording (a crash or a power loss), it repairs the recording when it starts again.
+The recording then ends up to two seconds before the stop, and Nightjar shows it as recovered.
+
+### Night mode for quiet listening
+
+Nightjar can turn on night mode for its own stream.
+Night mode makes quiet sounds (such as speech) louder and loud sounds (such as explosions) quieter.
+It changes only the stream of the device that turns it on.
+Other devices and the PC are not affected.
+
+### Surround sound on headphones
+
+Nightjar can turn on headphone surround for a stereo stream.
+Then you hear the game's 7.1 sound around you, as from eight speakers.
+
+To use it from the first stream, add this to `config.toml`:
+
+```toml
+[stream.audio]
+headphone_surround = true
+```
+
+Without this setting, the switch applies from the device's next stream.
+
+### Share folders with clients
+
+#### How to
+
+1. Add a `[[files.shared_folder]]` entry to `config.toml` for each folder:
+
+   ```toml
+   [[files.shared_folder]]
+   name = "Music"
+   path = "/home/me/Music"
+   write = false        # true: devices can also upload into it
+   devices = ["Phone"]  # device names or fingerprints; leave it out for every device
+   ```
+
+2. On the Clients page, turn on "Take files from this computer" for the device. For a folder with `write = true`, also turn on "Send files to this computer".
+
+Nightjar then shows the folders, and lets the device browse them and move files.
+
+#### Details
+
+A device cannot leave a shared folder: Moonshine refuses `..` and links that point out of the folder.
+An upload goes into an existing directory, and never replaces a file: a taken name gets a number.
+
+### Pause the game from a client
+
+#### How to
+
+Set `quick_suspend = true` under `[stream.control]` in `config.toml`. Nightjar then shows "Quick Suspend" for the running game.
+The device that plays the game can pause it and resume it. Any paired device with the launch permission can resume it.
+
+#### Details
+
+A paused game keeps its memory but uses no CPU or GPU time. The stream goes on and shows the still picture.
+With the sandbox's own user manager, Moonshine freezes the sandbox's cgroup (`cgroup.freeze`). Without it, Moonshine stops each process of the sandbox with `SIGSTOP` and starts it again with `SIGCONT`.
+Moonshine refuses a pause while a guest streams. A guest that joins a paused game resumes it. When the session ends, Moonshine resumes the game before it stops it.
+
+### Run commands on the host from a client
+
+#### How to
+
+Name the commands in `config.toml`, under the `[stream.control]` settings:
+
+```toml
+[[stream.control.command]]
+name = "Lower the volume"
+command = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-10%"]
+
+[[stream.control.command]]
+name = "Lock the screen"
+command = ["loginctl", "lock-sessions"]
+```
+
+Then, in the control panel, open the device on the Clients page and turn on "Run the PC commands in the settings". Nightjar shows the commands as "PC commands" in its stream menu.
+
+#### Details
+
+Only devices with this permission see and run the commands. New devices do not have it.
+Moonshine runs a command without a shell, as the user Moonshine runs as, with Moonshine's environment. To use shell syntax, run `["sh", "-c", "..."]`.
+A command runs at most once a second. Moonshine logs when a command starts, and how it ends.
+Changes to the commands apply to the next stream.
+Moonlight clients do not show the commands.
+
 ### Run a desktop environment for a full remote desktop
 
 #### How to
@@ -304,6 +448,30 @@ Other compositors work the same way, for example `["/usr/bin/sway"]`.
 
 - Leave `steam_integration` off. With it on, only Steam windows get focus and keyboard input.
 - Run the nested compositor as a Wayland client, not as an X11 client. Moonshine gives a Wayland window the resolution of the stream, but it keeps an X11 window at the size the window asks for. The X11 backend of COSMIC asks for 1280x800, so the desktop stays at that size. `COSMIC_BACKEND = "winit"` makes COSMIC use its Wayland backend.
+
+### Limit the stream of one application
+
+#### How to
+
+Add `stream_limits` to the application:
+
+```toml
+[[application]]
+title = "Desktop"
+command = ["/usr/bin/startplasma-wayland"]
+
+[application.stream_limits]
+max_fps = 60             # the highest frame rate
+max_bitrate_kbps = 20000 # the highest video bitrate
+hdr = false              # always SDR
+```
+
+Each limit is optional.
+
+#### Details
+
+Moonshine applies the limits to each client, whatever the client asks for.
+Nightjar shows them under the game as "Overridden on PC for this game".
 
 ## Troubleshooting and tools
 
@@ -377,6 +545,18 @@ stream_host = "gaming-pc.example.com"
 ```
 
 The browser must reach UDP port 47990 at that address.
+
+### Close a game from another device
+
+Nightjar can close a game that another device plays.
+The device needs the permission "Control this computer".
+
+1. Open the control panel.
+2. Open the device's permissions.
+3. Turn on "Control this computer: close any game, approve devices".
+
+Then Nightjar shows "Quit game" for a game that another device plays.
+This permission also lets the device approve new devices.
 
 ### Pair a client from the command line
 

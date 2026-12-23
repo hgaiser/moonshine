@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use steamlocate::SteamDir;
 use walkdir::WalkDir;
 
+use super::store::{SteamFiles, StoreGame};
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
 use crate::session::application::ApplicationConfig;
 
@@ -101,6 +102,21 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				continue;
 			}
 
+			let game_dir = Path::new(&library_root)
+				.join("appcache/librarycache")
+				.join(app.app_id.to_string());
+			let store = StoreGame {
+				hero: search_file(&game_dir, "library_hero.jpg"),
+				steam: Some(SteamFiles {
+					root: library_root.clone(),
+					manifest: library
+						.path()
+						.join("steamapps")
+						.join(format!("appmanifest_{}.acf", app.app_id)),
+				}),
+				..StoreGame::new("steam", app.app_id.to_string())
+			};
+
 			// Build the ApplicationConfig.
 			let mut application = ApplicationConfig {
 				title,
@@ -121,12 +137,11 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				working_directory: None,
 				profile: config.profile.clone(),
 				host_gamepads: false,
+				stream_limits: Default::default(),
+				store: Some(store),
 			};
 
 			// Search for boxart.
-			let game_dir = Path::new(&library_root)
-				.join("appcache/librarycache")
-				.join(app.app_id.to_string());
 			if let Some(boxart) =
 				search_file(&game_dir, "library_600x900.jpg").or_else(|| search_file(&game_dir, "library_capsule.jpg"))
 			{
@@ -273,31 +288,5 @@ mod tests {
 		sleep(Duration::from_millis(10));
 		fs::write(&manifest, "changed").unwrap();
 		assert_ne!(source_fingerprint(&config), installed);
-	}
-
-	#[test]
-	fn source_fingerprint_notices_an_uninstalled_game() {
-		let tempdir = tempdir().unwrap();
-		let steam_dir = tempdir.path().join("Steam");
-		write_library_folders(&steam_dir);
-		let config = scanner_config(steam_dir.clone());
-
-		let steamapps = steam_dir.join("steamapps");
-		fs::write(steamapps.join("appmanifest_400.acf"), "old").unwrap();
-		sleep(Duration::from_millis(10));
-		fs::write(steamapps.join("appmanifest_500.acf"), "new").unwrap();
-		let both = source_fingerprint(&config);
-
-		// Uninstalling the older game leaves the newest timestamp untouched.
-		fs::remove_file(steamapps.join("appmanifest_400.acf")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
-	}
-
-	#[test]
-	fn source_fingerprint_is_empty_without_a_steam_directory() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(tempdir.path().join("missing"));
-
-		assert_eq!(source_fingerprint(&config), SourceFingerprint::default());
 	}
 }

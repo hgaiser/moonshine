@@ -11,7 +11,7 @@
 //!   this needs a delegated cgroup (`Delegate=yes` in Moonshine's service);
 //! - with a target of Moonshine's own instead of `default.target`, so that it does not start the
 //!   desktop's user services. PipeWire is masked: it would take the audio of the games, which
-//!   must go to Moonshine's PulseAudio server.
+//!   must go to the session's own PipeWire (bound into the private runtime folder).
 //!
 //! The init (PID 1 of the sandbox) starts the manager before the application, and waits until it
 //! is ready. When the application exits, the init stops it with every other process. When the
@@ -56,6 +56,12 @@ const MASKED_UNITS: &[&str] = &[
 	"pulseaudio.socket",
 	"pulseaudio.service",
 ];
+
+/// The accessibility service, with its settings in memory. It writes "accessibility is on" to the
+/// user's settings when a program listens ([`crate::session::accessibility`] does), and those are
+/// the desktop's too.
+const ACCESSIBILITY_UNIT: &str = "at-spi-dbus-bus.service.d";
+const ACCESSIBILITY_SETTINGS: &str = "[Service]\nEnvironment=GSETTINGS_BACKEND=memory\n";
 
 /// How long the init waits for the manager to be ready. It needs about 100 ms.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -139,6 +145,11 @@ impl SandboxCgroup {
 	/// The v2 path, for [`UserManagerSpec::cgroup`].
 	pub fn cgroup(&self) -> &str {
 		&self.cgroup
+	}
+
+	/// The cgroup's directory.
+	pub fn path(&self) -> &Path {
+		&self.path
 	}
 
 	/// The fd of `cgroup.procs`, for bwrap's `pre_exec`.
@@ -325,6 +336,11 @@ fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 	for unit in MASKED_UNITS {
 		std::os::unix::fs::symlink("/dev/null", control.join(unit))?;
 	}
+	std::fs::create_dir_all(control.join(ACCESSIBILITY_UNIT))?;
+	std::fs::write(
+		control.join(ACCESSIBILITY_UNIT).join("moonshine.conf"),
+		ACCESSIBILITY_SETTINGS,
+	)?;
 	Ok(())
 }
 

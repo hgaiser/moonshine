@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,14 +6,19 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 use tokio::sync::watch;
-use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
+use tokio_enet::{Event, Host, HostConfig, PacketMode};
+
+use crate::session::stream::client_ids::Connect;
+use client::Client;
+use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
+pub use guests::{GuestJoin, GuestPermission};
+use owner::OwnerFeatures;
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
-use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
+use crate::session::SessionKeyData;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::{
 	frame::{HdrMetadata, HdrModeState},
@@ -20,10 +26,27 @@ use crate::session::compositor::{
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
+use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
 
+pub(crate) mod capture_timing;
+mod client;
+pub(crate) mod clipboard;
+pub(crate) mod cursor;
+pub(crate) mod display_caps;
+pub(crate) mod extension;
 mod feedback;
+pub(crate) mod guests;
 pub(crate) mod input;
+pub(crate) mod keyboard_layout;
+pub(crate) mod launch_curtain;
+mod owner;
+pub(crate) mod phase_lock;
+pub(crate) mod repeat_input;
+mod roaming;
+pub(crate) mod screen_change;
+pub(crate) mod stream_requests;
+pub(crate) mod text_field;
 
 /// When a client was last heard from. The session stops after `stream_timeout` without a client:
 /// Moonlight's pings and an attached browser both keep it alive.
@@ -58,6 +81,30 @@ pub struct ControlStreamConfig {
 
 	/// Configuration for gamepad input remapping (e.g. hold-to-Home).
 	pub gamepad: GamepadConfig,
+
+	/// What happens when another paired device joins the game the owner's device streams:
+	/// `off` (it streams beside the owner with its own permissions), `ask` (the owner lets it in
+	/// as a guest) or `allow` (it joins as a guest at once).
+	pub guest_join: GuestJoin,
+
+	/// What a guest may do when the owner chose nothing else: `view`, `controller` (its own
+	/// controllers) or `controller-keyboard-mouse` (also the shared keyboard and the pointer).
+	/// The device's own permissions still apply.
+	pub guest_permission: GuestPermission,
+
+	/// Seconds the session waits for the owner's device while a guest streams. When the owner's
+	/// device leaves and no guest streams, the session ends after the stream timeout as before.
+	/// 0 lets the session end after the stream timeout also while guests stream.
+	pub owner_away: u64,
+
+	/// The commands a device with the permission may run (`[[stream.control.command]]`).
+	#[serde(rename = "command", skip_serializing_if = "Vec::is_empty")]
+	pub commands: Vec<crate::server_commands::ServerCommand>,
+
+	/// Let the device that plays pause the game's processes and resume them (Nightjar's Quick
+	/// Suspend), and a device with the launch permission resume them. A paused game keeps its
+	/// memory but uses no CPU or GPU time.
+	pub quick_suspend: bool,
 }
 
 impl Default for ControlStreamConfig {
@@ -65,6 +112,11 @@ impl Default for ControlStreamConfig {
 		Self {
 			port: 47999,
 			gamepad: GamepadConfig::default(),
+			guest_join: GuestJoin::default(),
+			guest_permission: GuestPermission::default(),
+			owner_away: guests::OWNER_AWAY,
+			commands: Vec::new(),
+			quick_suspend: false,
 		}
 	}
 }
@@ -86,6 +138,7 @@ enum ControlMessageType {
 	RequestIdrFrame = 0x0302,
 	InvalidateReferenceFrames = 0x0301,
 	StartB = 0x0307,
+	LtrFrameAck = 0x0350,
 	RumbleTriggers = 0x5500,
 	SetMotionEvent = 0x5501,
 	SetRgbLed = 0x5502,
@@ -108,6 +161,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::RequestIdrFrame as u16 => Ok(Self::RequestIdrFrame),
 			x if x == Self::InvalidateReferenceFrames as u16 => Ok(Self::InvalidateReferenceFrames),
 			x if x == Self::StartB as u16 => Ok(Self::StartB),
+			x if x == Self::LtrFrameAck as u16 => Ok(Self::LtrFrameAck),
 			x if x == Self::RumbleTriggers as u16 => Ok(Self::RumbleTriggers),
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
 			x if x == Self::SetRgbLed as u16 => Ok(Self::SetRgbLed),
@@ -128,12 +182,24 @@ enum ControlMessage<'a> {
 	FrameStats,
 	InputData(&'a [u8]),
 	RequestIdrFrame,
-	InvalidateReferenceFrames { first: u32, last: u32 },
+	InvalidateReferenceFrames {
+		first: u32,
+		last: u32,
+	},
 	StartB,
+	/// The client decoded the LTR frame with this frame index.
+	LtrFrameAck {
+		frame: u32,
+	},
 	RumbleTriggers,
 	SetMotionEvent,
 	SetRgbLed,
 	SetTriggerEffect,
+	/// A message type stock Moonlight does not define: an extension, or one this host ignores.
+	Extension {
+		kind: u16,
+		body: &'a [u8],
+	},
 }
 
 impl<'a> ControlMessage<'a> {
@@ -155,7 +221,14 @@ impl<'a> ControlMessage<'a> {
 			return Err(());
 		}
 
-		match u16::from_le_bytes(buffer[..2].try_into().unwrap()).try_into()? {
+		let kind = u16::from_le_bytes(buffer[..2].try_into().unwrap());
+		let Ok(message_type) = ControlMessageType::try_from(kind) else {
+			return Ok(Self::Extension {
+				kind,
+				body: &buffer[4..],
+			});
+		};
+		match message_type {
 			ControlMessageType::Encrypted => {
 				if buffer.len() < MINIMUM_ENCRYPTED_LENGTH {
 					tracing::warn!(
@@ -190,7 +263,11 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::FrameStats => Ok(Self::FrameStats),
 			ControlMessageType::InputData => {
 				// Length of the input event, excluding the length itself.
-				let length = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
+				let Some(length) = buffer.get(4..8) else {
+					tracing::warn!("Input event message of {} bytes is too short.", buffer.len());
+					return Err(());
+				};
+				let length = u32::from_be_bytes(length.try_into().unwrap());
 				if length as usize != buffer.len() - 8 {
 					tracing::warn!(
 						"Failed to interpret input event message: expected {length} bytes, but buffer has {} bytes left.",
@@ -219,6 +296,18 @@ impl<'a> ControlMessage<'a> {
 			},
 			ControlMessageType::RequestIdrFrame => Ok(Self::RequestIdrFrame),
 			ControlMessageType::StartB => Ok(Self::StartB),
+			ControlMessageType::LtrFrameAck => {
+				// Body (after the 4-byte type/length header), little-endian: frameIndex(4) and
+				// 4 reserved bytes. A short one is dropped: acknowledging the wrong frame would
+				// make it the frame to recover from.
+				let Some(frame) = buffer.get(4..8) else {
+					tracing::debug!("LTR frame acknowledgement of {} bytes, dropped", buffer.len());
+					return Err(());
+				};
+				Ok(Self::LtrFrameAck {
+					frame: u32::from_le_bytes(frame.try_into().unwrap()),
+				})
+			},
 			ControlMessageType::HdrMode => Ok(Self::HdrMode),
 			ControlMessageType::RumbleTriggers => Ok(Self::RumbleTriggers),
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),
@@ -250,20 +339,32 @@ impl EncryptedControlMessage {
 	}
 }
 
-fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
-	let mut initialization_vector = [0u8; 12];
-	initialization_vector[0..4].copy_from_slice(&sequence_number.to_le_bytes());
-	initialization_vector[10] = b'H';
-	initialization_vector[11] = b'C';
+/// The nonce of the encrypted control message `sequence_number` from `origin` (`H` for the host,
+/// `C` for the client).
+fn control_nonce(sequence_number: u32, origin: u8) -> [u8; 12] {
+	let mut nonce = [0u8; 12];
+	nonce[0..4].copy_from_slice(&sequence_number.to_le_bytes());
+	nonce[10] = origin;
+	nonce[11] = b'C';
+	nonce
+}
 
-	if key.len() != 16 {
-		tracing::warn!("Key length has {} bytes, but expected {} bytes.", key.len(), 16);
+/// Encrypts a control message with the session's AEAD: AES-128-GCM under the launch key, or
+/// ChaCha20-Poly1305 for a client that picked it.
+fn encode_control(keys: &SessionKeyData, sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
+	let Some(aead) = Aead::session(keys.ciphers.cipher, keys) else {
+		tracing::warn!(
+			"Key length has {} bytes, but expected {} bytes.",
+			keys.remote_input_key.len(),
+			16
+		);
 		return Err(());
-	}
+	};
 
-	let mut tag = [0u8; 16];
-	let payload = encrypt(payload, key, &initialization_vector, &mut tag)
-		.map_err(|e| tracing::warn!("Failed to encrypt control data: {e}"))?;
+	let mut payload = payload.to_vec();
+	let tag = aead
+		.seal(&control_nonce(sequence_number, b'H'), b"", &mut payload)
+		.ok_or_else(|| tracing::warn!("Failed to encrypt control data."))?;
 
 	if payload.is_empty() {
 		tracing::warn!("Failed to encrypt control data.");
@@ -282,11 +383,40 @@ fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Ve
 	Ok(message.as_bytes())
 }
 
+/// Open a control message of the client that has `keys`. `None` for one that is not sealed with
+/// them: anybody on the network can send one, and every client seals its messages for the app
+/// version in `/serverinfo`.
+fn open_message(keys: &SessionKeyData, data: &[u8]) -> Option<Vec<u8>> {
+	let Ok(ControlMessage::Encrypted(message)) = ControlMessage::from_bytes(data) else {
+		tracing::debug!("Refusing a control message that is not encrypted.");
+		return None;
+	};
+	let mut payload = message.payload;
+	let nonce = control_nonce(message.sequence_number, b'C');
+	let opened =
+		Aead::session(keys.ciphers.cipher, keys).is_some_and(|aead| aead.open(&nonce, b"", &mut payload, &message.tag));
+	if !opened {
+		tracing::warn!("Failed to decrypt a control message ({:?}).", keys.ciphers.cipher);
+		return None;
+	}
+	Some(payload)
+}
+
 /// Context passed to the control stream from Session.
 #[derive(Clone)]
 pub(crate) struct ControlStreamContext {
 	pub keys_rx: SessionKeysReceiver,
 	pub hdr: bool,
+	/// The client asked for capture times, so it sends capture clock probes.
+	pub capture_timing: bool,
+	/// The state of the app's start, for a client that covers the stream until the window is up.
+	pub launch_curtain: Arc<launch_curtain::LaunchCurtain>,
+	/// The luminance of the client's display at launch, as it measured it.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
+	/// The file system of the app's sandbox.
+	pub sandbox_root: Option<std::path::PathBuf>,
+	/// USB forwarding.
+	pub usb: Option<Arc<crate::usb::UsbHost>>,
 }
 
 impl ControlStreamContext {
@@ -296,10 +426,21 @@ impl ControlStreamContext {
 	/// `hdr_effective` may differ from `ctx.hdr` when the client requested HDR but
 	/// the GPU does not support an HDR-capable DMA-BUF format (compositor falls back
 	/// to SDR and reports `hdr = false` in `CompositorReady`).
-	pub fn new(ctx: &SessionContext, hdr_effective: bool) -> Self {
+	pub fn new(ctx: &SessionContext, hdr_effective: bool, capture_timing: bool) -> Self {
 		Self {
 			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
 			hdr: hdr_effective,
+			capture_timing,
+			launch_curtain: Arc::new(launch_curtain::LaunchCurtain::new(
+				ctx.extensions.launch_curtain,
+				std::time::Instant::now(),
+			)),
+			display_luminance: ctx
+				.extensions
+				.hdr_calibration
+				.map(|calibration| calibration.display_luminance()),
+			sandbox_root: None,
+			usb: None,
 		}
 	}
 }
@@ -307,6 +448,9 @@ impl ControlStreamContext {
 pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: Arc<InputHandler>,
+	commands: Vec<crate::server_commands::ServerCommand>,
+	/// Whether the device that plays may pause the game.
+	quick_suspend: bool,
 	host: Host,
 }
 
@@ -316,13 +460,17 @@ impl ControlStream {
 		address: String,
 		compositor_input: CompositorInput,
 		device_tag: String,
+		input_permissions: Arc<std::sync::atomic::AtomicU32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
+		prepared_controllers: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
 		let input_handler = Arc::new(InputHandler::new(
 			compositor_input,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
+			input_permissions,
+			prepared_controllers,
 		)?);
 
 		let socket_address = SocketAddr::new(
@@ -333,13 +481,15 @@ impl ControlStream {
 		);
 
 		let host_config = HostConfig {
-			address: Some(socket_address),
 			peer_count: 128,
 			channel_limit: 0x30,
+			// Roaming and direct input datagrams share the port with ENet.
+			intercept: Some(|datagram| roaming::is_roaming(datagram) || repeat_input::is_direct_input(datagram)),
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
+		let host =
+			Host::bind(socket_address, host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 
@@ -347,6 +497,8 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			commands: config.commands,
+			quick_suspend: config.quick_suspend,
 		})
 	}
 
@@ -360,22 +512,30 @@ impl ControlStream {
 	pub fn start(
 		self,
 		stream_timeout: u64,
+		owner_away: u64,
 		context: ControlStreamContext,
 		video_handle: VideoStreamHandle,
 		audio_trigger: StartSignal,
 		hdr_metadata_rx: watch::Receiver<HdrModeState>,
 		keepalive: KeepAlive,
 		kick: Arc<AtomicBool>,
+		guest_links: GuestLinks,
+		quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
+		dvr: Option<Arc<crate::dvr::Dvr>>,
 	) {
 		let Self {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			commands,
+			quick_suspend: quick_suspend_on,
 		} = self;
+		let quick_suspend = quick_suspend_on.then_some(quick_suspend);
 
 		tokio::spawn(async move {
 			run_control_loop(
 				stream_timeout,
+				owner_away,
 				host,
 				video_handle,
 				audio_trigger,
@@ -385,6 +545,10 @@ impl ControlStream {
 				hdr_metadata_rx,
 				keepalive,
 				kick,
+				guest_links,
+				commands,
+				quick_suspend,
+				dvr,
 			)
 			.await;
 		});
@@ -450,57 +614,81 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 	buf
 }
 
-/// Send an encrypted control packet to the connected peer if it exists and is connected.
-fn send_to_peer(
-	host: &mut Host,
-	peer_id: tokio_enet::PeerId,
-	key: &[u8],
-	sequence_number: u32,
-	payload: &[u8],
-	label: &str,
-) {
-	if let Ok(packet) = encode_control(key, sequence_number, payload)
-		&& let Some(peer) = host.peer_mut(peer_id)
-		&& peer.state() == PeerState::Connected
-	{
-		let _ = peer
-			.send(0, Packet::new(packet.as_slice(), PacketMode::ReliableSequenced))
-			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
+/// Handle a message of a guest: what every client may send, and answers to what only the owner
+/// may.
+async fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) {
+	let opened = open_message(&guest.client.keys_rx.borrow(), data);
+	let Some(Ok(message)) = opened.as_deref().map(ControlMessage::from_bytes) else {
+		return;
+	};
+	guest.last_seen = Instant::now();
+	let Some(ControlMessage::Extension { kind, body }) = guest.client.handle(message).await else {
+		return;
+	};
+	let answer = match kind {
+		screen_change::SCREEN_CHANGE_MESSAGE => screen_change::answer(body, None).map(|answer| answer.to_vec()),
+		crate::usb::message::MESSAGE => crate::usb::guest_answer(body),
+		_ => None,
+	};
+	if let Some(answer) = answer {
+		guest.client.extension(kind, answer);
 	}
 }
 
-/// Build and send an HDR mode control message, then advance `sequence_number`.
-fn send_hdr_state(
-	host: &mut Host,
-	peer_id: tokio_enet::PeerId,
-	state: &HdrModeState,
-	key: &[u8],
-	sequence_number: &mut u32,
-	label: &str,
-) {
-	let metadata = if state.enabled {
-		Some(state.metadata.unwrap_or_else(HdrMetadata::fallback))
+/// End a guest's streams, and tell its device the stream ended without an error.
+fn end_guest(host: &mut Host, peer_id: tokio_enet::PeerId, mut guest: ConnectedGuest, reason: SessionShutdownReason) {
+	guest.client.send_termination(host);
+	guest.link.end(reason);
+	if let Some(peer) = host.peer_mut(peer_id) {
+		peer.disconnect_later(0);
+	}
+}
+
+/// Send a cursor message to the owner's device.
+fn send_cursor(host: &mut Host, owner: &mut Client, message: cursor::Message) {
+	let mode = if message.reliable {
+		PacketMode::ReliableSequenced
 	} else {
-		None
+		PacketMode::Unsequenced
 	};
-	let payload = build_hdr_mode_payload(state.enabled, metadata.as_ref());
-	send_to_peer(host, peer_id, key, *sequence_number, &payload, label);
-	*sequence_number += 1;
-	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
+	let command = FeedbackCommand::Extension {
+		kind: message.kind,
+		body: message.body,
+	};
+	owner.send(host, &command.as_packet(), mode);
+}
+
+/// The owner's device connected its control stream as `peer_id`.
+fn owner_connected(
+	owner: &mut Client,
+	peer_id: tokio_enet::PeerId,
+	features: &mut OwnerFeatures,
+	guest_links: &GuestLinks,
+) {
+	owner.peer = Some(peer_id);
+	owner.repeat_input.connected();
+	features.connected();
+	guest_links.set_owner_connected(true);
+	owner.video.set_away(false);
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
+	owner_away: u64,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
 	audio_trigger: StartSignal,
 	context: ControlStreamContext,
 	input_handler: Arc<InputHandler>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
-	mut hdr_metadata_rx: watch::Receiver<HdrModeState>,
+	hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	keepalive: KeepAlive,
 	kick: Arc<AtomicBool>,
+	guest_links: GuestLinks,
+	commands: Vec<crate::server_commands::ServerCommand>,
+	quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
+	dvr: Option<Arc<crate::dvr::Dvr>>,
 ) {
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
@@ -508,130 +696,244 @@ async fn run_control_loop(
 
 	keepalive.touch();
 	let timeout = Duration::from_secs(stream_timeout);
+	let owner_away = Duration::from_secs(owner_away);
+	// When a guest was connected last.
+	let mut guest_seen: Option<Instant> = None;
 
-	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
+	// When a pad's sound was sent last.
+	let mut pad_sound_at: Option<Instant> = None;
 
-	// Sequence number of feedback messages.
-	let mut sequence_number = 0u32;
-	let mut send_hdr_mode = false;
-	let mut audio_triggered = false;
-	// Track which peer slot the client is connected to.
-	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+	let mut owner = Client::owner(
+		context.keys_rx.clone(),
+		video_handle.clone(),
+		audio_trigger,
+		input_handler.clone(),
+		context.hdr.then_some(hdr_metadata_rx),
+	);
+	let mut features = OwnerFeatures::new(
+		&context,
+		owner.feedback_tx.clone(),
+		video_handle.clone(),
+		input_handler,
+		commands,
+		quick_suspend,
+		dvr,
+	);
+
+	// Moves the session when the client's address changes.
+	let mut roaming = roaming::Roaming::new();
+	// Peers that connected without connect data. Anybody can, so the client takes its place only
+	// once a message of it opens with its key.
+	let mut unproven: HashSet<tokio_enet::PeerId> = HashSet::new();
+	// The guests' peers.
+	let mut guests = ConnectedGuests::new();
 
 	while !stop_session_manager.is_shutdown_triggered() {
-		// Check if the timeout has passed.
-		if keepalive.elapsed() > timeout {
-			tracing::info!("Stopping because no client was connected for {stream_timeout} seconds.");
-			break;
+		// Stop when nobody streams any more, or the owner's device stayed away too long.
+		if !guests.is_empty() {
+			guest_seen = Some(Instant::now());
+		}
+		let guests_quiet = guest_seen.map_or(Duration::MAX, |seen| seen.elapsed());
+		match guests::alone(keepalive.elapsed(), guests_quiet, timeout, owner_away) {
+			Some(guests::Alone::NoClient) => {
+				tracing::info!("Stopping because no client was connected for {stream_timeout} seconds.");
+				break;
+			},
+			Some(guests::Alone::OwnerAway) => {
+				tracing::info!(
+					"Stopping because the owner's device was away for {} seconds while guests streamed.",
+					owner_away.as_secs()
+				);
+				break;
+			},
+			None => {},
+		}
+
+		// A guest that went silent, or whose streams stopped, leaves.
+		for peer_id in guests::silent(&guests, timeout) {
+			if let Some(guest) = guests.remove(&peer_id) {
+				tracing::info!(
+					"Guest {} left: no word for {stream_timeout} seconds, or its streams stopped.",
+					guest.link.name
+				);
+				end_guest(&mut host, peer_id, guest, SessionShutdownReason::GuestLeft);
+			}
 		}
 
 		// A browser took over: end the Moonlight client's stream, as a server shutdown would.
-		if kick.swap(false, Ordering::Relaxed)
-			&& let Some(peer_id) = connected_peer.take()
-		{
+		if kick.swap(false, Ordering::Relaxed) && owner.peer.is_some() {
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_to_peer(
-				&mut host,
-				peer_id,
-				&key,
-				sequence_number,
-				&build_termination_payload(0x80030023),
-				"termination",
-			);
-			sequence_number += 1;
+			guest_links.set_owner_connected(false);
+			// The cursor and the frame timing go back to the session, for the browser.
+			features.left();
+			owner.stream.reset();
+			owner.send_termination(&mut host);
+			owner.peer = None;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
-			tracing::debug!("Sending control feedback command: {command:?}");
-			let payload = command.as_packet();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
-			sequence_number += 1;
+		// What changed in the session, for the owner's device.
+		features.poll(owner.peer.is_some());
+		for message in features.cursor() {
+			send_cursor(&mut host, &mut owner, message);
 		}
 
+		// Send what waits for each client, with its keys.
+		for client in guests.values_mut().map(|guest| &mut guest.client).chain([&mut owner]) {
+			if client.send_feedback(&mut host) {
+				pad_sound_at = Some(Instant::now());
+			}
+			client.confirm_input(&mut host, Instant::now());
+			client.send_hdr(&mut host, || features.hdr_fallback());
+		}
+
+		// Wake up for a confirmation of repeated input that is due before.
+		let confirm_at = guests
+			.values()
+			.filter_map(|guest| guest.client.confirm_at())
+			.chain(owner.confirm_at())
+			.min();
+		let wait = confirm_at.map_or(Duration::MAX, |at| {
+			at.saturating_duration_since(std::time::Instant::now())
+		});
+		// A pad's sound comes every 5 ms, and must not wait here.
+		let sound = pad_sound_at.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+		let idle = Duration::from_millis(if sound { 2 } else { 10 });
 		match host
-			.service(Duration::from_millis(10))
+			.service(wait.min(idle))
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
-			Ok(Some(Event::Connect { peer_id, .. })) => {
-				connected_peer = Some(peer_id);
-			},
-			Ok(Some(Event::Disconnect { peer_id, .. })) => {
-				if connected_peer == Some(peer_id) {
-					connected_peer = None;
+			Ok(Some(Event::Connect { peer_id, data })) => {
+				let ids = context.keys_rx.borrow().ids;
+				tracing::debug!(
+					"Control connect with data {data} (this client's: {}).",
+					ids.connect_data
+				);
+				match ids.connect(data) {
+					Connect::Legacy if owner.peer.is_some() && !guests.is_empty() => {
+						// A client without IDs beside a guest: it cannot be told from a guest, so it
+						// does not replace the owner.
+						tracing::info!("Refusing a control connection without IDs while a guest streams.");
+						host.disconnect_now(peer_id, 0);
+					},
+					Connect::Legacy => {
+						unproven.insert(peer_id);
+					},
+					Connect::Ours => {
+						owner_connected(&mut owner, peer_id, &mut features, &guest_links);
+					},
+					Connect::Other => match guest_links.find(data) {
+						Some(link) => {
+							tracing::info!("Guest {} connected to the control stream.", link.name);
+							let client = Client::guest(&link, peer_id, context.hdr);
+							if let Some(body) = context.launch_curtain.for_guest() {
+								let _ = client.feedback_tx.try_send(FeedbackCommand::Extension {
+									kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
+									body,
+								});
+							}
+							guests.insert(
+								peer_id,
+								ConnectedGuest {
+									link,
+									client,
+									last_seen: Instant::now(),
+								},
+							);
+						},
+						None => {
+							// A client from an earlier connection: the session is another client's now.
+							tracing::info!("Refusing a control connection for another client.");
+							host.disconnect_now(peer_id, 0);
+						},
+					},
 				}
 			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
-				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
-					Ok(control_message) => control_message,
-					Err(()) => break,
+			Ok(Some(Event::Disconnect { peer_id, .. })) => {
+				unproven.remove(&peer_id);
+				if let Some(guest) = guests.remove(&peer_id) {
+					tracing::info!("Guest {} disconnected.", guest.link.name);
+					guest.link.end(SessionShutdownReason::GuestLeft);
+				} else if owner.peer == Some(peer_id) {
+					owner.peer = None;
+					guest_links.set_owner_connected(false);
+					video_handle.set_away(true);
+					features.left();
+					owner.stream.reset();
+				}
+			},
+			Ok(Some(Event::Intercepted { data, .. })) if repeat_input::is_direct_input(&data) => {
+				let now = Instant::now();
+				if !owner.direct_input(&data, now).await {
+					for guest in guests.values_mut() {
+						if guest.client.direct_input(&data, now).await {
+							break;
+						}
+					}
+				}
+			},
+			Ok(Some(Event::Intercepted { address, data })) => {
+				let current = owner
+					.peer
+					.and_then(|peer_id| Some((peer_id, host.peer(peer_id)?.address())));
+				let launch_key = context.keys_rx.borrow().remote_input_key.clone();
+				match roaming.handle(
+					&launch_key,
+					&data,
+					address,
+					current.map(|(_, address)| address),
+					std::time::Instant::now(),
+				) {
+					Some(roaming::Action::Reply(answer)) => {
+						let _ = host.send_to(&answer, address).await;
+					},
+					Some(roaming::Action::Move(answer)) => {
+						if let Some((peer_id, old)) = current {
+							host.set_peer_address(peer_id, address);
+							tracing::info!("client roamed {old} -> {address}");
+							let _ = host.send_to(&answer, address).await;
+							// Media follows the client's next pings; its first frame there is a
+							// key frame.
+							video_handle.request_idr_frame();
+						}
+					},
+					None => {},
+				}
+			},
+			Ok(Some(Event::Receive {
+				peer_id, ref packet, ..
+			})) => {
+				if let Some(guest) = guests.get_mut(&peer_id) {
+					guest_message(guest, packet.data()).await;
+					continue;
+				}
+				let Some(opened) = open_message(&context.keys_rx.borrow(), packet.data()) else {
+					continue;
+				};
+				if unproven.remove(&peer_id) {
+					owner_connected(&mut owner, peer_id, &mut features, &guest_links);
+				}
+				// A message of a connection the client left would count for the one it has now.
+				if owner.peer != Some(peer_id) {
+					continue;
+				}
+				let Ok(control_message) = ControlMessage::from_bytes(&opened) else {
+					continue;
 				};
 				tracing::trace!("Received control message: {control_message:?}");
 
-				// First check for encrypted control messages and decrypt them.
-				let decrypted;
-				if let ControlMessage::Encrypted(message) = control_message {
-					let mut initialization_vector = [0u8; 12];
-					initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
-					initialization_vector[10] = b'C';
-					initialization_vector[11] = b'C';
-
-					let keys = &*context.keys_rx.borrow();
-					let decrypted_result = decrypt(
-						&message.payload,
-						&keys.remote_input_key,
-						&initialization_vector,
-						&message.tag,
-					);
-
-					decrypted = match decrypted_result {
-						Ok(decrypted) => decrypted,
-						Err(e) => {
-							tracing::warn!("Failed to decrypt control message: {:?}", e);
-							continue;
-						},
-					};
-
-					control_message = match ControlMessage::from_bytes(&decrypted) {
-						Ok(decrypted_message) => decrypted_message,
-						Err(()) => continue,
-					};
-
-					tracing::trace!("Decrypted control message: {control_message:?}");
-				}
-
+				let Some(control_message) = owner.handle(control_message).await else {
+					continue;
+				};
 				match control_message {
-					ControlMessage::Encrypted(_) => {
-						unreachable!("Encrypted control messages should be decrypted already.")
-					},
-					ControlMessage::RequestIdrFrame => {
-						video_handle.request_idr_frame();
-					},
-					ControlMessage::InvalidateReferenceFrames { first, last } => {
-						video_handle.invalidate_reference_frames(first, last);
-					},
-					ControlMessage::StartB => {
-						video_handle.trigger();
-						if !audio_triggered {
-							audio_trigger.trigger();
-							audio_triggered = true;
-						}
-						send_hdr_mode = context.hdr;
-					},
 					ControlMessage::Ping => {
 						keepalive.touch();
 					},
-					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
-					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
+					},
+					ControlMessage::Extension { kind, body } => {
+						features.handle(kind, body, !guests.is_empty());
 					},
 					skipped_message => {
 						tracing::trace!("Skipped control message: {skipped_message:?}");
@@ -641,53 +943,18 @@ async fn run_control_loop(
 			Ok(None) => (),
 			Err(_) => break,
 		}
-
-		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
-		if send_hdr_mode {
-			send_hdr_mode = false;
-			if let Some(peer_id) = connected_peer {
-				let state = hdr_metadata_rx.borrow_and_update().clone();
-				let key = context.keys_rx.borrow().remote_input_key.clone();
-				tracing::info!("Informing client: HDR session");
-				send_hdr_state(&mut host, peer_id, &state, &key, &mut sequence_number, "initial");
-			}
-		}
-
-		// Check for HDR metadata updates from the video pipeline.
-		if context.hdr
-			&& hdr_metadata_rx.has_changed().unwrap_or(false)
-			&& let Some(peer_id) = connected_peer
-		{
-			let state = hdr_metadata_rx.borrow_and_update().clone();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_hdr_state(
-				&mut host,
-				peer_id,
-				&state,
-				&key,
-				&mut sequence_number,
-				"metadata update",
-			);
-		}
 	}
 
+	features.left();
+	owner.stream.reset();
 	tracing::debug!("Control stream stopped.");
 
 	// Notify the client of graceful termination before closing the connection.
-	// NVST_DISCONN_SERVER_TERMINATED_CLOSED (0x80030023) is recognized by the
-	// client as a graceful shutdown so it does not display an error.
-	let termination_payload = build_termination_payload(0x80030023);
-	if let Some(peer_id) = connected_peer {
-		let key = context.keys_rx.borrow().remote_input_key.clone();
-		send_to_peer(
-			&mut host,
-			peer_id,
-			&key,
-			sequence_number,
-			&termination_payload,
-			"termination",
-		);
+	owner.send_termination(&mut host);
+	for (peer_id, guest) in guests.drain() {
+		end_guest(&mut host, peer_id, guest, SessionShutdownReason::ManagerShutdown);
 	}
+	guest_links.end_all(SessionShutdownReason::ManagerShutdown);
 	let _ = host.flush().await;
 
 	// Explicitly drop the ENet host before the delay shutdown token
@@ -695,4 +962,43 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_short_input_message_is_refused() {
+		for body in 0..4u8 {
+			let mut message = vec![0x06, 0x02, body, 0];
+			message.extend(std::iter::repeat_n(0, usize::from(body)));
+			assert!(ControlMessage::from_bytes(&message).is_err(), "{body}");
+		}
+	}
+
+	#[test]
+	fn only_messages_under_the_clients_key_open() {
+		let seal = |keys: &SessionKeyData| {
+			let mut payload = vec![0x02, 0x03, 0, 0];
+			let tag = Aead::session(keys.ciphers.cipher, keys)
+				.unwrap()
+				.seal(&control_nonce(7, b'C'), b"", &mut payload)
+				.unwrap();
+			let length = (4 + ENCRYPTION_TAG_LENGTH + payload.len()) as u16;
+			EncryptedControlMessage {
+				length,
+				sequence_number: 7,
+				tag,
+				payload,
+			}
+			.as_bytes()
+		};
+		let keys = SessionKeyData::new(vec![1; 16], 1);
+		let other = SessionKeyData::new(vec![2; 16], 1);
+		assert_eq!(open_message(&keys, &seal(&keys)), Some(vec![0x02, 0x03, 0, 0]));
+		assert_eq!(open_message(&keys, &seal(&other)), None);
+		// A plain request for a key frame.
+		assert_eq!(open_message(&keys, &[0x02, 0x03, 0, 0]), None);
+	}
 }

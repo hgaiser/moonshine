@@ -102,12 +102,36 @@ pub struct HealthCheck {
 pub struct PairingInfo {
 	pub enabled: bool,
 	pub requests: Vec<PairingRequestInfo>,
+	/// The one-time PIN that waits, if any.
+	pub one_time: Option<OneTimePinInfo>,
+}
+
+/// A one-time PIN, for Nightjar's one-time PIN pairing and its pairing links.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OneTimePinInfo {
+	pub pin: String,
+	pub passphrase: String,
+	/// When it stops working, in Unix seconds.
+	pub expires: u64,
+	/// A pairing link and its QR code (SVG) for each address of this computer.
+	pub links: Vec<PairingLinkInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PairingLinkInfo {
+	pub address: String,
+	pub link: String,
+	pub qr_svg: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PairingRequestInfo {
 	pub id: String,
 	pub since: u64,
+	/// The name the device sent for itself; empty when it sent none.
+	pub name: String,
+	/// Where the request came from; empty when unknown.
+	pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -118,6 +142,10 @@ pub struct DeviceInfo {
 	pub paired_at: Option<u64>,
 	pub last_seen: Option<u64>,
 	pub streaming: bool,
+	/// What the device may do: Apollo's permission bits, which Nightjar reads too.
+	pub permissions: u32,
+	/// The profile that Steam uses for this device; empty for the application's own.
+	pub steam_profile: String,
 }
 
 /// An application that a client can stream.
@@ -264,15 +292,31 @@ pub enum Action {
 		id: String,
 		pin: String,
 	},
+	/// End a pairing request without pairing its device.
+	DenyPairing {
+		id: String,
+	},
 	SetPairing {
 		enabled: bool,
 	},
+	CreateOneTimePin,
+	CancelOneTimePin,
 	RenameDevice {
 		fingerprint: String,
 		name: String,
 	},
 	UnpairDevice {
 		fingerprint: String,
+	},
+	/// Set what a paired device may do (Apollo's permission bits).
+	SetPermissions {
+		fingerprint: String,
+		permissions: u32,
+	},
+	/// Set the profile that Steam uses for a paired device; empty for the application's own.
+	SetSteamProfile {
+		fingerprint: String,
+		profile: String,
 	},
 	SaveApplication {
 		index: Option<usize>,

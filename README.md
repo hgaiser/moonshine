@@ -11,6 +11,8 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
 - **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream.
 - **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
+- **HDR10+ and Dolby Vision**: optionally tells the screen how bright each HDR picture is (`dynamic_hdr = true` in `[stream.video]`). Dolby Vision (profiles 8.1 and 10.1) is for Nightjar clients.
+- **Sharp coloured text without 4:4:4 hardware**: packs full-resolution colour into a normal HEVC or AV1 stream, for Nightjar clients.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
 - **Your game library**: Scanners find the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus, and your desktop applications.
@@ -217,18 +219,26 @@ Moonshine runs each application in a sandbox made with [bubblewrap](https://gith
 
 - A game sees only the gamepads of its own stream, not the computer's own controllers (unless the application has `host_gamepads = true`).
 - With the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either. Steam Input's virtual controllers stay in the stream too.
-- Stopping a stream stops every process of the application, also processes that run in the background.
+- Stopping a stream stops every process of the application, also processes that run in the background. They get 5 seconds to exit (SIGTERM), then Moonshine kills them. See `stop_timeout_secs` below.
 - Applications can have a `profile`.
 - When systemd is installed, each sandbox gets its own systemd user manager and session bus, in a private `$XDG_RUNTIME_DIR`. Applications that run `systemctl --user`, such as `start-cosmic`, then work, and they do not change your desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service (the packaged `moonshine@.service` has them); without them, Moonshine logs a warning and the applications use the desktop's session bus.
 
-More device nodes for the applications, if the sandbox hides them:
+The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers. Applications still see the rest of the filesystem.
+
+Settings in the `[sandbox]` table:
+
+- `devices`: more device nodes for the applications, if the sandbox hides them.
+- `hide`: files and folders that the applications do not see. A folder is empty in the sandbox. A file cannot be opened. Moonshine reads this when it launches an application, and skips paths that do not exist.
+- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Moonlight and the control panel wait for the application to exit before they start the next stream.
 
 ```toml
 [sandbox]
 devices = ["/dev/uhid"]
+hide = ["~/.config/some-app"]
+stop_timeout_secs = 30
 ```
 
-Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them. The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers.
+Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them.
 See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
 ## Troubleshooting

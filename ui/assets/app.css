@@ -256,6 +256,7 @@ a.btn { text-decoration: none; }
 .row-sub { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: end; }
 .row .confirm { grid-column: 1 / -1; }
+.row .permissions { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); background: var(--accent-soft); }
 .row.dim .row-main, .row.dim .avatar { opacity: .5; }
 .inline-edit { display: flex; gap: 6px; flex-wrap: wrap; }
 .inline-edit input { padding: 4px 8px; border-radius: var(--r); border: 1px solid var(--accent); background: var(--surface-2); min-width: 0; width: 220px; max-width: 100%; }
@@ -620,3 +621,10 @@ html.streaming { scrollbar-gutter: auto; }
   .pad-stick-right { right: calc(var(--pad-u) * .7); bottom: calc(var(--pad-b) + var(--pad-u) * .4); }
   .pad-center { top: auto; bottom: calc(var(--pad-b) + var(--pad-u) * 3.2); flex-direction: column; }
 }
+
+/* One-time PIN pairing. */
+.otp { display: grid; gap: 12px; margin-top: 16px; }
+.otp-codes { display: flex; flex-wrap: wrap; gap: 16px; }
+.otp-code { margin: 0; display: grid; gap: 6px; justify-items: center; }
+.otp-code .qr svg { width: 200px; height: 200px; background: #fff; border-radius: 8px; }
+.otp-code figcaption { font-size: 0.9em; display: flex; gap: 8px; align-items: center; }
