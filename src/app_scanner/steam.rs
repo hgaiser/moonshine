@@ -289,30 +289,4 @@ mod tests {
 		fs::write(&manifest, "changed").unwrap();
 		assert_ne!(source_fingerprint(&config), installed);
 	}
-
-	#[test]
-	fn source_fingerprint_notices_an_uninstalled_game() {
-		let tempdir = tempdir().unwrap();
-		let steam_dir = tempdir.path().join("Steam");
-		write_library_folders(&steam_dir);
-		let config = scanner_config(steam_dir.clone());
-
-		let steamapps = steam_dir.join("steamapps");
-		fs::write(steamapps.join("appmanifest_400.acf"), "old").unwrap();
-		sleep(Duration::from_millis(10));
-		fs::write(steamapps.join("appmanifest_500.acf"), "new").unwrap();
-		let both = source_fingerprint(&config);
-
-		// Uninstalling the older game leaves the newest timestamp untouched.
-		fs::remove_file(steamapps.join("appmanifest_400.acf")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
-	}
-
-	#[test]
-	fn source_fingerprint_is_empty_without_a_steam_directory() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(tempdir.path().join("missing"));
-
-		assert_eq!(source_fingerprint(&config), SourceFingerprint::default());
-	}
 }

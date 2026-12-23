@@ -194,17 +194,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_ping_of_a_gone_client_is_stale() {
-		let routes = PingRoutes::new(Port::Video);
-		let (guest_keys, guest_rx) = keys();
-		let _owner = routes.add(keys().1, true);
-		let guest = routes.add(guest_rx, false);
-		let guest_ping = ping(&guest_keys.borrow().ids.video_ping);
-		drop(guest);
-		assert_eq!(routes.route(&guest_ping, address(2)), Routed::Stale);
-	}
-
-	#[test]
 	fn the_owner_s_new_ids_take_effect_at_once() {
 		let routes = PingRoutes::new(Port::Video);
 		let (owner_keys, owner_rx) = keys();

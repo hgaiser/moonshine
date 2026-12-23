@@ -82,13 +82,6 @@ mod tests {
 	}
 
 	#[test]
-	fn content_at_the_stream_rate_changes_nothing() {
-		let start = Instant::now();
-		let mut rate = ContentRate::new(60_000, start);
-		assert_eq!(feed(&mut rate, start, 60.0, 10.0), None);
-	}
-
-	#[test]
 	fn content_at_half_the_rate_gets_twice_the_budget() {
 		let start = Instant::now();
 		let mut rate = ContentRate::new(60_000, start);

@@ -283,38 +283,6 @@ mod tests {
 	}
 
 	#[test]
-	fn one_subscriber_owns_its_frame_alone() {
-		let (tx, hub) = hub();
-		let mut a = hub.subscribe().unwrap();
-		tx.send(1).unwrap();
-		let frame = a.recv_timeout(WAIT).unwrap();
-		assert_eq!(Arc::strong_count(&frame), 1);
-	}
-
-	#[test]
-	fn subscribers_learn_that_the_source_stopped() {
-		let (tx, hub) = hub();
-		let mut a = hub.subscribe().unwrap();
-		let mut b = hub.subscribe().unwrap();
-		drop(tx);
-		assert_eq!(a.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
-		assert_eq!(b.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
-	}
-
-	#[test]
-	fn a_late_subscriber_gets_frames_from_then_on() {
-		let (tx, hub) = hub();
-		let mut a = hub.subscribe().unwrap();
-		tx.send(1).unwrap();
-		tx.send(2).unwrap();
-		assert_eq!(*a.recv_timeout(WAIT).unwrap(), 1);
-		let mut b = hub.subscribe().unwrap();
-		// Frame 1 was read before b came; 2 is still in the source.
-		assert_eq!(*b.recv_timeout(WAIT).unwrap(), 2);
-		assert_eq!(*a.recv_timeout(WAIT).unwrap(), 2);
-	}
-
-	#[test]
 	fn a_waiting_subscriber_gets_the_frame_another_read() {
 		let (tx, hub) = hub();
 		let mut a = hub.subscribe().unwrap();

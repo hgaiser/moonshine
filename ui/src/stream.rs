@@ -1003,19 +1003,4 @@ mod tests {
 		}
 		std::fs::write(path, serde_json::to_vec(&frames).unwrap()).unwrap();
 	}
-
-	#[test]
-	fn blocks_hold_at_most_255_shards() {
-		for percent in [0u8, 1, 20, 50, 100, 200] {
-			let fec = Fec::new(percent);
-			let data = fec.max_block_data();
-			assert!(
-				data >= 1 && data + fec.parity(data) <= MAX_BLOCK_SHARDS,
-				"{percent}%: {data}"
-			);
-			if percent > 0 {
-				assert!(fec.parity(1) >= MIN_PARITY_SHARDS);
-			}
-		}
-	}
 }

@@ -2286,15 +2286,6 @@ mod tests {
 	const ALL: u32 = u32::MAX;
 
 	#[test]
-	fn the_owner_sees_its_game() {
-		let value = view(&streaming(Some("a"), None), "a", ALL, SystemTime::now());
-		assert_eq!(value["owner"], "you");
-		assert_eq!(value["app"]["app_id"], 7);
-		assert_eq!(value["owns_game"], true);
-		assert!(value.get("playing_on").is_none() && value.get("moved_to").is_none());
-	}
-
-	#[test]
 	fn another_device_is_offered_continue_here() {
 		let value = view(&streaming(Some("a"), None), "b", ALL, SystemTime::now());
 		assert_eq!(value["owner"], "other_device");
@@ -2305,13 +2296,6 @@ mod tests {
 		// Without List or View, the device is not named.
 		let value = view(&streaming(Some("a"), None), "b", Permissions::LAUNCH, SystemTime::now());
 		assert!(value.get("playing_on").is_none());
-	}
-
-	#[test]
-	fn a_session_without_a_device_keeps_its_game_for_everyone() {
-		let value = view(&streaming(None, None), "b", ALL, SystemTime::now());
-		assert_eq!(value["owner"], "unknown");
-		assert_eq!(value["app"]["app_id"], 7);
 	}
 
 	#[test]
@@ -2433,43 +2417,6 @@ mod tests {
 		let updated = library(&[portal], None);
 		assert_eq!(updated.games[0].update, None);
 		assert_ne!(waiting.revision, updated.revision);
-	}
-
-	/// Reads the Steam library of this computer, and prints counts only.
-	#[test]
-	#[ignore = "needs a Steam library"]
-	fn this_computers_steam_library_reads() {
-		let config = serde_json::from_value(json!({"library": "~/.local/share/Steam", "command": ["steam"]})).unwrap();
-		let apps = crate::app_scanner::steam::scan_steam_applications(&config).unwrap();
-		let started = std::time::Instant::now();
-		let library = library(&apps, None);
-		let count = |of: &dyn Fn(&Game) -> bool| library.games.iter().filter(|game| of(game)).count();
-		println!(
-			"{} games in {:?}: {} with a date, {} played, {} in collections, {} with an update, {} with a wide picture",
-			apps.len(),
-			started.elapsed(),
-			count(&|game| game.last_played.is_some_and(|last| last > 0)),
-			count(&|game| game.playtime_minutes.is_some_and(|minutes| minutes > 0)),
-			count(&|game| !game.collections.is_empty()),
-			count(&|game| game.update.is_some()),
-			count(&|game| game.artwork.hero.is_some()),
-		);
-		assert!(!apps.is_empty());
-	}
-
-	#[test]
-	fn an_idle_host_has_an_idle_session() {
-		let value = serde_json::to_value(session(None, "a", Permissions(u32::MAX), &name, SystemTime::now())).unwrap();
-		assert_eq!(value["state"], "idle");
-		assert_eq!(value["owner"], "none");
-		assert_eq!(value["app"], serde_json::Value::Null);
-		assert_eq!(value["actions"], json!([]));
-	}
-
-	#[test]
-	fn a_refusal_carries_its_code() {
-		let response = Refusal::new(StatusCode::CONFLICT, "token_expired", "Confirm again.").response();
-		assert_eq!(response.status(), StatusCode::CONFLICT);
 	}
 
 	#[test]

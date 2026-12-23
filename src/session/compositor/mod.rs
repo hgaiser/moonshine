@@ -479,15 +479,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_configured_layout_ignores_the_host() {
-		let config = KeyboardConfig {
-			layout: "fr".to_string(),
-			..KeyboardConfig::default()
-		};
-		assert_eq!(config.with_host_keymap(Some(&host())), config);
-	}
-
-	#[test]
 	fn an_empty_layout_takes_the_host_keymap() {
 		let resolved = KeyboardConfig::default().with_host_keymap(Some(&host()));
 		assert_eq!(
@@ -520,60 +511,6 @@ mod tests {
 	}
 
 	#[test]
-	fn without_a_host_layout_it_falls_back_to_us() {
-		assert_eq!(KeyboardConfig::default().with_host_keymap(None).layout, "us");
-		let empty = HostKeymap::default();
-		assert_eq!(KeyboardConfig::default().with_host_keymap(Some(&empty)).layout, "us");
-	}
-
-	/// Regression: the Steam overlay rendered in the left letterbox under
-	/// Moonshine+ferriscope because the adapter left ferriscope's Steam
-	/// integration off. Steam then never tagged its Big Picture window
-	/// `STEAM_OVERLAY` and kept a 1280x800 default, so ferriscope composited it
-	/// as an unscaled window at the origin. Steam integration must follow the
-	/// application's `steam_integration`, and select Steam-controlled focus.
-	///
-	/// A nested desktop, in turn, gets no keyboard with Steam integration on:
-	/// only Steam and Steam game windows may take focus.
-	#[test]
-	fn the_application_decides_steam_integration() {
-		let config = CompositorConfig::default();
-		let render_node = std::path::PathBuf::from("/dev/dri/renderD128");
-
-		let forwarded = build_ferriscope_config(&config, &context(), render_node.clone(), None);
-		assert!(!forwarded.steam, "Steam integration is off by default");
-		assert!(!forwarded.mangoapp, "no performance overlay without Steam integration");
-
-		let on = CompositorContext {
-			steam_integration: true,
-			..context()
-		};
-		let forwarded = build_ferriscope_config(&config, &on, render_node, None);
-		assert!(forwarded.steam);
-		assert!(forwarded.mangoapp, "Steam's Quick Access Menu needs the overlay");
-	}
-
-	#[test]
-	fn the_ferriscope_config_matches_the_session() {
-		let config = CompositorConfig::default();
-		let forwarded = build_ferriscope_config(
-			&config,
-			&context(),
-			std::path::PathBuf::from("/dev/dri/renderD128"),
-			None,
-		);
-		assert_eq!(forwarded.width, 2424);
-		assert_eq!(forwarded.height, 1080);
-		assert_eq!(forwarded.rate, 60.0);
-		assert!(forwarded.xwayland);
-		assert!(matches!(
-			&forwarded.output,
-			ferriscope::FrameOutput::Channel(c) if c.pool_size == 3
-		));
-		assert!(forwarded.command.is_none(), "Moonshine spawns the app, not ferriscope");
-	}
-
-	#[test]
 	fn hdr_apps_target_the_client_display_when_it_was_measured() {
 		let display = ferriscope::DisplayLuminance {
 			min: 500,
@@ -601,6 +538,26 @@ mod tests {
 		assert_eq!(forward(&sdr_host, true, Some(display)), None);
 	}
 
+	#[test]
+	fn the_ferriscope_config_matches_the_session() {
+		let config = CompositorConfig::default();
+		let forwarded = build_ferriscope_config(
+			&config,
+			&context(),
+			std::path::PathBuf::from("/dev/dri/renderD128"),
+			None,
+		);
+		assert_eq!(forwarded.width, 2424);
+		assert_eq!(forwarded.height, 1080);
+		assert_eq!(forwarded.rate, 60.0);
+		assert!(forwarded.xwayland);
+		assert!(matches!(
+			&forwarded.output,
+			ferriscope::FrameOutput::Channel(c) if c.pool_size == 3
+		));
+		assert!(forwarded.command.is_none(), "Moonshine spawns the app, not ferriscope");
+	}
+
 	/// Regression: the adapter must not leave ferriscope at a one-frame pool,
 	/// which caps the hosted app at `1 / consumer_latency`. Three matches the
 	/// legacy compositor's three-buffer decoupling.
@@ -623,5 +580,32 @@ mod tests {
 			..CompositorConfig::default()
 		};
 		assert_eq!(pool(&empty), 1);
+	}
+
+	/// Regression: the Steam overlay rendered in the left letterbox under
+	/// Moonshine+ferriscope because the adapter left ferriscope's Steam
+	/// integration off. Steam then never tagged its Big Picture window
+	/// `STEAM_OVERLAY` and kept a 1280x800 default, so ferriscope composited it
+	/// as an unscaled window at the origin. Steam integration must follow the
+	/// application's `steam_integration`, and select Steam-controlled focus.
+	///
+	/// A nested desktop, in turn, gets no keyboard with Steam integration on:
+	/// only Steam and Steam game windows may take focus.
+	#[test]
+	fn the_application_decides_steam_integration() {
+		let config = CompositorConfig::default();
+		let render_node = std::path::PathBuf::from("/dev/dri/renderD128");
+
+		let forwarded = build_ferriscope_config(&config, &context(), render_node.clone(), None);
+		assert!(!forwarded.steam, "Steam integration is off by default");
+		assert!(!forwarded.mangoapp, "no performance overlay without Steam integration");
+
+		let on = CompositorContext {
+			steam_integration: true,
+			..context()
+		};
+		let forwarded = build_ferriscope_config(&config, &on, render_node, None);
+		assert!(forwarded.steam);
+		assert!(forwarded.mangoapp, "Steam's Quick Access Menu needs the overlay");
 	}
 }

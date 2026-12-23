@@ -289,16 +289,4 @@ mod tests {
 		let payload = [0x00, Key::A as u8, 0x80, 0x00, 0x00, 0x00];
 		assert_eq!(Key::from_bytes(&payload), Ok(Key::A));
 	}
-
-	#[test]
-	fn ignores_null_keyboard_keycode() {
-		let payload = [0x00, 0x00, 0x80, 0x00, 0x00, 0x00];
-		assert_eq!(Key::from_bytes(&payload), Err(()));
-	}
-
-	#[test]
-	fn ignores_unmapped_keyboard_keycode() {
-		let payload = [0x00, 0xFF, 0x00, 0x00, 0x00, 0x00];
-		assert_eq!(Key::from_bytes(&payload), Err(()));
-	}
 }

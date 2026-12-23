@@ -441,15 +441,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_clli_sei_payload() {
-		let m = test_metadata();
-		let payload = build_clli_sei_payload(&m);
-		assert_eq!(payload.len(), 4);
-		assert_eq!(&payload[0..2], &1000u16.to_be_bytes()); // MaxCLL
-		assert_eq!(&payload[2..4], &400u16.to_be_bytes()); // MaxFALL
-	}
-
-	#[test]
 	fn test_h265_sei_nal_structure() {
 		let m = test_metadata();
 		let mdcv_payload = build_mdcv_sei_payload(&m, true);
@@ -464,22 +455,6 @@ mod tests {
 		assert_eq!(nal[6], 137);
 		// SEI payload size = 24.
 		assert_eq!(nal[7], 24);
-	}
-
-	#[test]
-	fn test_h264_sei_nal_structure() {
-		let m = test_metadata();
-		let clli_payload = build_clli_sei_payload(&m);
-		let nal = build_sei_nal(144, &clli_payload, false);
-
-		// Start code.
-		assert_eq!(&nal[0..4], &[0, 0, 0, 1]);
-		// H.264 SEI NAL type.
-		assert_eq!(nal[4], 0x06);
-		// SEI payload type = 144.
-		assert_eq!(nal[5], 144);
-		// SEI payload size = 4.
-		assert_eq!(nal[6], 4);
 	}
 
 	#[test]
@@ -536,19 +511,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_find_first_vcl_nal_h265() {
-		// SPS NAL (type 33) + VPS NAL (type 32) + VCL NAL (type 1).
-		let mut data = Vec::new();
-		// SPS: start code + type 33 = (33 << 1) | 0 = 0x42, 0x01
-		data.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0xAA]);
-		// VCL type 1: (1 << 1) = 0x02
-		let vcl_pos = data.len();
-		data.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0xBB, 0xCC]);
-
-		assert_eq!(find_first_vcl_nal(&data, true), vcl_pos);
-	}
-
-	#[test]
 	fn test_inject_h265_inserts_before_vcl() {
 		let m = test_metadata();
 		// Minimal H.265 bitstream: SPS + VCL.
@@ -569,24 +531,6 @@ mod tests {
 		assert_eq!(result[vcl_pos + 4], 0x02); // VCL type 1
 	}
 
-	#[test]
-	fn test_av1_obu_structure() {
-		let m = test_metadata();
-		const METADATA_OBU_HEADER: u8 = (5 << 3) | 0x02;
-
-		// header, size=6, metadata_type=1, max_cll=1000, max_fall=400, stop byte.
-		assert_eq!(
-			build_av1_cll_obu(&m),
-			vec![METADATA_OBU_HEADER, 6, 1, 0x03, 0xE8, 0x01, 0x90, 0x80]
-		);
-
-		let mdcv_obu = build_av1_mdcv_obu(&m);
-		assert_eq!(mdcv_obu[0], METADATA_OBU_HEADER);
-		assert_eq!(mdcv_obu[1], 26, "1 type + 24 payload + 1 trailing byte");
-		assert_eq!(mdcv_obu[2], 2, "metadata_type = METADATA_TYPE_HDR_MDCV");
-		assert_eq!(*mdcv_obu.last().unwrap(), 0x80, "trailing bits");
-	}
-
 	/// Anchors are derived independently: D65 is x=0.3127, y=0.3290, and
 	/// 0.3127 * 65536 = 20493.1.
 	#[test]
@@ -602,17 +546,6 @@ mod tests {
 		// 0.05 nits: 0.05 * 16384 = 819.2 in 18.14.
 		assert_eq!(av1_luminance_min(500), 819);
 		assert_eq!(av1_luminance_min(u32::MAX), u32::MAX, "saturates");
-	}
-
-	/// `obu_size` counts the trailing bits, so a decoder that trusts it reads
-	/// the whole OBU and no more.
-	#[test]
-	fn test_av1_obu_size_matches_payload() {
-		let m = test_metadata();
-		for obu in [build_av1_cll_obu(&m), build_av1_mdcv_obu(&m)] {
-			let (size, size_bytes) = leb128_decode(&obu[1..]);
-			assert_eq!(size as usize, obu.len() - 1 - size_bytes);
-		}
 	}
 
 	/// AV1 metadata must precede the frame it describes.

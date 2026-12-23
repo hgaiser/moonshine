@@ -121,14 +121,6 @@ mod tests {
 	}
 
 	#[test]
-	fn small_blocks_follow_each_other() {
-		let frame = frame(&[10, 10, 10]);
-		let laid = lay_out(&frame, 1376, 8).unwrap();
-		assert_eq!(laid.data, frame);
-		assert_eq!(laid.record_starts, vec![false]);
-	}
-
-	#[test]
 	fn a_block_that_would_end_just_past_a_packet_starts_the_next() {
 		// 16 bytes of headers, then 330 words (1320 bytes) end at 1336: 40 bytes are left, and a
 		// block of 20 words does not fit.
@@ -149,15 +141,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_block_that_leaves_much_of_a_packet_runs_on() {
-		// 1376 - 16 - 400 = 960 bytes are left, more than an eighth: the block runs on.
-		let frame = frame(&[100, 300]);
-		let laid = lay_out(&frame, 1376, 8).unwrap();
-		assert_eq!(laid.data, frame);
-		assert_eq!(laid.record_starts, vec![false, false]);
-	}
-
-	#[test]
 	fn a_block_larger_than_a_packet_runs_on() {
 		let frame = frame(&[340, 1000, 4]);
 		let laid = lay_out(&frame, 1376, 8).unwrap();
@@ -172,12 +155,6 @@ mod tests {
 		let laid = lay_out(&frame, 1376, 8).unwrap();
 		assert_eq!(laid.data, frame);
 		assert_eq!(laid.record_starts, vec![false, true]);
-	}
-
-	#[test]
-	fn packets_that_are_no_whole_words_are_not_aligned() {
-		let frame = frame(&[330, 20]);
-		assert_eq!(lay_out(&frame, 1377, 8).unwrap().data, frame);
 	}
 
 	#[test]

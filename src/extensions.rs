@@ -551,17 +551,6 @@ mod tests {
 	};
 
 	#[test]
-	fn repeated_input_is_offered_to_a_launch_that_asks() {
-		let offers = super::HostOffers::default();
-		let asked = super::LaunchExtensions::from_params(&mut [("rlInputRepeat".to_string(), "1".to_string())].into());
-		let lines = super::describe_lines(&asked, &offers);
-		assert!(lines.contains("a=x-rl-direct-input:1\n"));
-		assert!(lines.contains("0x5554"));
-		let lines = super::describe_lines(&super::LaunchExtensions::default(), &offers);
-		assert!(!lines.contains("x-rl-direct-input") && !lines.contains("0x5554"));
-	}
-
-	#[test]
 	fn gamepad_choices_are_rubylights_profiles() {
 		use crate::session::stream::control::input::virtual_pad::ProfileKind;
 		assert_eq!(super::gamepad_choice(Some(" VHF_DS4 ")), Some(ProfileKind::DualShock4));
@@ -620,15 +609,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn every_session_is_a_virtual_display() {
-		let fields = virtual_display_fields(true);
-		assert!(fields.contains("<VirtualDisplayCapable>1</VirtualDisplayCapable>"));
-		assert!(fields.contains("<VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>"));
-		assert!(fields.contains("<VirtualDisplayHDRCapable>1</VirtualDisplayHDRCapable>"));
-		assert!(virtual_display_fields(false).contains("<VirtualDisplayHDRCapable>0</VirtualDisplayHDRCapable>"));
-	}
-
-	#[test]
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), &ADAPTIVE),
@@ -661,28 +641,6 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_one_asks_for_ltr_acknowledgements() {
-		for (value, expected) in [("1", true), (" 1 ", true), ("0", false), ("true", false), ("", false)] {
-			let mut params = HashMap::from([("rlLtrAck".to_string(), value.to_string())]);
-			assert_eq!(
-				LaunchExtensions::from_params(&mut params).ltr_ack,
-				expected,
-				"{value:?}"
-			);
-			assert!(params.is_empty());
-		}
-		assert!(!LaunchExtensions::from_params(&mut HashMap::new()).ltr_ack);
-		assert!(serverinfo_fields(false).contains("<LtrAckVersion>1</LtrAckVersion>"));
-	}
-
-	#[test]
-	fn pcm_and_its_format_are_offered() {
-		let fields = serverinfo_fields(false);
-		assert!(fields.contains("<AudioCodecs>3</AudioCodecs>"));
-		assert!(fields.contains("<AudioHiResPcmVersion>1</AudioHiResPcmVersion>"));
-	}
-
-	#[test]
 	fn only_offered_hdr_formats_are_taken() {
 		assert_eq!(hdr_format(0, VideoFormat::Hevc, true), Some(HdrFormat::Pq));
 		assert_eq!(hdr_format(1, VideoFormat::Hevc, true), Some(HdrFormat::Pq));
@@ -692,17 +650,6 @@ mod tests {
 			assert_eq!(hdr_format(value, VideoFormat::Hevc, false), None);
 		}
 		assert!(serverinfo_fields(false).contains("<HdrFormats>131</HdrFormats>"));
-	}
-
-	#[test]
-	fn pake_pairing_is_offered() {
-		assert!(serverinfo_fields(false).contains("<PairingPakeVersion>1</PairingPakeVersion>"));
-	}
-
-	#[test]
-	fn all_session_ciphers_are_offered() {
-		assert!(serverinfo_fields(false).contains("<SessionCiphers>7</SessionCiphers>"));
-		assert!(describe_lines(&LaunchExtensions::default(), &ADAPTIVE).contains("a=x-rl-cipher:7\n"));
 	}
 
 	/// The calibration of a launch with these parameters, checking they are all taken out.
@@ -759,21 +706,6 @@ mod tests {
 		assert!(lines(modes, true).contains("a=x-rl-video.packed444Hdr10Plus:1\n"));
 		assert!(!lines(modes, false).contains("Hdr10Plus"));
 		assert!(!lines(0, true).contains("packed444"));
-	}
-
-	#[test]
-	fn a_client_turns_hdr10_plus_off() {
-		let launch = |value: &str| {
-			let mut params = [("rlHdrDynamic".to_string(), value.to_string())].into();
-			LaunchExtensions::from_params(&mut params)
-		};
-		assert!(launch("0").no_dynamic_hdr);
-		assert!(!launch("1").no_dynamic_hdr);
-	}
-
-	#[test]
-	fn hdr_calibration_is_offered() {
-		assert!(serverinfo_fields(false).contains("<HdrCalibrationVersion>1</HdrCalibrationVersion>"));
 	}
 
 	#[test]

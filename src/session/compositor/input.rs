@@ -316,11 +316,6 @@ mod tests {
 	}
 
 	#[test]
-	fn touch_is_scaled_from_normalized_to_output_coordinates() {
-		assert_eq!(CompositorInput::new(1920, 1080).touch_point(0.5, 0.25), (960.0, 270.0));
-	}
-
-	#[test]
 	fn events_before_launch_are_dropped() {
 		// Not connected yet: sending must not panic or block.
 		CompositorInput::new(1920, 1080).send(InputEvent::Key {

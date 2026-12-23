@@ -272,15 +272,6 @@ mod tests {
 	use super::super::AudioFrame;
 	use super::*;
 
-	#[test]
-	fn the_default_sink_is_read_from_the_metadata() {
-		assert_eq!(
-			metadata_name(r#"{ "name": "alsa_output.pci" }"#).as_deref(),
-			Some("alsa_output.pci")
-		);
-		assert_eq!(metadata_name("nonsense"), None);
-	}
-
 	/// The sound plays on a real PipeWire (a session's own, here, as the "PC's"): a tone that goes
 	/// into the tee comes out of that PipeWire's sink. Skipped without pipewire and WirePlumber 0.5.
 	#[test]

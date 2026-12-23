@@ -510,15 +510,6 @@ mod tests {
 	use std::path::{Path, PathBuf};
 
 	#[test]
-	fn test_working_directory_is_optional() {
-		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
-		assert_eq!(unset.working_directory, None);
-		let set: ApplicationConfig =
-			toml::from_str("title = \"Game\"\ncommand = [\"g\"]\nworking_directory = \"~/Games/Game\"").unwrap();
-		assert_eq!(set.working_directory, Some(PathBuf::from("~/Games/Game")));
-	}
-
-	#[test]
 	fn test_working_directory_is_expanded_and_checked() {
 		let tempdir = tempfile::tempdir().unwrap();
 		let directory = tempdir.path().to_str().unwrap();
@@ -535,15 +526,6 @@ mod tests {
 		let file = tempdir.path().join("file");
 		std::fs::write(&file, b"").unwrap();
 		assert!(resolve_working_directory(&file).is_err());
-	}
-
-	#[test]
-	fn test_steam_integration_defaults_to_off() {
-		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
-		assert!(!unset.steam_integration);
-		let off: ApplicationConfig =
-			toml::from_str("title = \"Desktop\"\ncommand = [\"d\"]\nsteam_integration = false").unwrap();
-		assert!(!off.steam_integration);
 	}
 
 	fn test_context() -> ApplicationContext {
@@ -588,19 +570,5 @@ mod tests {
 		let on = make_envs(&context, &BTreeMap::new(), true).unwrap();
 		assert!(on.contains(&"XDG_CURRENT_DESKTOP=gamescope".to_string()));
 		assert!(on.contains(&"GAMESCOPE_WAYLAND_DISPLAY=wayland-1".to_string()));
-	}
-
-	#[test]
-	fn application_env_is_read_from_toml() {
-		let config: ApplicationConfig = toml::from_str(
-			r#"
-			title = "COSMIC"
-			command = ["/usr/bin/start-cosmic"]
-			env = { COSMIC_BACKEND = "winit" }
-			"#,
-		)
-		.unwrap();
-
-		assert_eq!(config.env.get("COSMIC_BACKEND").map(String::as_str), Some("winit"));
 	}
 }

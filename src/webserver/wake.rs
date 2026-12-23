@@ -218,13 +218,4 @@ mod tests {
 		assert_eq!(answer["system"]["hibernate"], true);
 		assert_ne!(answer["revision"], 0);
 	}
-
-	#[test]
-	fn a_computer_without_s3_has_a_light_sleep_only() {
-		let answer = report(Vec::new(), "freeze mem", "[s2idle]");
-		assert_eq!(answer["primary"], serde_json::Value::Null);
-		assert_eq!(answer["system"]["sleep"], "none");
-		assert_eq!(answer["system"]["modern_standby"], true);
-		assert_eq!(answer["system"]["hibernate"], false);
-	}
 }

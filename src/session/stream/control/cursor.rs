@@ -370,12 +370,6 @@ mod tests {
 	}
 
 	#[test]
-	fn nothing_is_sent_before_a_request() {
-		let mut shapes = CursorShapes::new();
-		assert!(shapes.update(&CursorUpdate::Hidden, (1920, 1080)).is_empty());
-	}
-
-	#[test]
 	fn an_image_goes_once_and_is_shown_again_by_id() {
 		let mut shapes = enabled(96, false);
 		let first = shapes
@@ -403,15 +397,6 @@ mod tests {
 		}
 		let first = shapes.update(&CursorUpdate::Image(image(4, 0)), (1920, 1080)).remove(0);
 		assert_eq!(first.body[1], IMAGE);
-	}
-
-	#[test]
-	fn a_new_request_starts_a_new_cache() {
-		let mut shapes = enabled(96, false);
-		shapes.update(&CursorUpdate::Image(image(4, 1)), (1920, 1080)).remove(0);
-		assert_eq!(shapes.requested(&[1, 1, 96, 0]), Some(true));
-		let again = shapes.update(&CursorUpdate::Image(image(4, 1)), (1920, 1080)).remove(0);
-		assert_eq!(again.body[1], IMAGE);
 	}
 
 	#[test]

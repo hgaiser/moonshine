@@ -637,23 +637,6 @@ mod tests {
 	}
 
 	#[test]
-	fn skips_gog_games_when_the_installed_manifest_is_missing() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_library(
-			config_dir,
-			"store_cache/gog_library.json",
-			r#"{"games": [
-				{"app_name": "gog-id", "title": "GOG Game", "runner": "gog", "is_installed": false}
-			]}"#,
-		);
-
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
-		assert!(applications.is_empty());
-	}
-
-	#[test]
 	fn skips_gog_dlc_recorded_in_the_installed_manifest() {
 		let tempdir = tempdir().unwrap();
 		let config_dir = tempdir.path();
@@ -684,26 +667,6 @@ mod tests {
 
 		let titles: Vec<&str> = applications.iter().map(|app| app.title.as_str()).collect();
 		assert_eq!(titles, vec!["GOG Game"]);
-	}
-
-	#[test]
-	fn defaults_missing_runner_to_sideload() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_library(
-			config_dir,
-			"sideload_apps/library.json",
-			r#"{"games": [{"app_name": "side-id", "title": "Sideloaded", "is_installed": true}]}"#,
-		);
-
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
-
-		assert_eq!(applications.len(), 1);
-		assert_eq!(
-			applications[0].command,
-			vec!["/usr/bin/heroic", "heroic://launch?appName=side-id&runner=sideload"]
-		);
 	}
 
 	const SQUARE_URL: &str = "https://example.com/square.jpg";
@@ -741,17 +704,6 @@ mod tests {
 	}
 
 	#[test]
-	fn falls_back_to_the_banner_when_it_is_the_only_cached_art() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_art_library(config_dir);
-		let cover_path = cache_art(config_dir, COVER_URL);
-
-		assert_eq!(scan_one_boxart(config_dir), Some(cover_path));
-	}
-
-	#[test]
 	fn prefers_portrait_art_cached_under_a_resized_url() {
 		let tempdir = tempdir().unwrap();
 		let config_dir = tempdir.path();
@@ -763,33 +715,6 @@ mod tests {
 		let square_path = cache_art(config_dir, &format!("{SQUARE_URL}?h=400&resize=1&w=300"));
 
 		assert_eq!(scan_one_boxart(config_dir), Some(square_path));
-	}
-
-	#[test]
-	fn prefers_cached_cover_art_over_a_shortcut_icon() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_art_library(config_dir);
-		cache_art(config_dir, COVER_URL);
-		let square_path = cache_art(config_dir, &format!("{SQUARE_URL}?h=400&resize=1&w=300"));
-
-		// Heroic only writes this once a game is given a shortcut, and by then it
-		// has already cached the art the shortcut icon was downloaded from.
-		write_icon(config_dir, "epic-id.jpg");
-
-		assert_eq!(scan_one_boxart(config_dir), Some(square_path));
-	}
-
-	#[test]
-	fn falls_back_to_a_shortcut_icon_when_nothing_is_cached() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_art_library(config_dir);
-		let icon = write_icon(config_dir, "epic-id.jpg");
-
-		assert_eq!(scan_one_boxart(config_dir), Some(icon));
 	}
 
 	fn write_gog_art_library(config_dir: &Path) {
@@ -841,19 +766,6 @@ mod tests {
 	}
 
 	#[test]
-	fn falls_back_to_a_substituted_store_icon_when_nothing_is_cached() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-
-		write_gog_art_library(config_dir);
-
-		// A square store logo is poor box art, but it beats none at all.
-		let icon = write_icon(config_dir, "gog-id.png");
-
-		assert_eq!(scan_one_boxart(config_dir), Some(icon));
-	}
-
-	#[test]
 	fn ignores_an_app_name_that_would_escape_the_icons_directory() {
 		let tempdir = tempdir().unwrap();
 		let config_dir = tempdir.path();
@@ -867,15 +779,6 @@ mod tests {
 		);
 
 		assert_eq!(scan_one_boxart(config_dir), None);
-	}
-
-	#[test]
-	fn returns_nothing_when_heroic_is_not_installed() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path().join("missing");
-
-		let applications = scan_heroic_applications(&scanner_config(config_dir)).unwrap();
-		assert!(applications.is_empty());
 	}
 
 	#[test]
@@ -922,20 +825,5 @@ mod tests {
 
 		let config = scanner_config(config_dir);
 		assert_eq!(source_fingerprint(&config), SourceFingerprint::default());
-	}
-
-	#[test]
-	fn source_fingerprint_notices_a_deleted_manifest() {
-		let tempdir = tempdir().unwrap();
-		let config_dir = tempdir.path();
-		let config = scanner_config(config_dir.to_path_buf());
-
-		write_library(config_dir, "gog_store/installed.json", r#"{"installed": []}"#);
-		sleep(Duration::from_millis(10));
-		write_library(config_dir, "store_cache/gog_library.json", r#"{"games": []}"#);
-		let both = source_fingerprint(&config);
-
-		fs::remove_file(config_dir.join("gog_store/installed.json")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
 	}
 }

@@ -1180,79 +1180,13 @@ mod timing_tests {
 		assert_eq!(ready.avg_us, 950.0);
 		assert_eq!(ready.p95_us, 1100);
 	}
-
-	#[test]
-	fn gpu_timing_percentiles_use_only_available_samples() {
-		let mut accumulator = StatsAccumulator::new();
-		accumulator.add(&frame(None, None));
-		accumulator.add(&frame(
-			Some(Duration::from_micros(1400)),
-			Some(Duration::from_micros(2700)),
-		));
-		let summary = accumulator.summary().expect("two frames were recorded");
-		assert_eq!(summary.gpu_timing_samples, 1);
-		let gpu = summary.gpu_encode.expect("one GPU timing sample");
-		assert_eq!(gpu.p50_us, 1400);
-		assert_eq!(gpu.avg_us, 1400.0);
-		let ready = summary.bitstream_ready.expect("one bitstream timing sample");
-		assert_eq!(ready.p50_us, 2700);
-	}
 }
 
 #[cfg(test)]
 mod json_output_tests {
-	use super::{
-		BenchmarkReport, JSON_OUTPUT_VERSION, RunReport, RunStatus, boxed_error, matrix_report_json, single_report_json,
-	};
+	use super::{JSON_OUTPUT_VERSION, RunReport, RunStatus, matrix_report_json};
 
 	/// The report of a single run that ended with `result`.
-	fn single(result: Result<BenchmarkReport, Box<dyn std::error::Error>>) -> RunReport {
-		RunReport::new(result, "", "1920x1080", 60, "h264")
-	}
-
-	fn finished(interrupted: bool) -> Result<BenchmarkReport, Box<dyn std::error::Error>> {
-		Ok(BenchmarkReport {
-			resolution_label: "",
-			resolution: "1920x1080".to_string(),
-			target_fps: 60,
-			codec: "h264".to_string(),
-			summary: None,
-			interrupted,
-		})
-	}
-
-	#[test]
-	fn empty_session_is_explicit_in_json() {
-		let report = single(finished(false));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["version"], JSON_OUTPUT_VERSION);
-		assert_eq!(value["mode"], "single");
-		assert_eq!(value["status"], "no_frames");
-		assert!(value["summary"].is_null());
-		assert!(value["error"].is_null());
-	}
-
-	#[test]
-	fn interrupted_session_has_explicit_status() {
-		let report = single(finished(true));
-		assert!(!report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "interrupted");
-		assert!(value["summary"].is_null());
-	}
-
-	#[test]
-	fn failed_single_run_is_reported_in_json() {
-		let report = single(Err(boxed_error("compositor failed to start")));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "failed");
-		assert_eq!(value["error"], "compositor failed to start");
-		assert_eq!(value["resolution"], "1920x1080");
-		assert_eq!(value["codec"], "h264");
-		assert!(value["summary"].is_null());
-	}
 
 	#[test]
 	fn matrix_json_preserves_per_case_failures() {

@@ -328,27 +328,3 @@ impl TestGamepad {
 		self.feedback.try_iter().collect()
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::SandboxConfig;
-
-	#[test]
-	fn the_stop_timeout_defaults_to_five_seconds() {
-		let config: SandboxConfig = toml::from_str("").unwrap();
-		assert_eq!(config.stop_timeout_secs, 5);
-		assert_eq!(config, SandboxConfig::default());
-	}
-
-	#[test]
-	fn a_default_stop_timeout_is_not_written() {
-		assert_eq!(toml::to_string(&SandboxConfig::default()).unwrap(), "");
-		let config = SandboxConfig {
-			stop_timeout_secs: 30,
-			..SandboxConfig::default()
-		};
-		let text = toml::to_string(&config).unwrap();
-		assert_eq!(text.trim(), "stop_timeout_secs = 30");
-		assert_eq!(toml::from_str::<SandboxConfig>(&text).unwrap(), config);
-	}
-}

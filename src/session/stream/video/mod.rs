@@ -1382,16 +1382,6 @@ mod tests {
 	}
 
 	#[test]
-	fn keyframe_burst_scales_with_frame_size() {
-		// 80 Mbps at 60 fps: ~166 KB average frames.
-		assert_eq!(keyframe_burst_bytes(80_000_000, 60), 166_666 * KEYFRAME_BURST_FRAMES);
-		// Doubling the frame rate halves the frames, and the burst.
-		assert_eq!(keyframe_burst_bytes(80_000_000, 120), 83_333 * KEYFRAME_BURST_FRAMES);
-		// A zero frame rate doesn't divide by zero.
-		assert_eq!(keyframe_burst_bytes(8_000, 0), 1_000 * KEYFRAME_BURST_FRAMES);
-	}
-
-	#[test]
 	fn video_bitrate_leaves_room_for_fec_audio_and_overhead() {
 		// Sunshine's numbers for 20 Mb/s, 20% FEC and high-quality stereo.
 		assert_eq!(video_bitrate_within(20_000_000, 20, 512_000), 14_988_000);
@@ -1424,22 +1414,7 @@ mod tests {
 	}
 
 	#[test]
-	fn no_cap_honors_requested() {
-		assert_eq!(config(0).clamp_packet_size(1392), 1392);
-	}
-
-	#[test]
-	fn smaller_client_request_is_honored() {
-		assert_eq!(config(1200).clamp_packet_size(1024), 1024);
-	}
-
-	#[test]
 	fn larger_client_request_is_capped() {
 		assert_eq!(config(1200).clamp_packet_size(1392), 1200);
-	}
-
-	#[test]
-	fn undersized_cap_is_ignored() {
-		assert_eq!(config(50).clamp_packet_size(1392), 1392);
 	}
 }

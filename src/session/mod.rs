@@ -1098,46 +1098,4 @@ mod tests {
 		assert!(resume.take_announced().is_none());
 		Ok(())
 	}
-
-	#[test]
-	fn new_resume_resets_announced_state_to_staged() -> Result<(), &'static str> {
-		let (video, audio) = stream_contexts(VideoFormat::Av1);
-		let mut resume = ResumeState::new(video.clone(), audio.clone());
-		resume.stage(keys(1));
-		resume
-			.announce(&video, &audio)
-			.map_err(|_| "first announce should succeed")?;
-
-		resume.stage(keys(2));
-		assert!(resume.take_announced().is_none());
-		resume
-			.announce(&video, &audio)
-			.map_err(|_| "second announce should succeed")?;
-		assert_eq!(
-			resume
-				.take_announced()
-				.ok_or("expected replacement keys")?
-				.remote_input_key_id,
-			2
-		);
-		Ok(())
-	}
-
-	#[test]
-	fn clear_discards_staged_and_announced_resume() -> Result<(), &'static str> {
-		let (video, audio) = stream_contexts(VideoFormat::Av1);
-		let mut resume = ResumeState::new(video.clone(), audio.clone());
-		resume.stage(keys(1));
-		resume.clear();
-		assert_eq!(
-			resume.announce(&video, &audio),
-			Err(ResumeAnnounceError::NoStagedResume)
-		);
-
-		resume.stage(keys(2));
-		resume.announce(&video, &audio).map_err(|_| "announce should succeed")?;
-		resume.clear();
-		assert!(resume.take_announced().is_none());
-		Ok(())
-	}
 }

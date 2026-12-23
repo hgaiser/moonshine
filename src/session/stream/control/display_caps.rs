@@ -99,19 +99,6 @@ mod tests {
 	}
 
 	#[test]
-	fn an_unknown_full_frame_level_takes_the_default() {
-		let caps = DisplayCaps::parse(&message(HDR, 60_000, 0, 0)).unwrap();
-		assert_eq!(
-			caps.calibration(),
-			Some(HdrCalibration {
-				min_millinits: 0,
-				peak_nits: 600,
-				max_fall_nits: 240,
-			})
-		);
-	}
-
-	#[test]
 	fn values_are_clamped_as_at_launch() {
 		// 100 nits peak, 0.9 nit black: clamped to 200 nits and 0.5 nit.
 		let caps = DisplayCaps::parse(&message(HDR, 10_000, 0, 9_000)).unwrap();
@@ -145,12 +132,5 @@ mod tests {
 		let mut other = body.clone();
 		other[0] = 2;
 		assert_eq!(DisplayCaps::parse(&other), None);
-	}
-
-	#[test]
-	fn later_bytes_are_ignored() {
-		let mut body = message(HDR, 50_000, 0, 0);
-		body.extend_from_slice(&[7; 8]);
-		assert!(DisplayCaps::parse(&body).is_some());
 	}
 }

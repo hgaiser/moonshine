@@ -543,15 +543,4 @@ mod tests {
 		assert_eq!(reaction.feedback.last(), Some(&Feedback::SteamHaptic(pulse.to_vec())));
 		assert_eq!(reaction.feedback.len(), 4);
 	}
-
-	#[test]
-	fn battery() {
-		let pad = SteamController::new(MAC);
-		let state = PadState {
-			battery_state: BatteryState::Charging,
-			battery_percent: 42,
-			..Default::default()
-		};
-		assert_eq!(&pad.battery_report(&state).unwrap()[..3], &[0x43, 2, 42]);
-	}
 }

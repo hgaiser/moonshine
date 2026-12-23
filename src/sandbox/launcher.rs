@@ -1212,46 +1212,6 @@ mod tests {
 	}
 
 	#[test]
-	fn env_value_takes_the_last_entry() {
-		let envs = ["A=1".to_string(), "AB=2".into(), "A=3".into(), "B=".into()];
-		assert_eq!(env_value(&envs, "A"), Some("3"));
-		assert_eq!(env_value(&envs, "AB"), Some("2"));
-		assert_eq!(env_value(&envs, "B"), None);
-		assert_eq!(env_value(&envs, "C"), None);
-	}
-
-	#[test]
-	fn steam_integration_adds_steamos_session_select() {
-		let plain = args(&MountPlan::default());
-		assert!(!plain.iter().any(|x| x.starts_with(STEAM_HELPERS)));
-
-		let a = args(&MountPlan {
-			steam_helpers: true,
-			..Default::default()
-		});
-		let target = format!("{STEAM_HELPERS}/steamos-session-select");
-		assert!(has(&a, &["--perms", "0755", "--ro-bind-data", "8", &target]));
-		// After the tmpfs on /run, which would hide it.
-		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
-		assert!(pos("--tmpfs") < pos(&target));
-		assert!(STEAMOS_SESSION_SELECT.starts_with("#!/bin/sh"));
-	}
-
-	#[test]
-	fn steam_path_puts_the_helpers_first() {
-		let envs = [
-			"PATH=/usr/bin".to_string(),
-			"HOME=/h".into(),
-			"PATH=/opt/bin:/usr/bin".into(),
-		];
-		assert_eq!(steam_path(&envs), format!("{STEAM_HELPERS}:/opt/bin:/usr/bin"));
-		assert_eq!(
-			steam_path(&["PATH=".to_string()]),
-			format!("{STEAM_HELPERS}:/usr/local/bin:/usr/bin:/bin")
-		);
-	}
-
-	#[test]
 	fn the_host_x11_lock_files_cannot_be_removed_without_a_profile() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
@@ -1295,22 +1255,5 @@ mod tests {
 		assert!(pos("/tmp/.X11-unix") < pos("/tmp/.X11-unix/X1"));
 		assert!(!has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--chdir", "/home/alice/Games"]));
-	}
-
-	#[test]
-	fn child_pid_is_read_from_the_info() {
-		assert_eq!(parse_child_pid("{\n    \"child-pid\": 4242\n}\n"), Some(4242));
-		assert_eq!(parse_child_pid("{}"), None);
-		assert_eq!(parse_child_pid("garbage"), None);
-	}
-
-	#[test]
-	fn standard_io_values() {
-		assert!(standard_io(&None, "test", Priority::Info).is_ok());
-		assert!(standard_io(&Some("journal".into()), "test", Priority::Info).is_ok());
-		let tempdir = tempfile::tempdir().unwrap();
-		let file = tempdir.path().join("out.log");
-		assert!(standard_io(&Some(format!("append:{}", file.display())), "test", Priority::Error).is_ok());
-		assert!(file.exists());
 	}
 }

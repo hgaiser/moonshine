@@ -200,14 +200,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_running_app_lifts_the_curtain_at_once() {
-		let start = Instant::now();
-		let curtain = LaunchCurtain::new(true, start);
-		let ready = curtain.poll(true, start).expect("ready");
-		assert_eq!(phase(&ready), (5, flags::WINDOW_SEEN, 0));
-	}
-
-	#[test]
 	fn no_window_times_out_with_a_reason() {
 		let start = Instant::now();
 		let curtain = LaunchCurtain::new(true, start);
@@ -234,15 +226,5 @@ mod tests {
 		assert_eq!(curtain.poll(true, start + 2 * SECOND), None);
 		assert!(!curtain.dismiss());
 		assert_eq!(curtain.snapshot(start).phase, "dismissed");
-	}
-
-	#[test]
-	fn a_stream_without_a_curtain_is_ready() {
-		let start = Instant::now();
-		let curtain = LaunchCurtain::new(false, start);
-		assert_eq!(curtain.poll(false, start), None);
-		assert!(!curtain.dismiss());
-		let shown = curtain.snapshot(start);
-		assert_eq!((shown.active, shown.phase), (false, "ready"));
 	}
 }

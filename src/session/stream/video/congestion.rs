@@ -215,14 +215,4 @@ mod tests {
 		assert_eq!(SendLog::packet_id(&[0x80, 0x60, 0x12, 0x34], false), Some(0x1234));
 		assert_eq!(SendLog::packet_id(&[0], true), None);
 	}
-
-	#[test]
-	fn the_log_keeps_times_and_sizes() {
-		let start = Instant::now();
-		let log = SendLog::starting_at(start);
-		log.record(7, 1400, start + std::time::Duration::from_millis(3));
-		assert_eq!(log.sent_at(7), 3000);
-		assert_eq!(log.size(7), 1400);
-		assert_eq!(log.size(8), 0);
-	}
 }

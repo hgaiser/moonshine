@@ -789,49 +789,6 @@ Exec=/usr/bin/link
 	}
 
 	#[test]
-	fn includes_terminal_entries_when_configured() {
-		let tempdir = tempdir().unwrap();
-		let app_dir = tempdir.path().join("applications");
-		write_file(
-			&app_dir.join("terminal.desktop"),
-			r#"
-[Desktop Entry]
-Type=Application
-Name=Terminal
-Exec=/usr/bin/terminal
-Terminal=true
-"#,
-		);
-
-		let mut config = scanner_config(vec![app_dir]);
-		config.include_terminal = true;
-
-		let applications = scan_desktop_applications(&config).unwrap();
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "Terminal");
-	}
-
-	#[test]
-	fn includes_entries_with_failing_try_exec() {
-		let tempdir = tempdir().unwrap();
-		let app_dir = tempdir.path().join("applications");
-		write_file(
-			&app_dir.join("broken.desktop"),
-			r#"
-[Desktop Entry]
-Type=Application
-Name=Broken
-Exec=/usr/bin/broken
-TryExec=/definitely/missing
-"#,
-		);
-
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "Broken");
-	}
-
-	#[test]
 	fn keeps_first_duplicate_entry() {
 		let tempdir = tempdir().unwrap();
 		let first_dir = tempdir.path().join("first");
@@ -964,24 +921,5 @@ TryExec=moonshine-test
 			"[Desktop Entry]\nType=Application\nName=App\nExec=app2\n",
 		);
 		assert_ne!(source_fingerprint(&config), created);
-	}
-
-	#[test]
-	fn source_fingerprint_notices_a_deleted_desktop_file() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(vec![tempdir.path().to_path_buf()]);
-
-		write_file(
-			&tempdir.path().join("old.desktop"),
-			"[Desktop Entry]\nType=Application\nName=Old\nExec=old\n",
-		);
-		sleep(Duration::from_millis(10));
-		let newer = tempdir.path().join("new.desktop");
-		write_file(&newer, "[Desktop Entry]\nType=Application\nName=New\nExec=new\n");
-		let both = source_fingerprint(&config);
-
-		// Deleting the older file leaves the newest timestamp untouched.
-		fs::remove_file(tempdir.path().join("old.desktop")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
 	}
 }

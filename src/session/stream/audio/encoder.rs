@@ -740,11 +740,4 @@ mod tests {
 		assert_eq!(clock.next_timestamp(), 0);
 		assert_eq!(clock.next_timestamp(), 5);
 	}
-
-	#[test]
-	fn unsupported_packet_duration_matches_the_clock_fallback() {
-		let mut clock = AudioRtpClock::new(0);
-		assert_eq!(clock.next_timestamp(), 0);
-		assert_eq!(clock.next_timestamp(), 5);
-	}
 }

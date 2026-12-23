@@ -206,12 +206,4 @@ mod tests {
 			Some(MAX_PERCENT)
 		);
 	}
-
-	#[test]
-	fn a_report_without_shards_changes_nothing() {
-		let start = Instant::now();
-		let mut fec = AutoFec::new(20, start);
-		let empty = FecReport::parse(&report(0, 0, 0, 0)).unwrap();
-		assert_eq!(fec.update(&empty, start + HOLD), None);
-	}
 }

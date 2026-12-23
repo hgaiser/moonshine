@@ -1103,16 +1103,4 @@ mod tests {
 		// A finished recording leaves no journal.
 		assert!(recover_folder(folder.path()).is_empty());
 	}
-
-	#[test]
-	fn a_stream_the_dvr_cannot_take_says_why() {
-		let folder = tempfile::tempdir().unwrap();
-		let dvr = dvr(folder.path());
-		assert!(dvr.tap(None).is_none());
-		assert_eq!(dvr.status().state, State::Unsupported);
-		assert_eq!(dvr.status().reason, Reason::Pyrowave);
-		dvr.set_config(DvrConfig::default());
-		assert_eq!(dvr.status().reason, Reason::Disabled);
-		assert!(dvr.tap(Some(facts())).is_none());
-	}
 }

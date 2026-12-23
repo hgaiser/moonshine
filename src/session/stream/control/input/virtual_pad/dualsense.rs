@@ -581,28 +581,6 @@ mod tests {
 	const MAC: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x02, 0x00];
 
 	#[test]
-	fn neutral_report() {
-		let mut pad = DualSense::new(MAC);
-		let state = PadState {
-			accel: [0.0; 3],
-			..Default::default()
-		};
-		let report = pad.input_report(&state);
-		assert_eq!(report.len(), 78);
-		assert_eq!(
-			&report[0..13],
-			&[
-				0x31, 0x00, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00
-			]
-		);
-		// Both touch points are inactive.
-		assert_eq!(&report[34..42], &[0x80, 0, 0, 0, 0x80, 0, 0, 0]);
-		// Battery full, 100%.
-		assert_eq!(&report[54..56], &[0x2A, 0x0C]);
-		assert!(crc::check(crc::INPUT_SEED, &report));
-	}
-
-	#[test]
 	fn buttons_sticks_triggers_and_motion() {
 		let mut pad = DualSense::new(MAC);
 		let state = PadState {

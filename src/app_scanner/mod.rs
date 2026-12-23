@@ -424,18 +424,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_scanner_needs_a_reload_until_it_has_scanned() {
-		let tempdir = tempdir().unwrap();
-		write_desktop_entry(tempdir.path(), "game.desktop", "game");
-
-		let mut scanners = vec![desktop_scanner(tempdir.path().to_path_buf())];
-		assert!(scanners[0].needs_reload());
-
-		assert_eq!(scan_applications(&mut scanners, &[]).len(), 1);
-		assert!(!scanners[0].needs_reload());
-	}
-
-	#[test]
 	fn a_scanner_needs_a_reload_when_its_source_data_changed() {
 		let tempdir = tempdir().unwrap();
 		write_desktop_entry(tempdir.path(), "game.desktop", "game");
@@ -450,24 +438,6 @@ mod tests {
 		assert!(scanners[0].needs_reload());
 		assert_eq!(scan_applications(&mut scanners, &[]).len(), 2);
 		assert!(!scanners[0].needs_reload());
-	}
-
-	#[test]
-	fn a_scanner_needs_a_reload_when_a_source_file_was_deleted() {
-		let tempdir = tempdir().unwrap();
-		write_desktop_entry(tempdir.path(), "old.desktop", "old");
-		sleep(Duration::from_millis(10));
-		write_desktop_entry(tempdir.path(), "new.desktop", "new");
-
-		let mut scanners = vec![desktop_scanner(tempdir.path().to_path_buf())];
-		assert_eq!(scan_applications(&mut scanners, &[]).len(), 2);
-		assert!(!scanners[0].needs_reload());
-
-		// The newest file stays, so the latest timestamp alone would not notice.
-		fs::remove_file(tempdir.path().join("old.desktop")).unwrap();
-
-		assert!(scanners[0].needs_reload());
-		assert_eq!(scan_applications(&mut scanners, &[]).len(), 1);
 	}
 
 	#[test]

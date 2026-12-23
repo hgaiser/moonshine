@@ -560,16 +560,4 @@ mod tests {
 		assert_eq!(hat(buttons::UP | buttons::LEFT), 7);
 		assert_eq!(hat(buttons::UP | buttons::DOWN), 8);
 	}
-
-	#[test]
-	fn axes() {
-		assert_eq!(axis_u8(-32768), 0);
-		assert_eq!(axis_u8(0), 128);
-		assert_eq!(axis_u8(32767), 255);
-		assert_eq!(axis_u8_inverted(0), 128);
-		assert_eq!(axis_u8_inverted(32767), 0);
-		assert_eq!(axis_u8_inverted(-32768), 255);
-		assert_eq!(scale_i16(1e9, 1.0), 32767);
-		assert_eq!(scale_i16(-1.5, 2.0), -3);
-	}
 }

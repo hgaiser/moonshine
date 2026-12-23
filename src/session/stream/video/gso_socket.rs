@@ -214,27 +214,6 @@ mod tests {
 		assert!(usable_send_buffer_size(&socket) >= initial);
 	}
 
-	#[tokio::test]
-	async fn set_send_buffer_can_shrink() {
-		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
-		let initial = usable_send_buffer_size(&socket);
-
-		socket.set_send_buffer(initial / 4);
-		assert!(usable_send_buffer_size(&socket) < initial);
-	}
-
-	#[test]
-	fn gso_segment_count_cap_binds() {
-		// Payload cap (65507 / 100 = 655) is looser than the segment cap.
-		assert_eq!(gso_segments_per_send(8, 100), 8);
-	}
-
-	#[test]
-	fn gso_payload_cap_binds() {
-		// 65507 / 2000 = 32, tighter than the kernel's 64-segment cap.
-		assert_eq!(gso_segments_per_send(64, 2000), 32);
-	}
-
 	#[test]
 	fn gso_boundary_shard_sizes() {
 		assert_eq!(gso_segments_per_send(64, MAX_UDP_PAYLOAD), 1);

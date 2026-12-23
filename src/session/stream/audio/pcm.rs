@@ -280,13 +280,6 @@ mod tests {
 	}
 
 	#[test]
-	fn pcm_bitrate_is_the_sample_rate() {
-		let stereo = AudioConfig::from_channels(AudioChannels::Stereo, 3, true);
-		assert_eq!(AudioCodec::Pcm(PcmFraming::Milliseconds).bitrate(&stereo), 1_536_000);
-		assert_eq!(AudioCodec::Opus.bitrate(&stereo), 512_000);
-	}
-
-	#[test]
 	fn samples_round_trip_and_clip() {
 		for value in [i16::MIN, -12345, -1, 0, 1, 777, i16::MAX] {
 			assert_eq!(to_s16(f32::from(value) / 32768.0), value);

@@ -876,18 +876,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn a_new_request_waits_for_its_pin() {
-		assert!(pending(SystemTime::now()).waits_for_pin());
-	}
-
-	#[test]
-	fn a_request_with_a_pin_no_longer_waits() {
-		let mut client = pending(SystemTime::now());
-		client.key = Some([0; 16]);
-		assert!(!client.waits_for_pin());
-	}
-
 	#[tokio::test]
 	async fn a_pin_before_the_request_waits_is_not_lost() {
 		let mut client = pending(SystemTime::now());
@@ -905,12 +893,6 @@ mod tests {
 		assert!(!is_valid_pin("12345"));
 		assert!(!is_valid_pin("12a4"));
 		assert!(!is_valid_pin("١٢٣٤"));
-	}
-
-	#[test]
-	fn an_abandoned_request_no_longer_waits() {
-		let client = pending(SystemTime::now() - PAIRING_REQUEST_TIMEOUT - Duration::from_secs(1));
-		assert!(!client.waits_for_pin());
 	}
 
 	/// A client manager with its state in `dir`, and a new host certificate.

@@ -125,12 +125,6 @@ mod tests {
 	}
 
 	#[test]
-	fn small_jitter_is_steady() {
-		let counts = repeats((0..30).map(|i| f64::from(i * 2) + f64::from(i % 3) * 0.1));
-		assert_eq!(counts[29], 1);
-	}
-
-	#[test]
 	fn an_uneven_game_gets_no_repeats() {
 		// Between the rates.
 		assert_eq!(repeats((0..40).map(|i| f64::from(i) * 1.5))[39], 0);

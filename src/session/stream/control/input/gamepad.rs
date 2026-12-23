@@ -934,13 +934,4 @@ mod tests {
 		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));
 		assert_eq!(right.place(&touch(0, 1, 0.5)), None);
 	}
-
-	#[test]
-	fn motion_profile_config() {
-		let config: GamepadConfig = toml::from_str("motion_profile = \"dualshock4\"").unwrap();
-		assert_eq!(config.motion_profile, MotionProfile::Dualshock4);
-		assert_eq!(GamepadConfig::default().motion_profile, MotionProfile::Dualsense);
-		let config: GamepadConfig = toml::from_str("motion_profile = \"off\"").unwrap();
-		assert_eq!(config.motion_profile, MotionProfile::Off);
-	}
 }

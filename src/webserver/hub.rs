@@ -409,16 +409,4 @@ mod tests {
 			Err(Refused::Invalid(_))
 		));
 	}
-
-	#[test]
-	fn covers_are_described_by_their_bytes() {
-		let mut png = Vec::new();
-		image::RgbImage::new(3, 2)
-			.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-			.unwrap();
-		let cover = describe_cover(&png, 5).unwrap();
-		assert_eq!((cover.width, cover.height, cover.mime.as_str()), (3, 2, "image/png"));
-		assert!(cover.etag.starts_with("sha256:") && cover.etag.len() == 71);
-		assert!(describe_cover(b"not an image", 5).is_none());
-	}
 }

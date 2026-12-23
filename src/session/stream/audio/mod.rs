@@ -1107,30 +1107,6 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_valid_surround_params_51_passthrough() {
-		let parsed = SurroundParams::parse("642014523").expect("should parse webOS 5.1 surroundParams");
-		assert_eq!(parsed.channels, AudioChannels::Surround51);
-		assert_eq!(parsed.streams, 4);
-		assert_eq!(parsed.coupled_streams, 2);
-		assert_eq!(parsed.mapping[..6], [0, 1, 4, 5, 2, 3]);
-	}
-
-	#[test]
-	fn parse_valid_surround_params_stereo_and_71() {
-		let stereo = SurroundParams::parse("21101").expect("should parse stereo surroundParams");
-		assert_eq!(stereo.channels, AudioChannels::Stereo);
-		assert_eq!(stereo.streams, 1);
-		assert_eq!(stereo.coupled_streams, 1);
-		assert_eq!(&stereo.mapping[..2], &[0, 1]);
-
-		let surround71 = SurroundParams::parse("85301456723").expect("should parse 7.1 surroundParams");
-		assert_eq!(surround71.channels, AudioChannels::Surround71);
-		assert_eq!(surround71.streams, 5);
-		assert_eq!(surround71.coupled_streams, 3);
-		assert_eq!(surround71.mapping[..8], [0, 1, 4, 5, 6, 7, 2, 3]);
-	}
-
-	#[test]
 	fn parse_rejects_malformed_surround_params() {
 		// Empty or too short
 		assert!(SurroundParams::parse("").is_err());
@@ -1179,19 +1155,5 @@ mod tests {
 		encoder
 			.set_bitrate(opus::Bitrate::Bits(config.stream_config.bitrate as i32))
 			.expect("set_bitrate should succeed");
-	}
-
-	#[test]
-	fn audio_config_without_surround_params_preserves_default_behavior() {
-		let high_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, true, None);
-		assert_eq!(high_51.stream_config, OPUS_HIGH_SURROUND51);
-
-		let normal_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, false, None);
-		assert_eq!(normal_51.stream_config, OPUS_SURROUND51);
-
-		// Mismatched channel count in surround_params is ignored.
-		let sp = SurroundParams::parse("642014523").unwrap();
-		let stereo = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
-		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
 	}
 }

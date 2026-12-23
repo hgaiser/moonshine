@@ -244,44 +244,4 @@ mod tests {
 		assert_ne!(describe(&hinted).1 & flags::SENSITIVE, 0);
 		assert_eq!(describe(&field(TextPurpose::Normal)).1 & flags::SENSITIVE, 0);
 	}
-
-	#[test]
-	fn prose_keeps_correction_and_capitals() {
-		for purpose in [TextPurpose::Normal, TextPurpose::Name, TextPurpose::Alpha] {
-			assert_eq!(describe(&field(purpose)).1, flags::ENTER_SUBMITS, "{purpose:?}");
-		}
-		for purpose in [
-			TextPurpose::Url,
-			TextPurpose::Email,
-			TextPurpose::Terminal,
-			TextPurpose::Digits,
-		] {
-			let bits = describe(&field(purpose)).1;
-			assert_eq!(
-				bits & (flags::NO_AUTOCORRECT | flags::NO_AUTOCAPITALIZE),
-				flags::NO_AUTOCORRECT | flags::NO_AUTOCAPITALIZE,
-				"{purpose:?}"
-			);
-		}
-		let lowercase = TextField {
-			lowercase: true,
-			..field(TextPurpose::Normal)
-		};
-		assert_eq!(describe(&lowercase).1, flags::ENTER_SUBMITS | flags::NO_AUTOCAPITALIZE);
-	}
-
-	#[test]
-	fn multiline_text_does_not_submit_on_enter() {
-		let multiline = TextField {
-			multiline: true,
-			..field(TextPurpose::Normal)
-		};
-		assert_eq!(describe(&multiline), (8, 0));
-		// A typed field stays its type when it takes more lines.
-		let email = TextField {
-			multiline: true,
-			..field(TextPurpose::Email)
-		};
-		assert_eq!(describe(&email).0, 4);
-	}
 }

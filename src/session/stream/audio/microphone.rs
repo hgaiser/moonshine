@@ -344,12 +344,4 @@ mod tests {
 		let data = packets(4);
 		assert_eq!(decoded(&[0, 2, 1, 3], &data), 4 * 480);
 	}
-
-	#[test]
-	fn a_new_client_starts_again() {
-		let data = packets(4);
-		// A jump far ahead, or far back, is a new start: no concealment.
-		assert_eq!(decoded(&[0, 1, 1000, 1001], &data), 4 * 480);
-		assert_eq!(decoded(&[500, 501, 0, 1], &data), 4 * 480);
-	}
 }

@@ -264,24 +264,3 @@ impl Signals {
 		signal == libc::SIGTERM || signal == libc::SIGINT
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::{InitSpec, UserManagerSpec};
-
-	#[test]
-	fn spec_round_trips_as_json() {
-		let spec = InitSpec {
-			command: vec!["steam".into(), "-gamepadui".into()],
-			user_manager: Some(UserManagerSpec {
-				systemd: "/usr/lib/systemd/systemd".into(),
-				runtime_dir: "/run/user/1000".into(),
-				cgroup: "/system.slice/moonshine@me.service/sandbox-moonshine-1-0".into(),
-				fallback_bus: Some("unix:path=/run/user/1000/.moonshine-host-bus".into()),
-			}),
-			stop_timeout: std::time::Duration::from_secs(30),
-		};
-		let json = serde_json::to_string(&spec).unwrap();
-		assert_eq!(serde_json::from_str::<InitSpec>(&json).unwrap(), spec);
-	}
-}

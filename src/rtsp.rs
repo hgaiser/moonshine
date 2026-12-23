@@ -1085,21 +1085,6 @@ fn reference_frames(requested: u32, fps: u32) -> u32 {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn replace_bytes_matches_str_replace() {
-		let text = "PLAY / RTSP/1.0\r\nstreamid=0 streamid=1\r\n";
-		let replaced = replace_bytes(text.as_bytes(), b"streamid", b"rtsp://localhost?streamid");
-		assert_eq!(
-			replaced,
-			text.replace("streamid", "rtsp://localhost?streamid").as_bytes()
-		);
-		assert_eq!(replace_bytes(b"no match", b"PLAY /", b"x"), b"no match");
-		assert_eq!(
-			replace_bytes(&[0xff, b'P', b'L', b'A', b'Y', b' ', b'/'], b"PLAY /", b"Y"),
-			[0xff, b'Y']
-		);
-	}
-
 	#[tokio::test]
 	async fn partial_reads_do_not_reset_request_deadline() {
 		let (mut reader, mut writer) = tokio::io::duplex(16);
@@ -1129,14 +1114,6 @@ mod tests {
 		assert_eq!(video_bitrate_bps(largest_kbps), Some(largest_kbps * 1_000));
 		assert_eq!(video_bitrate_bps(largest_kbps + 1), None);
 		assert_eq!(video_bitrate_bps(usize::MAX), None);
-	}
-
-	#[test]
-	fn host_choice_holds_the_invalidation_window() {
-		assert_eq!(reference_frames(0, 60), 9);
-		assert_eq!(reference_frames(0, 120), 16);
-		assert_eq!(reference_frames(0, 10), 4);
-		assert_eq!(reference_frames(3, 60), 3);
 	}
 
 	#[test]

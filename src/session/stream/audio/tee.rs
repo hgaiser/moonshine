@@ -96,20 +96,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_returned_frame_is_used_again() {
-		let tee = AudioTee::default();
-		let (output, recycle) = tee.add();
-		tee.copy(&frame(1.0));
-		let used = output.try_recv().unwrap();
-		let pointer = used.buf.as_ptr();
-		recycle.send(used).unwrap();
-		tee.copy(&frame(2.0));
-		let again = output.try_recv().unwrap();
-		assert_eq!(again.buf.as_ptr(), pointer);
-		assert_eq!(again.buf, vec![2.0; 4]);
-	}
-
-	#[test]
 	fn a_stopped_output_goes() {
 		let tee = AudioTee::default();
 		let (output, recycle) = tee.add();

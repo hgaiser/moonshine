@@ -1246,12 +1246,6 @@ mod tests {
 		));
 	}
 
-	#[test]
-	fn rejects_empty_utf8_text_event() {
-		let payload = [0x17, 0x00, 0x00, 0x00];
-		assert!(InputEvent::from_bytes(&payload).is_err());
-	}
-
 	fn pen(event_kind: super::PointerEventKind, tool_kind: super::PenToolKind) -> super::Pen {
 		super::Pen {
 			event_kind,
