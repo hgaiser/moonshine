@@ -19,6 +19,7 @@ mod dualshock4;
 mod steam_controller;
 mod switch_pro;
 mod uhid;
+pub(crate) mod usb;
 mod xbox_one;
 
 /// Moonlight's button flags (`*_FLAG` in `Limelight.h`).
@@ -409,15 +410,15 @@ impl VirtualPad {
 	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
 	/// event and joystick nodes. It blocks for up to a few seconds.
 	pub fn nodes(&self) -> Vec<String> {
-		wait_for_nodes(&self.phys, self.input_nodes)
+		wait_for_nodes(|| uhid::nodes(&self.phys), self.input_nodes)
 	}
 }
 
-fn wait_for_nodes(phys: &str, input_nodes: bool) -> Vec<String> {
+fn wait_for_nodes(find: impl Fn() -> Vec<String>, input_nodes: bool) -> Vec<String> {
 	let start = Instant::now();
 	let mut last = Vec::new();
 	while start.elapsed() < NODES_TIMEOUT {
-		let nodes = uhid::nodes(phys);
+		let nodes = find();
 		// The driver adds its input devices one after the other: wait until the list holds
 		// still for a moment.
 		if !nodes.is_empty() && nodes == last && (!input_nodes || nodes.iter().any(|n| n.starts_with("/dev/input/"))) {

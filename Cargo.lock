@@ -1265,6 +1265,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds5-usbip"
+version = "0.22.0"
+dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2550,6 +2558,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "dolby_vision",
+ "ds5-usbip",
  "fec-rs",
  "ferriscope",
  "ferriscope-smithay",

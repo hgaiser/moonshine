@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "tools", "ui"]
+members = [".", "tools", "ui", "ds5-usbip"]
 resolver = "2"
 
 [workspace.package]
@@ -35,6 +35,7 @@ chacha20poly1305 = "0.10.1"
 clap = { version = "4.6.1", features = ["derive"], optional = true }
 crossbeam-channel = "0.5.15"
 dirs = "6.0.0"
+ds5-usbip = { path = "ds5-usbip" }
 fec-rs = { version = "0.1.0", features = ["parallel"] }
 reed-solomon-simd = "3.1"
 dolby_vision = { version = "3.4.0", default-features = false }

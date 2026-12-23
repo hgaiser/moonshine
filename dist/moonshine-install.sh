@@ -312,6 +312,7 @@ install_opt() {
     "modprobe uinput || true"
     "modprobe uhid || true"
     "modprobe cuse || true"
+    "modprobe vhci-hcd || true"
     "udevadm control --reload || true"
     "udevadm trigger || true"
     "if [[ -f /etc/apparmor.d/moonshine && -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser &>/dev/null; then apparmor_parser -r -W /etc/apparmor.d/moonshine || true; fi"

@@ -252,6 +252,8 @@ pub async fn run_test_sandbox(
 pub enum TestPadKind {
 	Xbox,
 	DualSense,
+	/// A wired DualSense, on vhci-hcd.
+	DualSenseUsb,
 	DualShock4,
 	SwitchPro,
 	SteamController,
@@ -261,7 +263,7 @@ pub enum TestPadKind {
 /// `moonshine-bench`. The pad is removed when this is dropped.
 #[doc(hidden)]
 pub struct TestGamepad {
-	pad: crate::session::stream::control::input::virtual_pad::VirtualPad,
+	pad: crate::session::stream::control::input::gamepad::Pad,
 	feedback: std::sync::mpsc::Receiver<String>,
 }
 
@@ -279,22 +281,33 @@ impl TestGamepad {
 
 	/// A pad of the given kind, made as a session makes it.
 	pub fn with_kind(session_name: &str, index: u8, kind: TestPadKind) -> Result<Self, String> {
-		use crate::session::stream::control::input::virtual_pad::{ProfileKind, VirtualPad};
+		use crate::session::stream::control::input::gamepad::Pad;
+		use crate::session::stream::control::input::virtual_pad::usb::UsbPad;
+		use crate::session::stream::control::input::virtual_pad::{Feedback, ProfileKind, VirtualPad};
+		use crate::usb::vhci::{self, Vhci};
 
+		let tag = device_tag(session_name);
+		let (sender, feedback) = std::sync::mpsc::channel();
+		let on_feedback = move |f: Feedback| {
+			let _ = sender.send(format!("{f:?}"));
+		};
+		let usb = kind == TestPadKind::DualSenseUsb;
 		let kind = match kind {
 			TestPadKind::Xbox => ProfileKind::XboxOne,
-			TestPadKind::DualSense => ProfileKind::DualSense,
+			TestPadKind::DualSense | TestPadKind::DualSenseUsb => ProfileKind::DualSense,
 			TestPadKind::DualShock4 => ProfileKind::DualShock4,
 			TestPadKind::SwitchPro => ProfileKind::SwitchPro,
 			TestPadKind::SteamController => ProfileKind::SteamController,
 		};
-		let tag = device_tag(session_name);
-		let phys = format!("{tag}{index}");
-		let name = format!("{}{NAME_SUFFIX}", kind.name());
-		let (sender, feedback) = std::sync::mpsc::channel();
-		let pad = VirtualPad::new(kind, &name, &phys, [0x00, 0x11, 0x22, 0x33, index, 0x00], move |f| {
-			let _ = sender.send(format!("{f:?}"));
-		})
+		let mac = [0x00, 0x11, 0x22, 0x33, index, 0x00];
+		let pad = if usb {
+			let vhci = Vhci::new(vhci::CONTROLLER);
+			UsbPad::new(vhci, &tag, mac, on_feedback).map(Pad::Usb)
+		} else {
+			let phys = format!("{tag}{index}");
+			let name = format!("{}{NAME_SUFFIX}", kind.name());
+			VirtualPad::new(kind, &name, &phys, mac, on_feedback).map(Pad::Uhid)
+		}
 		.map_err(|e| e.to_string())?;
 		Ok(Self { pad, feedback })
 	}

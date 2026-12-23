@@ -8,6 +8,7 @@
 modprobe uinput || true
 modprobe uhid || true
 modprobe cuse || true
+modprobe vhci-hcd || true
 
 # The 'moonshine' group used by the suspend-inhibit polkit rule
 # (dist/50-moonshine-inhibit-sleep.rules) is defined by the shipped sysusers.d

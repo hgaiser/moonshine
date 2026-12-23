@@ -13,6 +13,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
 - **Controllers and profiles**
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
+  - [Use a Bluetooth virtual DualSense](#use-a-bluetooth-virtual-dualsense)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
@@ -179,6 +180,25 @@ The sandbox has some effects on applications:
 - Programs that need setuid or file capabilities do not work in it, because bubblewrap sets `NO_NEW_PRIVS`. Examples are `sudo`, `pkexec`, snap applications, and the capabilities of `gamescope`. Pre and post commands run outside the sandbox, so they can use `sudo` and `pkexec`.
 - AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
+
+### Use a Bluetooth virtual DualSense
+
+#### How to
+
+Moonshine's virtual DualSense is a wired pad. If a game does not work with it, use a Bluetooth one. Set this in the configuration file, and restart Moonshine:
+
+```toml
+[stream.control.gamepad]
+dualsense = "bluetooth"
+```
+
+The wired pad needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, Moonshine makes the Bluetooth pad, and writes that in its log.
+
+#### Details
+
+`vhci-hcd` is the kernel's USB/IP driver. Moonshine emulates the USB device and attaches it on the same computer, with no network. The kernel then makes the same devices as for a real pad: a USB HID device and a USB sound card. Wine and Proton look for the sound card that has the same USB parent as the pad, so Moonshine gives its own card for the pad the USB card's place in sysfs. The game plays to Moonshine's card, not to the USB one.
+
+The USB sound card is a normal sound card of the computer. The rule `72-moonshine-isolation.rules` tells the desktop's sound server to ignore it.
 
 ### Use another Steam account in the stream
 

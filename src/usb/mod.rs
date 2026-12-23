@@ -22,7 +22,7 @@ use self::vhci::{Device, Vhci};
 use crate::session::stream::control::FeedbackCommand;
 
 pub(crate) mod message;
-mod vhci;
+pub(crate) mod vhci;
 
 /// The tunnel's path under the native API's prefix.
 pub(crate) const TUNNEL_ROUTE: &str = "usb/tunnel";
@@ -451,10 +451,10 @@ pub(crate) fn belongs_to(devpath: &str, tag: &str) -> bool {
 }
 
 /// The place of an attached device in sysfs, while it is attached.
-struct Nodes(String, String);
+pub(crate) struct Nodes(String, String);
 
 impl Nodes {
-	fn new(tag: &str, path: &Path) -> Self {
+	pub(crate) fn new(tag: &str, path: &Path) -> Self {
 		let path = path.display().to_string();
 		let path = path.strip_prefix("/sys").unwrap_or(&path).to_string();
 		let entry = (tag.to_string(), path);
@@ -475,6 +475,21 @@ impl Drop for Nodes {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn nodes_belong_to_the_session_while_registered() {
+		let device = "/devices/platform/vhci_hcd.0/usb903/903-1";
+		let node = format!("{device}/903-1:1.3/0003:054C:0CE6.0001/hidraw/hidraw0");
+		let nodes = Nodes::new("moonshine/nodes-test/", Path::new(&format!("/sys{device}")));
+		assert!(belongs_to(&node, "moonshine/nodes-test/"));
+		assert!(!belongs_to(&node, "moonshine/other/"));
+		assert!(!belongs_to(
+			&format!("{device}0/hidraw/hidraw1"),
+			"moonshine/nodes-test/"
+		));
+		drop(nodes);
+		assert!(!belongs_to(&node, "moonshine/nodes-test/"));
+	}
 
 	fn attach(id: u32) -> Vec<u8> {
 		let mut body = vec![1, 0, 0, 0];
