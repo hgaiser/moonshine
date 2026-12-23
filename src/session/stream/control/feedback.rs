@@ -1,3 +1,5 @@
+use tokio_enet::PacketMode;
+
 use crate::session::stream::control::ControlMessageType;
 
 #[derive(Debug)]
@@ -15,6 +17,26 @@ pub(crate) enum FeedbackCommand {
 }
 
 impl FeedbackCommand {
+	/// Whether this is sound for a pad, which is worthless when it comes late.
+	pub fn is_sound(&self) -> bool {
+		use crate::session::stream::control::input::pad_sound::{HAPTICS_MESSAGE, SPEAKER_MESSAGE};
+		matches!(
+			self,
+			Self::Extension {
+				kind: HAPTICS_MESSAGE | SPEAKER_MESSAGE,
+				..
+			}
+		)
+	}
+
+	/// How the message goes to the client.
+	pub fn mode(&self) -> PacketMode {
+		match self.is_sound() {
+			true => PacketMode::Unsequenced,
+			false => PacketMode::ReliableSequenced,
+		}
+	}
+
 	pub fn as_packet(&self) -> Vec<u8> {
 		match self {
 			FeedbackCommand::Rumble(command) => command.as_packet().to_vec(),

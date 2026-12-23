@@ -22,6 +22,7 @@ use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::control::guests::{GuestLink, GuestLinks};
+use crate::session::stream::control::input::pad_sound::PadSoundConfig;
 use crate::session::stream::control::{InputHandler, KeepAlive};
 use crate::session::stream::video::ClientRole;
 use crate::session::stream::video::StatsSender;
@@ -220,6 +221,7 @@ impl InitializedSession {
 			..CompositorContext::from(&context)
 		};
 		let (compositor, handles) = Compositor::new(compositor_config, compositor_context, gpu.clone(), stop.clone());
+		let pad_microphone = audio_config.microphone;
 		let mut audio = AudioStream::new(
 			audio_config,
 			address.clone(),
@@ -246,6 +248,10 @@ impl InitializedSession {
 		// The virtual pad the client picked for its pads, at launch.
 		let mut control_config = control_config;
 		control_config.gamepad.profile_override = context.extensions.gamepad;
+		control_config.gamepad.sound = Some(PadSoundConfig {
+			socket: audio.pipewire_socket_path.clone(),
+			microphone: pad_microphone,
+		});
 		let control_stream = ControlStream::new(
 			control_config,
 			address,

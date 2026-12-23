@@ -1,4 +1,9 @@
 //! A DualSense (PS5) pad over Bluetooth.
+//!
+//! Such a pad gets its sound in output reports 0x32 to 0x39: a sequence byte, then packets, each
+//! with a type (its top bit set), a length and its data, then the CRC. The host reads the packets
+//! with the output state, with the actuators' samples (3 kHz, 8-bit, stereo) and with the
+//! speaker's Opus packet, which lasts as long as 32 of those samples.
 
 use std::time::{Duration, Instant};
 
@@ -6,11 +11,25 @@ use super::{
 	BatteryState, Feedback, GRAVITY, Identity, PadState, Profile, Reaction, TouchPoint, axis_u8, axis_u8_inverted,
 	buttons, crc, scale_i16, uhid,
 };
+use crate::session::stream::control::input::pad_sound::{Frame, Stream};
 
 const INPUT_REPORT: u8 = 0x31;
 const INPUT_REPORT_SIZE: usize = 78;
 const USB_OUTPUT_REPORT: u8 = 0x02;
 const BT_OUTPUT_REPORT: u8 = 0x31;
+
+/// The packets of an audio report.
+const STATE_PACKET: u8 = 0x90;
+const HAPTICS_PACKET: u8 = 0x92;
+const SPEAKER_PACKET: u8 = 0x93;
+const HEADSET_PACKET: u8 = 0x96;
+
+/// How many times the actuators' samples fit in 48 kHz.
+const HAPTICS_STEP: i32 = 16;
+
+/// The frames in a speaker packet, and in the time it lasts, at 48 kHz.
+const SPEAKER_FRAMES: usize = 480;
+const SPEAKER_TIME: usize = 512;
 
 const CALIBRATION_REPORT: u8 = 0x05;
 const PAIRING_REPORT: u8 = 0x09;
@@ -23,6 +42,10 @@ const COMMON_OUTPUT_SIZE: usize = 47;
 const FLAG0_RUMBLE: u8 = 0x01;
 const FLAG0_RIGHT_TRIGGER: u8 = 0x04;
 const FLAG0_LEFT_TRIGGER: u8 = 0x08;
+/// The volumes and the sound's route in the first flags; the microphone's light and mute in the
+/// second.
+const FLAG0_SOUND: u8 = 0xF0;
+const FLAG1_MICROPHONE: u8 = 0x03;
 const FLAG1_LIGHTBAR: u8 = 0x04;
 const FLAG2_COMPATIBLE_VIBRATION: u8 = 0x04;
 
@@ -218,9 +241,154 @@ pub(super) struct DualSense {
 	/// Programs repeat them in every output report.
 	last_left_effect: Option<(u8, [u8; 10])>,
 	last_right_effect: Option<(u8, [u8; 10])>,
+	/// The last sound settings sent to the client.
+	last_sound: Option<[u8; 8]>,
+	/// The actuators' last sample, from which the next one goes on.
+	last_haptics: Frame,
+	speaker: Option<opus::Decoder>,
 }
 
 impl DualSense {
+	/// Handle the part of an output report that USB and Bluetooth share.
+	fn output_state(&mut self, common: &[u8], reaction: &mut Reaction) {
+		let (flag0, flag1, flag2) = (common[0], common[1], common[38]);
+
+		if flag0 & FLAG0_RUMBLE != 0 || flag2 & FLAG2_COMPATIBLE_VIBRATION != 0 {
+			reaction.feedback.push(Feedback::Rumble {
+				low_frequency: u16::from(common[3]) * 257,
+				high_frequency: u16::from(common[2]) * 257,
+			});
+		} else if flag0 == 0 && flag1 == 0 && flag2 == 0 {
+			// A report with no flags stops the motors.
+			reaction.feedback.push(Feedback::Rumble {
+				low_frequency: 0,
+				high_frequency: 0,
+			});
+		}
+
+		let right = (common[10], common[11..21].try_into().unwrap_or_default());
+		let left = (common[21], common[22..32].try_into().unwrap_or_default());
+		let right_changed = flag0 & FLAG0_RIGHT_TRIGGER != 0 && self.last_right_effect != Some(right);
+		let left_changed = flag0 & FLAG0_LEFT_TRIGGER != 0 && self.last_left_effect != Some(left);
+		if right_changed || left_changed {
+			if flag0 & FLAG0_RIGHT_TRIGGER != 0 {
+				self.last_right_effect = Some(right);
+			}
+			if flag0 & FLAG0_LEFT_TRIGGER != 0 {
+				self.last_left_effect = Some(left);
+			}
+			reaction.feedback.push(Feedback::TriggerEffect {
+				flags: flag0 & (FLAG0_LEFT_TRIGGER | FLAG0_RIGHT_TRIGGER),
+				type_left: left.0,
+				type_right: right.0,
+				left: left.1,
+				right: right.1,
+			});
+		}
+
+		if flag1 & FLAG1_LIGHTBAR != 0 {
+			reaction.feedback.push(Feedback::Led {
+				red: common[44],
+				green: common[45],
+				blue: common[46],
+			});
+		}
+
+		let sound = [
+			flag0 & FLAG0_SOUND,
+			flag1 & FLAG1_MICROPHONE,
+			common[4],
+			common[5],
+			common[6],
+			common[7],
+			common[8],
+			common[9],
+		];
+		if sound[..2] != [0, 0] && self.last_sound != Some(sound) {
+			self.last_sound = Some(sound);
+			reaction.feedback.push(Feedback::SoundControl(sound));
+		}
+	}
+
+	/// Handle the packets of an audio report.
+	fn audio_report(&mut self, report: &[u8], reaction: &mut Reaction) {
+		let mut rest = report.get(2..report.len().saturating_sub(4)).unwrap_or_default();
+		while let [kind @ 0x80..=0xFF, length, after @ ..] = rest {
+			let Some((data, next)) = after.split_at_checked(usize::from(*length)) else {
+				return;
+			};
+			match *kind {
+				STATE_PACKET => {
+					if let Some(common) = data.get(..COMMON_OUTPUT_SIZE) {
+						self.output_state(common, reaction);
+					}
+				},
+				HAPTICS_PACKET => reaction.feedback.push(Feedback::Sound {
+					stream: Stream::Haptics,
+					frames: self.haptics(data),
+				}),
+				SPEAKER_PACKET | HEADSET_PACKET => {
+					if let Some(frames) = self.speaker(data) {
+						reaction.feedback.push(Feedback::Sound {
+							stream: Stream::Speaker,
+							frames,
+						});
+					}
+				},
+				_ => {},
+			}
+			rest = next;
+		}
+	}
+
+	/// The actuators' samples at 48 kHz.
+	fn haptics(&mut self, data: &[u8]) -> Vec<Frame> {
+		let mut frames = Vec::with_capacity(data.len() / 2 * HAPTICS_STEP as usize);
+		for sample in data.as_chunks::<2>().0 {
+			let next = sample.map(|value| i16::from(value as i8) * 256);
+			let last = std::mem::replace(&mut self.last_haptics, next);
+			frames.extend((1..=HAPTICS_STEP).map(|step| {
+				[0, 1].map(|side| {
+					let (from, to) = (i32::from(last[side]), i32::from(next[side]));
+					(from + (to - from) * step / HAPTICS_STEP) as i16
+				})
+			}));
+		}
+		frames
+	}
+
+	/// The speaker's sound at 48 kHz, stretched over the time of its report.
+	fn speaker(&mut self, packet: &[u8]) -> Option<Vec<Frame>> {
+		if self.speaker.is_none() {
+			self.speaker = opus::Decoder::new(48_000, opus::Channels::Stereo)
+				.map_err(|e| tracing::warn!("Failed to create a decoder for a pad's speaker: {e}"))
+				.ok();
+		}
+		let mut decoded = [[0i16; 2]; SPEAKER_FRAMES];
+		let count = self
+			.speaker
+			.as_mut()?
+			.decode(packet, decoded.as_flattened_mut(), false)
+			.map_err(|e| tracing::debug!("A pad's speaker packet does not decode: {e}"))
+			.ok()?;
+		if count != SPEAKER_FRAMES {
+			return None;
+		}
+		Some(
+			(0..SPEAKER_TIME)
+				.map(|index| {
+					let at = index * SPEAKER_FRAMES;
+					let (whole, part) = (at / SPEAKER_TIME, (at % SPEAKER_TIME) as i32);
+					let next = decoded[(whole + 1).min(SPEAKER_FRAMES - 1)];
+					[0, 1].map(|side| {
+						let from = i32::from(decoded[whole][side]);
+						(from + (i32::from(next[side]) - from) * part / SPEAKER_TIME as i32) as i16
+					})
+				})
+				.collect(),
+		)
+	}
+
 	pub fn new(mac: [u8; 6]) -> Self {
 		Self {
 			mac,
@@ -228,6 +396,9 @@ impl DualSense {
 			start: Instant::now(),
 			last_left_effect: None,
 			last_right_effect: None,
+			last_sound: None,
+			last_haptics: [0, 0],
+			speaker: None,
 		}
 	}
 }
@@ -387,55 +558,14 @@ impl Profile for DualSense {
 					3
 				}
 			},
+			Some(0x32..=0x39) => return self.audio_report(report, reaction),
 			_ => {
 				tracing::trace!("Unhandled DualSense output report: {report:02x?}");
 				return;
 			},
 		};
-		let Some(common) = report.get(offset..offset + COMMON_OUTPUT_SIZE) else {
-			return;
-		};
-		let (flag0, flag1, flag2) = (common[0], common[1], common[38]);
-
-		if flag0 & FLAG0_RUMBLE != 0 || flag2 & FLAG2_COMPATIBLE_VIBRATION != 0 {
-			reaction.feedback.push(Feedback::Rumble {
-				low_frequency: u16::from(common[3]) * 257,
-				high_frequency: u16::from(common[2]) * 257,
-			});
-		} else if flag0 == 0 && flag1 == 0 && flag2 == 0 {
-			// A report with no flags stops the motors.
-			reaction.feedback.push(Feedback::Rumble {
-				low_frequency: 0,
-				high_frequency: 0,
-			});
-		}
-
-		let right = (common[10], common[11..21].try_into().unwrap_or_default());
-		let left = (common[21], common[22..32].try_into().unwrap_or_default());
-		let right_changed = flag0 & FLAG0_RIGHT_TRIGGER != 0 && self.last_right_effect != Some(right);
-		let left_changed = flag0 & FLAG0_LEFT_TRIGGER != 0 && self.last_left_effect != Some(left);
-		if right_changed || left_changed {
-			if flag0 & FLAG0_RIGHT_TRIGGER != 0 {
-				self.last_right_effect = Some(right);
-			}
-			if flag0 & FLAG0_LEFT_TRIGGER != 0 {
-				self.last_left_effect = Some(left);
-			}
-			reaction.feedback.push(Feedback::TriggerEffect {
-				flags: flag0 & (FLAG0_LEFT_TRIGGER | FLAG0_RIGHT_TRIGGER),
-				type_left: left.0,
-				type_right: right.0,
-				left: left.1,
-				right: right.1,
-			});
-		}
-
-		if flag1 & FLAG1_LIGHTBAR != 0 {
-			reaction.feedback.push(Feedback::Led {
-				red: common[44],
-				green: common[45],
-				blue: common[46],
-			});
+		if let Some(common) = report.get(offset..offset + COMMON_OUTPUT_SIZE) {
+			self.output_state(common, reaction);
 		}
 	}
 
@@ -612,5 +742,58 @@ mod tests {
 		let mut reaction = Reaction::default();
 		pad.output_report(&report, &PadState::default(), &mut reaction);
 		assert!(reaction.feedback.is_empty());
+	}
+
+	#[test]
+	fn audio_report() {
+		let mut encoder = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+		let mut tone = [[0i16; 2]; SPEAKER_FRAMES];
+		for (index, frame) in tone.iter_mut().enumerate() {
+			*frame = [((index as f32 * 0.1).sin() * 8000.0) as i16, 0];
+		}
+		let mut opus = [0u8; 200];
+		encoder.set_vbr(false).unwrap();
+		encoder.set_bitrate(opus::Bitrate::Bits(160_000)).unwrap();
+		let length = encoder.encode(tone.as_flattened(), &mut opus).unwrap();
+		assert_eq!(length, 200);
+
+		let mut report = vec![0x36, 0x10, 0x91, 7, 0xFE, 0, 0, 0, 0, 0, 0, STATE_PACKET, 63];
+		let mut state = [0u8; 63];
+		(state[0], state[5]) = (0x20, 100);
+		report.extend(state);
+		report.extend([HAPTICS_PACKET, 64]);
+		report.extend([[64u8, 0x80]; 32].as_flattened());
+		report.extend([SPEAKER_PACKET, 200]);
+		report.extend(opus);
+		report.resize(398, 0);
+
+		let mut reaction = Reaction::default();
+		DualSense::new(MAC).output_report(&report, &PadState::default(), &mut reaction);
+		let [
+			Feedback::SoundControl([0x20, 0, 0, 100, 0, 0, 0, 0]),
+			Feedback::Sound {
+				stream: Stream::Haptics,
+				frames: haptics,
+			},
+			Feedback::Sound {
+				stream: Stream::Speaker,
+				frames: speaker,
+			},
+		] = &reaction.feedback[..]
+		else {
+			panic!("{:?}", reaction.feedback);
+		};
+		assert_eq!((haptics.len(), speaker.len()), (SPEAKER_TIME, SPEAKER_TIME));
+		assert_eq!((haptics[0], haptics[511]), ([1024, -2048], [16384, -32768]));
+		assert!(speaker.iter().any(|frame| frame[0] > 4000));
+
+		// A length past the end.
+		let mut reaction = Reaction::default();
+		DualSense::new(MAC).output_report(
+			&[0x36, 0, 0x92, 64, 1, 2, 3, 4, 5, 6],
+			&PadState::default(),
+			&mut reaction,
+		);
+		assert_eq!(reaction, Reaction::default());
 	}
 }

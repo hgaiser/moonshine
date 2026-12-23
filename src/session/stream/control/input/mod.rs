@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use self::gamepad::ControllerIdentity;
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
+use self::pad_sound::{PadSoundConfig, PadSoundMessage};
 use self::pointer::{Claim, PointerShare};
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PenToolKind, PointerEventKind, Touch};
@@ -31,6 +32,7 @@ use crate::session::stream::control::FeedbackCommand;
 pub(crate) mod gamepad;
 mod keyboard;
 mod mouse;
+pub(crate) mod pad_sound;
 pub(crate) mod pointer;
 mod remap;
 mod touch;
@@ -83,6 +85,7 @@ enum InputEvent {
 	GamepadEnableHaptics,
 	Utf8Text(String),
 	ControllerIdentity(ControllerIdentity),
+	PadSound(PadSoundMessage),
 }
 
 impl InputEvent {
@@ -328,6 +331,11 @@ impl InputHandler {
 			stop,
 			GamepadConfig {
 				profile_override: gamepad,
+				// The microphone in the session is the owner's.
+				sound: (self.gamepad_config.sound.clone()).map(|sound| PadSoundConfig {
+					microphone: false,
+					..sound
+				}),
 				..self.gamepad_config.clone()
 			},
 			self.device_tag.clone(),
@@ -611,6 +619,16 @@ impl InputHandler {
 	/// The compositor that input goes to.
 	pub fn compositor(&self) -> &CompositorInput {
 		&self.compositor
+	}
+
+	/// Handle a client's message about the sound of its pads.
+	pub async fn handle_pad_sound(&self, kind: u16, body: &[u8], feedback: mpsc::Sender<FeedbackCommand>) {
+		match PadSoundMessage::parse(kind, body) {
+			Some(message) => {
+				let _ = self.handle_input(InputEvent::PadSound(message), feedback).await;
+			},
+			None => tracing::debug!("Dropping a malformed message about a pad's sound ({kind:#06x})."),
+		}
 	}
 
 	pub async fn handle_raw_input(&self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
@@ -900,6 +918,9 @@ async fn run_gamepad_handler(
 							gamepads[idx] = None;
 						}
 					}
+					if let Some(slot) = gamepads[idx].as_mut() {
+						slot.gamepad.set_capabilities(&gamepad);
+					}
 					gamepads[idx].is_none()
 				};
 
@@ -917,6 +938,11 @@ async fn run_gamepad_handler(
 					if let Ok(new_slot) = new_slot {
 						gamepads.lock().await[idx] = Some(new_slot);
 					}
+				}
+			},
+			InputEvent::PadSound(message) => {
+				if let Some(slot) = gamepads.lock().await[usize::from(message.pad())].as_ref() {
+					slot.gamepad.sound_message(&message);
 				}
 			},
 			InputEvent::GamepadTouch(gamepad_touch) => {

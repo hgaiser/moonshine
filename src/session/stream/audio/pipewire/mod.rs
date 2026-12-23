@@ -8,6 +8,7 @@
 
 mod client;
 pub(crate) mod daemon;
+pub(crate) mod pad_card;
 mod ring;
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use async_shutdown::ShutdownManager;
 
 use self::client::{ClientThread, Output};
 use self::daemon::Layout;
+pub(crate) use self::ring::SampleRing;
 use super::AudioChannels;
 use super::AudioFrame;
 use super::microphone::Microphone;

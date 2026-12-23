@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 /// Interleaved samples, of one layout.
-pub(super) struct SampleRing {
+pub(crate) struct SampleRing {
 	samples: VecDeque<f32>,
 	channels: usize,
 	/// The frames the ring waits for, after it ran empty, before it gives samples again.

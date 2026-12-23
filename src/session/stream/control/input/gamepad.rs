@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 use tokio::sync::mpsc;
 
+use super::pad_sound::{self, PadSound, PadSoundConfig, PadSoundMessage};
 use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
+use crate::session::stream::audio::pipewire::pad_card::PadCard;
 use crate::session::stream::control::{
 	FeedbackCommand,
 	feedback::{EnableMotionEventCommand, RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
@@ -84,6 +88,10 @@ pub struct GamepadConfig {
 	/// the one each pad's kind gets.
 	#[serde(skip)]
 	pub(crate) profile_override: Option<super::virtual_pad::ProfileKind>,
+
+	/// The sound cards of the pads, in a session.
+	#[serde(skip)]
+	pub(crate) sound: Option<PadSoundConfig>,
 }
 
 impl GamepadConfig {
@@ -493,6 +501,11 @@ pub(crate) struct Gamepad {
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
 	touch_layout: TouchLayout,
+	/// The pad's number among the session's pads.
+	number: u8,
+	/// A DualSense's sound, and its card, once the client has a pad that plays it.
+	sound: Option<(Arc<PadSound>, PadSoundConfig)>,
+	card: Option<PadCard>,
 }
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
@@ -560,9 +573,22 @@ impl Gamepad {
 		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
 		let steam_haptic = info.has_capability(GamepadCapability::SteamHaptic);
 		let steam_settings = info.has_capability(GamepadCapability::SteamSettings);
+		let sound = (config.sound.clone())
+			.filter(|_| kind == ProfileKind::DualSense)
+			.map(|config| {
+				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
+				(Arc::new(sound), config)
+			});
 		let on_feedback = {
 			let feedback_tx = feedback_tx.clone();
+			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
 			move |feedback| {
+				let feedback = match (feedback, &sound) {
+					(Feedback::Sound { stream, frames }, Some(sound)) => return sound.play(stream, &frames),
+					(Feedback::SoundControl(fields), Some(sound)) => return sound.control(fields),
+					(Feedback::Sound { .. } | Feedback::SoundControl(_), None) => return,
+					(feedback, _) => feedback,
+				};
 				let wanted = match feedback {
 					// Only clients that say their pad has trigger motors expect trigger rumble.
 					Feedback::TriggerRumble { .. } => trigger_rumble,
@@ -605,11 +631,15 @@ impl Gamepad {
 		// The device task recognizes the pad's nodes by their HID `phys`; tell it the nodes too,
 		// in case it cannot read that.
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
-		let gamepad = Self {
+		let mut gamepad = Self {
 			pad,
+			number,
 			next_touch_id: 0,
 			touch_layout,
+			sound,
+			card: None,
 		};
+		gamepad.set_capabilities(info);
 		let nodes = gamepad.pad.nodes_waiter();
 		let device_tag = device_tag.to_string();
 		std::thread::spawn(move || {
@@ -619,6 +649,21 @@ impl Gamepad {
 		});
 
 		Ok(gamepad)
+	}
+
+	/// The client announced the pad, or announced it again because its sound came or went. A card
+	/// stays as long as the pad, as games do not expect it to go.
+	pub fn set_capabilities(&mut self, info: &GamepadInfo) {
+		let Some((sound, config)) = &self.sound else {
+			return;
+		};
+		let haptics = info.capabilities & pad_sound::HAPTICS_CAPABILITY != 0;
+		sound.set_haptics(haptics);
+		if haptics && self.card.is_none() {
+			self.card = PadCard::new(&config.socket, self.number, sound.clone())
+				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
+				.ok();
+		}
 	}
 
 	/// Apply button flags to the gamepad.
@@ -688,6 +733,16 @@ impl Gamepad {
 		});
 	}
 
+	/// What the client says about the pad's sound.
+	pub fn sound_message(&self, message: &PadSoundMessage) {
+		if let Some((sound, _)) = &self.sound {
+			match message {
+				PadSoundMessage::Status { flags, .. } => sound.set_status(*flags),
+				PadSoundMessage::Microphone { samples, .. } => sound.record(samples),
+			}
+		}
+	}
+
 	pub fn set_battery(&self, gamepad_battery: &GamepadBattery) {
 		let battery_state = match gamepad_battery.battery_state {
 			BatteryState::Discharging => virtual_pad::BatteryState::Discharging,
@@ -741,6 +796,7 @@ fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
 			left,
 			right,
 		}),
+		Feedback::Sound { .. } | Feedback::SoundControl(_) => unreachable!("a pad's sound has its own way"),
 		// Controller u16, length u8, the report padded to 12 bytes.
 		Feedback::SteamHaptic(report) => {
 			let mut body = Vec::with_capacity(15);

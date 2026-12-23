@@ -14,6 +14,7 @@ use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
 pub use guests::{GuestJoin, GuestPermission};
 
 use self::input::gamepad::GamepadConfig;
+use self::input::pad_sound;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
@@ -590,6 +591,8 @@ enum GuestEvent {
 	Started,
 	/// The guest's input events, for its input handler.
 	Input(Vec<Vec<u8>>),
+	/// A message about the sound of its pads: the type and the body.
+	PadSound(u16, Vec<u8>),
 	Other,
 }
 
@@ -639,6 +642,10 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			return GuestEvent::Started;
 		},
 		ControlMessage::InputData(event) => return GuestEvent::Input(vec![event.to_vec()]),
+		ControlMessage::Extension {
+			kind: kind @ (pad_sound::MICROPHONE_MESSAGE | pad_sound::AUDIO_CONTROL_MESSAGE),
+			body,
+		} => return GuestEvent::PadSound(kind, body.to_vec()),
 		ControlMessage::Extension {
 			kind: repeat_input::INPUT_REPEAT_MESSAGE,
 			body,
@@ -821,6 +828,9 @@ async fn run_control_loop(
 	let owner_away = Duration::from_secs(owner_away);
 	// When a guest was connected last.
 	let mut guest_seen: Option<Instant> = None;
+
+	// When a pad's sound was sent last.
+	let mut pad_sound_at: Option<Instant> = None;
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
 	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
@@ -1048,14 +1058,18 @@ async fn run_control_loop(
 				});
 			}
 			while let Ok(command) = guest.feedback_rx.try_recv() {
+				if command.is_sound() {
+					pad_sound_at = Some(Instant::now());
+				}
 				let key = guest.link.keys_rx.borrow().clone();
-				send_to_peer(
+				send_to_peer_as(
 					&mut host,
 					*peer_id,
 					&key,
 					guest.sequence_number,
 					&command.as_packet(),
 					"guest feedback",
+					command.mode(),
 				);
 				guest.sequence_number += 1;
 			}
@@ -1063,13 +1077,17 @@ async fn run_control_loop(
 
 		// Send the feedback messages that are waiting. Without a client they are dropped.
 		while let Ok(command) = feedback_rx.try_recv() {
+			if command.is_sound() {
+				pad_sound_at = Some(Instant::now());
+			}
 			let Some(peer_id) = connected_peer else {
 				continue;
 			};
 			tracing::trace!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let key = context.keys_rx.borrow().clone();
-			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
+			let mode = command.mode();
+			send_to_peer_as(&mut host, peer_id, &key, sequence_number, &payload, "feedback", mode);
 			sequence_number += 1;
 		}
 
@@ -1082,8 +1100,11 @@ async fn run_control_loop(
 		let wait = confirm_at.map_or(Duration::MAX, |at| {
 			at.saturating_duration_since(std::time::Instant::now())
 		});
+		// A pad's sound comes every 5 ms, and must not wait here.
+		let sound = pad_sound_at.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+		let idle = Duration::from_millis(if sound { 2 } else { 10 });
 		match host
-			.service(wait.min(Duration::from_millis(10)))
+			.service(wait.min(idle))
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
@@ -1195,6 +1216,9 @@ async fn run_control_loop(
 								.handle_raw_input(&event, guest.feedback_tx.clone())
 								.await;
 						}
+					} else if let GuestEvent::PadSound(kind, body) = event {
+						let feedback_tx = guest.feedback_tx.clone();
+						guest.link.input.handle_pad_sound(kind, &body, feedback_tx).await;
 					} else if event == GuestEvent::Started && context.hdr {
 						// The guest's stream has the session's HDR mode, and the metadata its
 						// encoder found.
@@ -1274,6 +1298,12 @@ async fn run_control_loop(
 					},
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
+					},
+					ControlMessage::Extension {
+						kind: kind @ (pad_sound::MICROPHONE_MESSAGE | pad_sound::AUDIO_CONTROL_MESSAGE),
+						body,
+					} => {
+						input_handler.handle_pad_sound(kind, body, feedback_tx.clone()).await;
 					},
 					// A message of a connection the client left would count for the one it has now.
 					ControlMessage::Extension {

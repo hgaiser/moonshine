@@ -11,6 +11,8 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::pad_sound;
+
 mod crc;
 mod dualsense;
 mod dualshock4;
@@ -230,6 +232,14 @@ pub(crate) enum Feedback {
 		command: u8,
 		triples: Vec<[u8; 3]>,
 	},
+	/// Sound for a DualSense's actuators or speaker, at 48 kHz.
+	Sound {
+		stream: pad_sound::Stream,
+		frames: Vec<pad_sound::Frame>,
+	},
+	/// A DualSense's volumes, sound route and microphone light, as its output report has them (see
+	/// [`pad_sound::PadSound::control`]).
+	SoundControl([u8; 8]),
 	/// A DualSense adaptive trigger effect, as the DualSense report has it.
 	TriggerEffect {
 		flags: u8,

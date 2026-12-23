@@ -21,6 +21,7 @@ use crate::session::stream::control::clipboard::CLIPBOARD_MESSAGE;
 use crate::session::stream::control::cursor::{CURSOR_POSITION_MESSAGE, CURSOR_REQUEST_MESSAGE, CURSOR_SHAPE_VERSION};
 use crate::session::stream::control::display_caps::DISPLAY_CAPS_MESSAGE;
 use crate::session::stream::control::extension::RECONFIGURE_MESSAGE;
+use crate::session::stream::control::input::pad_sound;
 use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
@@ -312,6 +313,9 @@ const CONTROL_IDS: &[u16] = &[
 	CLOCK_SYNC_MESSAGE,
 	FEC_REPORT_MESSAGE,
 	DISPLAY_CAPS_MESSAGE,
+	pad_sound::SPEAKER_MESSAGE,
+	pad_sound::MICROPHONE_MESSAGE,
+	pad_sound::AUDIO_CONTROL_MESSAGE,
 ];
 
 /// The control message types the host accepts for a session launched with `launch`.
@@ -565,7 +569,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), &ADAPTIVE),
-			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5538\n"
+			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5533,0x5534,0x5535,0x5538\n"
 		);
 		assert!(!describe_lines(&LaunchExtensions::default(), &super::HostOffers::default()).contains("0x5538"));
 	}
@@ -577,7 +581,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch, &ADAPTIVE),
-			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5538,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5533,0x5534,0x5535,0x5538,0x553C\n"
 		);
 	}
 
