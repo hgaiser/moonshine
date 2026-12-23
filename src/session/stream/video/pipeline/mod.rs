@@ -5,6 +5,7 @@
 
 mod content_rate;
 mod dmabuf;
+mod encode_loop;
 mod encoder;
 mod fence;
 mod hdr_dynamic;
@@ -12,35 +13,28 @@ mod hdr_sei;
 mod light;
 mod slow_game;
 
-use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use ash::vk;
 use async_shutdown::ShutdownManager;
-use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::frame_hub::FrameHub;
 use crate::extensions::HdrFormat;
 use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
+use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
-
-use slow_game::SlowGame;
 
 use crate::session::stream::control::capture_timing;
 use crate::session::stream::video::gf16;
 use crate::session::stream::video::host_timing::Encoded;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
 use crate::session::stream::video::pyrowave_records;
-use crate::session::stream::video::rate::{
-	self, Outcome, RateRequest, RateResult, Reason, Shape, Status, StreamChange,
-};
-use crate::session::stream::video::rate_control::ClientBitrate;
+use crate::session::stream::video::rate::{Shape, StreamChange};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
 	EncodedFrame, FrameStats, RateControlMode, ReferenceRequest, StatsSender, StreamInfo, VideoChromaSampling,
@@ -48,15 +42,15 @@ use crate::session::stream::video::{
 };
 
 pub(crate) use dmabuf::KcmpProbe;
-use dmabuf::{DmaBufImporter, DmaBufPlane};
+use encode_loop::{EncodeLoop, EncodedFrames, Requests};
 use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
 use hdr_dynamic::{DynamicHdr, DynamicMetadata};
-use light::{Light, LightMeter, LightSource};
+use light::Light;
 
 use pixelforge::pyrowave::PyroWaveChroma;
 use pixelforge::{
-	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, Encoder, EncoderTuningMode, Frame, PixelForgeError,
-	RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
+	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, Encoder, EncoderTuningMode, PixelForgeError, RateControl,
+	RgbFormat, RgbSource, Source, StreamColor, VideoContext,
 };
 
 /// Maximum number of frames in flight (submitted to the encoder but not yet
@@ -171,21 +165,6 @@ fn is_hdr(encoder: &StreamEncoder) -> bool {
 /// writes HDR10. A PyroWave frame header has no place for it, and HLG carries none.
 fn injects_hdr(encoder: &StreamEncoder) -> bool {
 	matches!(encoder, StreamEncoder::Video(_)) && matches!(encoder.color(), StreamColor::Hdr10 { .. })
-}
-
-/// Whether an invalidation request for the lost display orders `first..=last`
-/// repeats the last one answered, `answered = (its first lost display order,
-/// the display order of the frame answering it)`. The client reports every frame
-/// it drops until that answer reaches it; a request that reaches the answering
-/// frame means the answer was lost too.
-/// The encoder's display order of the client's frame index `frame`, for a stream whose frame
-/// index 1 has display order `base`.
-fn display_order(base: u64, frame: u32) -> u64 {
-	base.wrapping_add(u64::from(frame.max(1)) - 1)
-}
-
-fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
-	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
 }
 
 pub(crate) struct VideoPipeline {}
@@ -854,132 +833,74 @@ impl VideoPipelineInner {
 		let _stopped = StreamStoppedOnDrop(stats_tx.clone());
 
 		// Start the capture and encoding loop.
-		if let Err(e) = self.run_encoding_loop(
-			runtime,
-			frames,
-			context,
-			encoder,
-			packet_tx,
-			idr_tx,
-			idr_frame_request_rx,
-			invalidate_request_rx,
-			reset_request_rx,
-			stop_session_manager,
-			hdr_metadata_tx,
-			stats_tx,
-			sink,
-			rate_rx,
-		) {
+		let requests = Requests {
+			key_frames: idr_frame_request_rx,
+			references: invalidate_request_rx,
+			resets: reset_request_rx,
+			changes: rate_rx,
+		};
+		let (consumer, encoded) = self.spawn_consumer(&runtime, packet_tx, idr_tx, stats_tx, sink);
+		let result = EncodeLoop::new(&self, context, encoder, requests, encoded, hdr_metadata_tx)
+			.run(frames, &stop_session_manager);
+		// The loop dropped its end: wait until the consumer sent the packets that remain. This
+		// runs on a plain OS thread outside the runtime, so block on the task handle.
+		if result.is_ok()
+			&& let Err(e) = runtime.block_on(consumer)
+		{
+			tracing::warn!("Packet consumer task panicked: {e:?}");
+		}
+		if let Err(e) = result {
 			tracing::error!("Video encoding loop failed: {e}");
 		}
 
 		tracing::debug!("Video pipeline stopped.");
 	}
 
-	/// Apply the changes the client and the rate controller asked for since the last call.
-	/// `encoder_bps` is the bitrate the encoder runs at, when it is not the launch's.
-	fn apply_changes(
+	/// Start the consumer, which awaits each encoded frame, packetizes it and sends it.
+	///
+	/// The encoder is asynchronous: each `submit()` returns a future that resolves with that
+	/// frame's packet once the GPU finishes. The encoding loop hands each future with its frame's
+	/// context to the consumer, in submission order, so packets go out as soon as the GPU
+	/// finishes, independent of the loop's cadence.
+	fn spawn_consumer(
 		&self,
-		changes: &mut mpsc::UnboundedReceiver<StreamChange>,
-		encoder: &mut StreamEncoder,
-		encoder_bps: &mut Option<u32>,
-		wanted: &mut Shape,
-		hdr_fallback: &mut HdrMetadata,
-	) {
-		while let Ok(change) = changes.try_recv() {
-			match change {
-				StreamChange::Plan { encoder_bps: bitrate } => {
-					if *encoder_bps == Some(bitrate) {
-						continue;
-					}
-					match encoder.set_bitrate(bitrate) {
-						Ok(()) => {
-							tracing::debug!("Encoding at {} kb/s.", bitrate / 1000);
-							*encoder_bps = Some(bitrate);
-						},
-						Err(e) => tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000),
-					}
-				},
-				StreamChange::Rate {
-					request,
-					bitrate,
-					stream_kbps,
-					reply,
-				} => {
-					let result = self.change_rate(encoder, request, bitrate, stream_kbps, encoder_bps, wanted);
-					tracing::info!(
-						"Rate change {}: {} kb/s ({:?}), {} mHz ({:?}).",
-						request.serial,
-						result.bitrate_kbps,
-						result.bitrate.status,
-						result.fps_millihz,
-						result.rate.status
-					);
-					let _ = reply.send(result);
-				},
-				StreamChange::Reshape(next) => {
-					tracing::info!(
-						"Client asks for {}x{} at {} mHz.",
-						next.width,
-						next.height,
-						next.fps_millihz
-					);
-					*wanted = next;
-				},
-				StreamChange::DisplayLuminance(display) => {
-					*hdr_fallback = HdrMetadata::fallback_for(display);
-				},
-			}
-		}
-	}
-
-	/// Apply a client's request to change the bitrate or frame rate. The bitrate, which the rate
-	/// controller set, goes to the encoder on its next frame, without a key frame.
-	fn change_rate(
-		&self,
-		encoder: &mut StreamEncoder,
-		request: RateRequest,
-		bitrate: Option<ClientBitrate>,
-		stream_kbps: u32,
-		encoder_bps: &mut Option<u32>,
-		wanted: &mut Shape,
-	) -> RateResult {
-		let (outcome, bitrate_kbps) = match bitrate {
-			None => (Outcome::UNCHANGED, stream_kbps),
-			Some(answer) => match encoder.set_bitrate(answer.plan.encoder_bps) {
-				Ok(()) => {
-					*encoder_bps = Some(answer.plan.encoder_bps);
-					(answer.outcome, answer.kbps)
-				},
-				Err(e) => {
-					tracing::warn!(
-						"The encoder did not take a bitrate of {} kb/s: {e}",
-						answer.plan.encoder_bps / 1000
-					);
-					(Outcome::new(Status::Refused, Reason::EncoderFailed), stream_kbps)
-				},
-			},
+		runtime: &tokio::runtime::Handle,
+		packet_tx: mpsc::Sender<PacketBatch>,
+		idr_tx: broadcast::Sender<()>,
+		stats_tx: StatsSender,
+		sink: watch::Receiver<VideoSink>,
+	) -> (tokio::task::JoinHandle<()>, EncodedFrames) {
+		let ctx = &self.context;
+		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
+		packetizer.warm_up(ctx.fec_percentage(), ctx.minimum_fec_packets);
+		let in_flight = Arc::new(AtomicUsize::new(0));
+		// Sized just above the gate on `in_flight`, so it never blocks the producer: that gate
+		// governs admission, not the channel filling.
+		let (messages, message_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
+		let (light, light_rx) = watch::channel(None);
+		let encoded = EncodedFrames {
+			messages,
+			in_flight: in_flight.clone(),
+			send_queue: packet_tx.downgrade(),
+			light,
 		};
-		let rate = if request.fps_millihz == 0 {
-			// A query has nothing to change: its rate is invalid as a change.
-			if request.is_query() {
-				Outcome::new(Status::Refused, Reason::Invalid)
-			} else {
-				Outcome::UNCHANGED
-			}
-		} else if !rate::FRAME_RATES_MILLIHZ.contains(&request.fps_millihz) {
-			Outcome::new(Status::Refused, Reason::Invalid)
-		} else {
-			// The control stream sets the compositor to it; the encoder follows with its next frame.
-			wanted.fps_millihz = request.fps_millihz;
-			Outcome::APPLIED
-		};
-		RateResult {
-			bitrate_kbps,
-			fps_millihz: wanted.fps_millihz,
-			bitrate: outcome,
-			rate,
-		}
+		// Pure async work with no blocking GPU calls, so it runs as a task on the main runtime.
+		// Only the capture and encode loop needs a real thread, as it blocks on the frame channel
+		// and the Vulkan submit path.
+		let consumer = runtime.spawn(run_packet_consumer(
+			message_rx,
+			packet_tx,
+			stats_tx,
+			in_flight,
+			idr_tx,
+			packetizer,
+			ctx.clone(),
+			self.config.clone(),
+			sink,
+			light_rx,
+			if self.scale_from.is_some() { "guest" } else { "owner" },
+		));
+		(consumer, encoded)
 	}
 
 	fn create_encoder(&self) -> Result<(VideoContext, StreamEncoder), String> {
@@ -1144,678 +1065,10 @@ impl VideoPipelineInner {
 		}
 		Ok(StreamEncoder::PyroWave(stream))
 	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn run_encoding_loop(
-		&self,
-		runtime: tokio::runtime::Handle,
-		frames: FrameHub,
-		context: VideoContext,
-		mut encoder: StreamEncoder,
-		packet_tx: mpsc::Sender<PacketBatch>,
-		idr_tx: broadcast::Sender<()>,
-		mut idr_frame_request_rx: broadcast::Receiver<()>,
-		mut invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
-		mut reset_request_rx: broadcast::Receiver<u32>,
-		stop_session_manager: ShutdownManager<SessionShutdownReason>,
-		hdr_metadata_tx: watch::Sender<HdrModeState>,
-		stats_tx: StatsSender,
-		sink: watch::Receiver<VideoSink>,
-		mut rate_rx: mpsc::UnboundedReceiver<StreamChange>,
-	) -> Result<(), String> {
-		let ctx = &self.context;
-
-		// The compositor is launched before the streams start.
-		let mut frames = frames.subscribe()?;
-
-		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(ctx.fec_percentage(), ctx.minimum_fec_packets);
-
-		// The encoder is asynchronous: each `submit()` returns a future that
-		// resolves with that frame's packet once the GPU finishes. We hand each
-		// future, together with its per-frame context, to a dedicated consumer
-		// thread (in submission order via `frame_ctx_tx`) which awaits it and
-		// packetizes/sends — so packets go out as soon as the GPU finishes,
-		// independent of this loop's cadence.
-		//
-		// `in_flight` counts frames submitted but not yet taken by the network
-		// sender. The encoding thread reads it to decide when to drop new captures
-		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the sender
-		// takes its batch, or when the consumer drops it. The channel
-		// is sized just above that gate so it never actually blocks the producer —
-		// admission is governed by the drop gate, not by the channel filling.
-		let in_flight = Arc::new(AtomicUsize::new(0));
-		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
-		// Lets the drop warning tell a backed-up send queue (network) from frames
-		// still encoding (GPU). Weak, so it doesn't keep the channel open.
-		let send_queue = packet_tx.downgrade();
-		// The light of the newest picture that was measured.
-		let (light_tx, light_rx) = watch::channel(None);
-		let consumer = {
-			let ctx = self.context.clone();
-			let config = self.config.clone();
-			let in_flight = in_flight.clone();
-			// The packetize/send half is pure async work (await the encode future,
-			// packetize, send) with no blocking GPU calls, so it runs as a task on
-			// moonshine's main runtime — a green thread multiplexed with the rest of
-			// the session — rather than its own OS thread. Only this capture/encode
-			// loop needs a real thread, as it blocks on the frame channel and the
-			// Vulkan submit path.
-			runtime.spawn(run_packet_consumer(
-				frame_ctx_rx,
-				packet_tx,
-				stats_tx,
-				in_flight,
-				idr_tx.clone(),
-				packetizer,
-				ctx,
-				config,
-				sink,
-				light_rx,
-				if self.scale_from.is_some() { "guest" } else { "owner" },
-			))
-		};
-
-		// Rate-limits the drop-to-catch-up warning.
-		let mut last_drop_warn: Option<std::time::Instant> = None;
-
-		// Encoding loop - receives frames from compositor.
-		let mut frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(ctx.fps_millihz.max(1)));
-		let mut last_frame_time = std::time::Instant::now();
-
-		// DMA-BUF importer for zero-copy capture (initialized on first DMA-BUF frame).
-		let mut dmabuf_importer: Option<DmaBufImporter> = None;
-
-		// Whether at least one frame has been encoded (for IDR re-encode).
-		let mut has_encoded = false;
-
-		// Reference frame invalidation maps the client's frame indices (what the
-		// packet consumer stamps into outgoing packets) to pixelforge's display
-		// order (`pts`). The consumer numbers successfully-sent frames from 1
-		// within an epoch, and pixelforge's display order increments once per
-		// submitted frame, so within an epoch:
-		//     display_order = frame_number_base + (client_frame_index - 1).
-		// `submitted_count` is the display order the next submitted frame will
-		// carry; `frame_number_base` is the display order of the first frame of
-		// the current epoch and advances on reset (which restarts the consumer's
-		// numbering). A rare readback drop can skew this by a frame, which at
-		// worst over-invalidates into a (safe) IDR, or makes `covered_by` skip a new
-		// loss until the client's reports pass the last answer (a short delay).
-		let mut submitted_count: u64 = 0;
-		let mut frame_number_base: u64 = 0;
-		// The last invalidation answered, for `covered_by`.
-		let mut last_invalidation: Option<(u64, u64)> = None;
-		// An invalidation recovered and its recovery frame isn't submitted yet: the client
-		// drops every frame until it arrives, so a static screen re-encodes the last frame.
-		let mut pending_recovery = false;
-
-		// The encoder's bitrate when the rate controller or the client changed it from the
-		// launch's.
-		let mut encoder_bps: Option<u32> = None;
-		// The shape the encoder was made for, and the one the client asked for. The encoder is
-		// made again with the first frame of the size asked for.
-		let mut shape = Shape::of(ctx);
-		let mut wanted = shape;
-		// The rate the frames come at, for the encoder's budget of each frame.
-		let mut content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
-		// The pictures of a slower game, for a client that wants them on every beat.
-		let mut slow_game = SlowGame::new(frame_interval);
-
-		// The metadata of HDR content that declares none.
-		let mut hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
-
-		// Track the last HDR mode state sent to the control stream.
-		let mut last_hdr_state = HdrModeState {
-			enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
-			metadata: None,
-		};
-
-		// Measures the pictures, for the HDR formats that tell the screen about each of them.
-		let mut light_meter = dynamic_hdr(ctx).and_then(|kind| match LightMeter::new(context.clone()) {
-			Ok(meter) => {
-				tracing::info!("Measuring each HDR picture for {kind:?}.");
-				Some(meter)
-			},
-			Err(e) => {
-				tracing::warn!("Cannot measure the light of the pictures ({e}); {kind:?} goes without.");
-				None
-			},
-		});
-
-		// Whether the client was away at the last turn.
-		let mut was_away = false;
-		while !stop_session_manager.is_shutdown_triggered() {
-			let mut pending_idr = false;
-
-			// While the client is away, the captures are dropped before the encoder. A client
-			// that comes back starts from a key frame.
-			let away = ctx.away.load(Ordering::Relaxed);
-			if away != was_away {
-				was_away = away;
-				if away {
-					tracing::info!("The client is away; the encoder rests until it is back.");
-				} else {
-					tracing::info!("The client is back; encoding again from a key frame.");
-					encoder.request_idr();
-					pending_idr = true;
-				}
-			}
-
-			// Drain any pending stream-reset requests (client reconnect/resume).
-			//
-			// Moonlight starts every (re)connected session with its frame counter at 1
-			// and waits for an IDR. Because we keep the pipeline running across a resume,
-			// `frame_number` keeps climbing, so a reconnecting client would see the first
-			// frame's index as a huge jump from its expected 1 — counted as ~100% frame
-			// loss within its sampling window, which immediately trips CONN_STATUS_POOR
-			// ("Your network connection isn't performing well"). Reset the frame and RTP
-			// sequence counters and force an IDR so the resumed client sees a clean stream
-			// starting from frame 1.
-			let mut pending_reset = None;
-			loop {
-				match reset_request_rx.try_recv() {
-					Ok(epoch) => pending_reset = Some(epoch),
-					// The newest epoch is still queued; the next try_recv returns it.
-					Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-			if let Some(epoch) = pending_reset {
-				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
-				// Counters live on the consumer task; reset them in order.
-				let _ = frame_ctx_tx.blocking_send(ConsumerMessage::ResetCounters(epoch));
-				// The next submitted frame becomes the consumer's frame 1 of the
-				// new epoch; anchor the invalidation index mapping to it.
-				frame_number_base = submitted_count;
-				last_invalidation = None;
-				pending_recovery = false;
-				encoder.request_idr();
-				pending_idr = true;
-			}
-
-			// Drain any pending IDR requests.
-			loop {
-				match idr_frame_request_rx.try_recv() {
-					Ok(()) => {
-						tracing::debug!("IDR frame requested");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						tracing::debug!("IDR frame channel lagged by {n} messages.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-
-			// Drain any pending reference-frame-invalidation requests. Each takes
-			// effect on the next submitted frame, which then predicts from a
-			// surviving reference instead of forcing an IDR (the encoder still
-			// falls back to an IDR when no reference survives). Acknowledged LTR
-			// frames are what it can recover from when the loss covers its window.
-			loop {
-				match invalidate_request_rx.try_recv() {
-					Ok(ReferenceRequest::Acknowledge(frame)) => {
-						let display_order = display_order(frame_number_base, frame);
-						tracing::trace!("Client acknowledged LTR frame {frame} (display order {display_order})");
-						encoder.acknowledge_reference(display_order);
-					},
-					Ok(ReferenceRequest::Invalidate { first, last }) => {
-						let first_display_order = display_order(frame_number_base, first);
-						let last_display_order = display_order(frame_number_base, last);
-						if covered_by(last_invalidation, first_display_order, last_display_order) {
-							tracing::trace!(
-								"Skipping reference frame invalidation from client frame {first}, already answered"
-							);
-							continue;
-						}
-						tracing::debug!(
-							"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
-						);
-						// The encoder falls back to an IDR when no reference from before the loss is left.
-						if encoder.invalidate_reference_frames(first_display_order) {
-							pending_recovery = true;
-						} else {
-							pending_idr = true;
-						}
-						last_invalidation = Some((first_display_order, submitted_count));
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						// Missed some loss reports; force an IDR to be safe. A missed
-						// acknowledgement alone costs nothing, but they are not told apart.
-						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-
-			// Apply the client's bitrate and frame rate changes.
-			self.apply_changes(
-				&mut rate_rx,
-				&mut encoder,
-				&mut encoder_bps,
-				&mut wanted,
-				&mut hdr_fallback,
-			);
-
-			// Try to receive a frame from compositor (with timeout).
-			let repeat_at = slow_game.due().filter(|_| ctx.timing.repeats() && !away);
-			let wait = repeat_at.map_or(frame_interval, |at| {
-				at.saturating_duration_since(std::time::Instant::now())
-					.min(frame_interval)
-			});
-			let received_frame = match frames.recv_timeout(wait) {
-				Ok(frame) => Some(frame),
-				Err(ferriscope::RecvTimeoutError::Timeout) => {
-					// No frame received within timeout.
-					// A slower game's picture goes again on the beats between two new ones. It is
-					// less important than a new one, so not while the encoder or the network lags.
-					let beat = repeat_at
-						.filter(|at| *at <= std::time::Instant::now())
-						.and_then(|_| slow_game.repeat())
-						.filter(|_| in_flight.load(Ordering::Relaxed) + 1 < MAX_FRAMES_IN_FLIGHT);
-					// If the client waits for an IDR or a recovery frame, re-encode the
-					// last frame, which the encoder still holds in its input image.
-					if (pending_idr || pending_recovery || beat.is_some()) && has_encoded && !away {
-						let now = std::time::Instant::now();
-						if beat.is_some() {
-							// The encoder budgets for these too.
-							if let Some(fps_millihz) = content_rate.frame(now)
-								&& let Err(e) = encoder.set_frame_rate(fps_millihz)
-							{
-								tracing::warn!("The encoder did not take a frame rate of {fps_millihz} mHz: {e}");
-							}
-						} else {
-							tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
-						}
-						match encoder.repeat() {
-							Ok(future) => {
-								let submitted_at = std::time::Instant::now();
-								let inject_hdr = injects_hdr(&encoder);
-								let frame_context = FrameContext {
-									// The time of its beat, or for an IDR (no actual frame) the current time.
-									created_at: beat.unwrap_or(now).min(now),
-									sequence: None,
-									channel_wait: std::time::Duration::ZERO,
-									import: std::time::Duration::ZERO,
-									convert: std::time::Duration::ZERO,
-									submit: submitted_at.duration_since(now),
-									submitted_at,
-									inject_hdr,
-									hdr_metadata: last_hdr_state.metadata.or(Some(hdr_fallback)),
-									content: None,
-								};
-								// Count this frame in flight; released when the network sender takes
-								// it or the consumer drops it.
-								in_flight.fetch_add(1, Ordering::Relaxed);
-								submitted_count += 1;
-								ctx.counters.repeated();
-								pending_recovery = false;
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
-							},
-							Err(PixelForgeError::DeviceLost) => {
-								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
-							},
-							Err(e) => {
-								tracing::warn!("Failed to re-encode frame for IDR or recovery: {e}");
-								// Don't retry every interval: make the next captured frame an IDR.
-								if pending_recovery {
-									pending_recovery = false;
-									encoder.request_idr();
-								}
-							},
-						}
-					}
-					if !pending_idr && last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
-						tracing::warn!("No frames received for 5 seconds");
-						last_frame_time = std::time::Instant::now();
-					}
-					None
-				},
-				Err(ferriscope::RecvTimeoutError::Disconnected) => {
-					tracing::debug!("Frame channel disconnected - compositor stopped");
-					let _ = stop_session_manager.trigger_shutdown(SessionShutdownReason::CompositorStopped);
-					break;
-				},
-			};
-
-			if let Some(frame) = received_frame {
-				if away {
-					continue;
-				}
-				ctx.counters.captured(frame.info.sequence);
-				if let Some(fps_millihz) = content_rate.frame(std::time::Instant::now()) {
-					match encoder.set_frame_rate(fps_millihz) {
-						Ok(()) => {
-							tracing::debug!("Budgeting each frame for {fps_millihz} mHz, the rate frames come at.")
-						},
-						Err(e) => tracing::warn!("The encoder did not take a frame rate of {fps_millihz} mHz: {e}"),
-					}
-				}
-				// Drop-to-catch-up: if the consumer (packetize/network-send) is too
-				// far behind, skip this capture *before* encoding it so the stream
-				// stays realtime instead of accumulating latency. Dropping pre-encode
-				// keeps the encoded P-frame chain valid (a skipped frame never enters
-				// the encoder's reference state). The IDR re-encode path is never
-				// gated — the client needs that keyframe.
-				if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
-					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
-						// Batches waiting for the sender hold slots only until it takes them,
-						// so any queued batch means the socket isn't draining.
-						let queued = send_queue.upgrade().map_or(0, |tx| tx.max_capacity() - tx.capacity());
-						if queued > 0 {
-							tracing::warn!(
-								queued,
-								"Video send backpressure: the network isn't keeping up; dropping \
-								 captured frames before encode to stay realtime."
-							);
-						} else {
-							tracing::warn!(
-								"Video encode backpressure: the encoder isn't keeping up; dropping \
-								 captured frames before encode to stay realtime."
-							);
-						}
-						last_drop_warn = Some(std::time::Instant::now());
-					}
-					continue;
-				}
-
-				let t1_received = std::time::Instant::now();
-
-				// ferriscope only delivers DMA-BUF frames to embedders.
-				let ferriscope::FrameData::DmaBuf(dmabuf_frame) = &frame.data;
-				let dmabuf = &dmabuf_frame.dmabuf;
-				let fourcc = dmabuf.format().code as u32;
-				let modifier = u64::from(dmabuf.format().modifier);
-				let (width, height) = (dmabuf.width(), dmabuf.height());
-				let captured_at = frame.info.captured_at;
-				let sequence = frame.info.sequence;
-				slow_game.picture(captured_at, t1_received);
-
-				tracing::trace!(
-					"Received frame: format=0x{fourcc:08X}, modifier={modifier:#x}, {width}x{height}, planes={}",
-					dmabuf.num_planes()
-				);
-
-				let importer = match &mut dmabuf_importer {
-					Some(imp) => imp,
-					None => match DmaBufImporter::new(context.clone()) {
-						Ok(imp) => {
-							dmabuf_importer = Some(imp);
-							dmabuf_importer.as_mut().unwrap()
-						},
-						Err(e) => {
-							tracing::warn!("Failed to create DMA-BUF importer: {e}");
-							continue;
-						},
-					},
-				};
-
-				// Wait for the compositor's render to finish before reading the
-				// buffer. `None` means it already had.
-				if let Some(fence) = &dmabuf_frame.acquire_fence
-					&& let Err(e) = fence::wait_sync_file(fence.as_fd(), fence::FENCE_TIMEOUT)
-				{
-					tracing::warn!("Dropping frame: {e}");
-					continue;
-				}
-
-				// The planes borrow the frame's fds, which stay open until the
-				// frame is dropped.
-				let mut planes_buf = [DmaBufPlane {
-					fd: 0,
-					offset: 0,
-					stride: 0,
-					modifier: 0,
-				}; 4];
-				let mut plane_count = 0;
-				for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()).take(4) {
-					planes_buf[plane_count] = DmaBufPlane {
-						fd: fd.as_raw_fd(),
-						offset,
-						stride,
-						modifier,
-					};
-					plane_count += 1;
-				}
-				let planes = &planes_buf[..plane_count];
-
-				// Determine Vulkan format and input format from the frame's DRM fourcc.
-				let (frame_input_format, import_vk_format) = drm_fourcc_to_input(fourcc);
-
-				// Import the DMA-BUF (reuses cached VkImage for known DMA-BUF fds).
-				// The `Arc` keeps the image alive while the encoder reads it.
-				let import = match importer.import_or_reuse(planes[0].fd, width, height, import_vk_format, planes) {
-					Ok(import) => import,
-					Err(e) => {
-						tracing::warn!("Failed to import DMA-BUF: {e}");
-						continue;
-					},
-				};
-
-				let t2_imported = std::time::Instant::now();
-
-				// A frame of a new size, or of the size asked for with a new frame rate: the
-				// encoder is made again for it, and its first frame is a key frame. A change that
-				// came while waiting for the frame applies first, so a new size and rate make one
-				// encoder.
-				self.apply_changes(
-					&mut rate_rx,
-					&mut encoder,
-					&mut encoder_bps,
-					&mut wanted,
-					&mut hdr_fallback,
-				);
-				// A stream that scales stays at the size it asked for, and scales each frame to it.
-				let scales = self.scale_from.is_some();
-				let (stream_width, stream_height) = if scales {
-					(wanted.width, wanted.height)
-				} else {
-					(width, height)
-				};
-				let resized = (stream_width, stream_height) != (shape.width, shape.height);
-				let reshaped = (scales || (width, height) == (wanted.width, wanted.height))
-					&& wanted.fps_millihz != shape.fps_millihz;
-				if resized || reshaped {
-					let next = Shape {
-						width: stream_width,
-						height: stream_height,
-						fps_millihz: wanted.fps_millihz,
-					};
-					let mut next_encoder = self.new_encoder(context.clone(), next, Some((width, height)))?;
-					// Made at the launch's bitrate, the peak; then at the one the stream runs at.
-					if let Some(bitrate) = encoder_bps.filter(|bitrate| *bitrate as usize != ctx.bitrate)
-						&& let Err(e) = next_encoder.set_bitrate(bitrate)
-					{
-						tracing::warn!("The new encoder did not take a bitrate of {} kb/s: {e}", bitrate / 1000);
-					}
-					tracing::info!(
-						"Encoding {}x{} at {} mHz from now on (was {}x{} at {} mHz).",
-						next.width,
-						next.height,
-						next.fps_millihz,
-						shape.width,
-						shape.height,
-						shape.fps_millihz
-					);
-					encoder = next_encoder;
-					shape = next;
-					content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
-					frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(shape.fps_millihz.max(1)));
-					slow_game = SlowGame::new(frame_interval);
-					// The new encoder numbers its frames from 0; the client's frame indices carry on.
-					frame_number_base = frame_number_base.wrapping_sub(submitted_count);
-					submitted_count = 0;
-					last_invalidation = None;
-					pending_recovery = false;
-				}
-
-				// Tell the encoder what this frame is, and what the stream says about
-				// it. Both can change between frames (the render path, or HDR content
-				// starting and stopping), and the encoder only does work when they do.
-				// In an HDR session, SDR frames are encoded as BT.709 and HDR frames as
-				// BT.2020+PQ, with dynamic VUI switching in the encoder. scRGB's and
-				// SDR's reference whites are pixelforge's per-source defaults (80 and
-				// 203 nits).
-				let content = color_space(&frame.info.colour);
-				let (frame_source, stream_color) = match ctx.dynamic_range {
-					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
-					VideoDynamicRange::Hdr => frame_colors(content, ctx.hdr_format, ctx.full_range, always_hdr(ctx)),
-				};
-				let was_hdr = is_hdr(&encoder);
-				encoder
-					.reconfigure(
-						Source::Rgb(self.rgb_source(frame_input_format, frame_source, Some((width, height)))),
-						stream_color,
-					)
-					.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
-				if is_hdr(&encoder) != was_hdr {
-					tracing::debug!(
-						"Switched encoder to {stream_color:?} for a {frame_input_format:?} {frame_source:?} frame (conversion \
-						 {:?})",
-						encoder.conversion()
-					);
-				}
-
-				let frame_hdr_metadata = hdr_metadata(&frame.info.colour, hdr_fallback);
-
-				// Forward HDR mode state changes to the control stream.
-				// In HDR sessions, `enabled` reflects whether the current
-				// frame is encoded as BT.2020+PQ (true) or BT.709 (false).
-				if ctx.dynamic_range == VideoDynamicRange::Hdr {
-					let hdr_enabled = is_hdr(&encoder);
-					let new_state = HdrModeState {
-						enabled: hdr_enabled,
-						metadata: frame_hdr_metadata,
-					};
-					if new_state != last_hdr_state {
-						if new_state.enabled {
-							match new_state.metadata {
-								Some(m) => tracing::info!(
-									"Content switched to HDR (BT.2020/PQ): maxCLL {} nits, maxFALL {} nits",
-									m.max_cll,
-									m.max_fall
-								),
-								None => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-							}
-						} else {
-							tracing::info!("Content switched to SDR (BT.709)");
-						}
-						last_hdr_state = new_state.clone();
-						let _ = hdr_metadata_tx.send(new_state);
-					}
-				}
-
-				// The colour conversion runs on the GPU as part of the submit below;
-				// `convert` covers telling the encoder what the frame is.
-				let t3_converted = std::time::Instant::now();
-
-				// Encode the frame. This is asynchronous: it submits the conversion
-				// and the encode without blocking; the encoded packet is produced by
-				// the readback thread and handled by the consumer thread.
-				let encode_result = encoder.submit(Frame::image(import.source()));
-
-				let t4_encoded = std::time::Instant::now();
-
-				match encode_result {
-					Ok(future) => {
-						// Hand this frame's context plus its packet future to the
-						// consumer thread, which awaits the future, injects HDR SEI if
-						// needed, packetizes and sends it, and records stats.
-						let inject_hdr = injects_hdr(&encoder);
-						let frame_context = FrameContext {
-							created_at: captured_at,
-							sequence: Some(sequence),
-							channel_wait: t1_received.duration_since(captured_at),
-							import: t2_imported.duration_since(t1_received),
-							convert: t3_converted.duration_since(t2_imported),
-							submit: t4_encoded.duration_since(t3_converted),
-							submitted_at: t4_encoded,
-							inject_hdr,
-							hdr_metadata: last_hdr_state.metadata.or(Some(hdr_fallback)),
-							content: Some(content),
-						};
-						// Count this frame in flight; released when the network sender takes
-						// it or the consumer drops it.
-						in_flight.fetch_add(1, Ordering::Relaxed);
-						submitted_count += 1;
-						ctx.counters.submitted();
-						pending_recovery = false;
-						let consumer_gone = frame_ctx_tx
-							.blocking_send(ConsumerMessage::Frame(frame_context, future))
-							.is_err();
-
-						// The encoder reads the frame after `submit` returns. Once it
-						// has, dropping the frame returns its buffer to the compositor.
-						// The encode itself is already queued, so this wait does not
-						// delay the frame; it is the colour conversion, well under a
-						// frame interval.
-						if let Err(e) = import.source().wait_released() {
-							tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
-						} else if let Some(meter) = light_meter.as_mut().filter(|_| inject_hdr) {
-							let started = std::time::Instant::now();
-							let (image, format, size) = import.image();
-							let source = match content {
-								FrameColorSpace::Srgb => LightSource::Srgb,
-								FrameColorSpace::ScrgbLinear => LightSource::Scrgb,
-								FrameColorSpace::Bt2020Pq => LightSource::Pq,
-							};
-							match meter.measure(image, format, size, source) {
-								Ok(light) => {
-									let _ = light_tx.send(light);
-								},
-								Err(e) => {
-									tracing::warn!("Failed to measure a picture, so this stream stops measuring: {e}");
-									light_meter = None;
-								},
-							}
-							tracing::trace!("Measured the picture in {:?}.", started.elapsed());
-						}
-						drop(frame);
-
-						if consumer_gone {
-							tracing::debug!("Packet consumer gone; stopping encoding loop.");
-							break;
-						}
-					},
-					Err(PixelForgeError::DeviceLost) => {
-						return Err("Failed to encode frame: the GPU was lost".to_string());
-					},
-					Err(e) => tracing::warn!("Failed to encode frame: {e}"),
-				}
-
-				if !pending_idr {
-					last_frame_time = std::time::Instant::now();
-				}
-
-				has_encoded = true;
-			}
-		}
-
-		// Drain in-flight encodes (barrier so every packet reaches the channel),
-		// then stop the consumer and wait for it to send the remaining packets.
-		if let Err(e) = encoder.flush() {
-			tracing::warn!("Failed to flush encoder: {e}");
-		}
-		drop(frame_ctx_tx);
-		// Wait for the consumer task to drain and send the remaining packets. This
-		// runs on a plain OS thread outside the runtime, so block on the task handle.
-		if let Err(e) = runtime.block_on(consumer) {
-			tracing::warn!("Packet consumer task panicked: {e:?}");
-		}
-
-		Ok(())
-	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::covered_by;
-	use super::display_order;
 	use super::drm_fourcc_to_input;
 	use ash::vk;
 	use pixelforge::RgbFormat;
@@ -1834,26 +1087,5 @@ mod tests {
 			assert_eq!(fmt, RgbFormat::RGBA16F);
 			assert_eq!(vk, vk::Format::R16G16B16A16_SFLOAT);
 		}
-	}
-	#[test]
-	fn client_frame_indices_map_to_display_order() {
-		// Client frame index 1 is the first frame after the base.
-		assert_eq!(display_order(100, 1), 100);
-		assert_eq!(display_order(100, 25), 124);
-		// Frame 0 (a client that reports from the start) maps like frame 1.
-		assert_eq!(display_order(100, 0), 100);
-	}
-
-	#[test]
-	fn covered_by_skips_only_repeats_of_the_answered_loss() {
-		// The loss from display order 10 was answered by the frame at 20.
-		let answered = Some((10, 20));
-		assert!(covered_by(answered, 10, 10));
-		assert!(covered_by(answered, 12, 19));
-		// The answer itself was lost.
-		assert!(!covered_by(answered, 12, 20));
-		// Loss from before the answered one.
-		assert!(!covered_by(answered, 8, 9));
-		assert!(!covered_by(None, 1, 2));
 	}
 }
