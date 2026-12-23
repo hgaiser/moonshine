@@ -32,7 +32,6 @@ mod suspend;
 mod uinput_proxy;
 mod user_manager;
 
-pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
 pub(crate) use suspend::Suspender;
 
@@ -289,8 +288,6 @@ impl TestGamepad {
 			let _ = sender.send(format!("{f:?}"));
 		})
 		.map_err(|e| e.to_string())?;
-		let nodes = pad.nodes_waiter();
-		std::thread::spawn(move || announce_nodes(&tag, &nodes()));
 		Ok(Self { pad, feedback })
 	}
 
@@ -320,7 +317,7 @@ impl TestGamepad {
 
 	/// The pad's nodes, once the driver made them (waits for up to a few seconds).
 	pub fn nodes(&self) -> Vec<String> {
-		self.pad.nodes_waiter()()
+		self.pad.nodes()
 	}
 
 	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.

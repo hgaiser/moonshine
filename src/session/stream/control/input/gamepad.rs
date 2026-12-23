@@ -628,8 +628,6 @@ impl Gamepad {
 			}
 		}
 
-		// The device task recognizes the pad's nodes by their HID `phys`; tell it the nodes too,
-		// in case it cannot read that.
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
 		let mut gamepad = Self {
 			pad,
@@ -640,14 +638,6 @@ impl Gamepad {
 			card: None,
 		};
 		gamepad.set_capabilities(info);
-		let nodes = gamepad.pad.nodes_waiter();
-		let device_tag = device_tag.to_string();
-		std::thread::spawn(move || {
-			let nodes = nodes();
-			tracing::debug!(?nodes, "Virtual gamepad nodes.");
-			crate::sandbox::announce_nodes(&device_tag, &nodes);
-		});
-
 		Ok(gamepad)
 	}
 
