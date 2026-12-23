@@ -655,6 +655,7 @@ impl AudioStream {
 			routes,
 			tee: AudioTee::default(),
 			owner_context: context.clone(),
+			owner_address: address.watch(),
 			microphones,
 			capture_channels: capture,
 		};
@@ -727,6 +728,8 @@ pub(crate) struct AudioPort {
 	tee: AudioTee,
 	/// The owner's stream: the sound comes in its layout and packet duration.
 	owner_context: AudioStreamContext,
+	/// Where the owner's sound goes.
+	owner_address: watch::Receiver<Option<std::net::SocketAddr>>,
 	/// The clients whose microphones the session takes, when it takes any.
 	microphones: Option<microphone_stream::MicrophoneSenders>,
 	/// Each stream's night mode and headphone surround, by its slot.
@@ -823,6 +826,11 @@ impl AudioPort {
 	}
 
 	/// Whether microphone `id` reaches the host while another plays.
+	/// Whether a PING of the owner's audio came, so its sound has a way to it.
+	pub fn owner_connected(&self) -> bool {
+		self.owner_address.borrow().is_some()
+	}
+
 	pub fn microphone_busy(&self, id: u64) -> bool {
 		self.microphones.as_ref().is_some_and(|senders| senders.busy(id))
 	}

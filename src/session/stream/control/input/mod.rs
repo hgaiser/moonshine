@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -181,7 +181,20 @@ pub(crate) struct InputHandler {
 	client: Client,
 	/// The keys a guest holds, which go when it leaves.
 	keys_down: std::sync::Mutex<Vec<u32>>,
+	trouble: Arc<Trouble>,
 }
+
+/// What goes wrong with a client's input, for the Stream Doctor.
+#[derive(Default)]
+struct Trouble {
+	/// The kernel made no pad for the client's last controller.
+	no_pad: AtomicBool,
+	/// When the client last sent input that it may not send.
+	refused: std::sync::Mutex<Option<Instant>>,
+}
+
+/// How long refused input is a problem after the last of it.
+const REFUSED_FOR: Duration = Duration::from_secs(10);
 
 /// Whose input an [`InputHandler`] handles.
 #[derive(Clone, Copy, Debug)]
@@ -256,6 +269,8 @@ impl InputHandler {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 		let pad_base = client.pad_base();
 		let (thread_config, thread_tag) = (gamepad_config.clone(), device_tag.clone());
+		let trouble = Arc::new(Trouble::default());
+		let thread_trouble = trouble.clone();
 
 		std::thread::spawn(move || {
 			let rt = tokio::runtime::Builder::new_current_thread()
@@ -274,6 +289,7 @@ impl InputHandler {
 							thread_tag,
 							pad_base,
 							prepared,
+							thread_trouble,
 						)
 						.await;
 					})
@@ -290,6 +306,7 @@ impl InputHandler {
 			pointer,
 			client,
 			keys_down: std::sync::Mutex::new(Vec::new()),
+			trouble,
 		})
 	}
 
@@ -361,6 +378,23 @@ impl InputHandler {
 		}
 	}
 
+	/// The kernel made no pad for the client's last controller.
+	pub fn pads_fail(&self) -> bool {
+		self.trouble.no_pad.load(Ordering::Relaxed)
+	}
+
+	/// The client sends input now that its permissions do not allow.
+	pub fn input_refused(&self) -> bool {
+		self.refused().is_some_and(|at| at.elapsed() < REFUSED_FOR)
+	}
+
+	fn refused(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+		self.trouble
+			.refused
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
 	/// The client that holds the session's pointer: a guest's number, or the owner's.
 	pub fn pointer_holder(&self) -> u32 {
 		self.pointer.holder()
@@ -404,6 +438,7 @@ impl InputHandler {
 		}
 		if allowed & needed == 0 {
 			tracing::trace!("Dropping input the device may not send: {event:?}");
+			*self.refused() = Some(Instant::now());
 			return Ok(());
 		}
 		let second_screen = matches!(
@@ -789,6 +824,7 @@ async fn run_gamepad_handler(
 	device_tag: String,
 	pad_base: u8,
 	prepared: Vec<crate::extensions::PreparedController>,
+	trouble: Arc<Trouble>,
 ) {
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -867,8 +903,8 @@ async fn run_gamepad_handler(
 					gamepads[idx].is_none()
 				};
 
-				if needs_create
-					&& let Ok(new_slot) = GamepadSlot::new(
+				if needs_create {
+					let new_slot = GamepadSlot::new(
 						&gamepad,
 						feedback_tx,
 						&gamepad_config,
@@ -876,10 +912,11 @@ async fn run_gamepad_handler(
 						&device_tag,
 						pad_base,
 					)
-					.await
-				{
-					let mut gamepads = gamepads.lock().await;
-					gamepads[idx] = Some(new_slot);
+					.await;
+					trouble.no_pad.store(new_slot.is_err(), Ordering::Relaxed);
+					if let Ok(new_slot) = new_slot {
+						gamepads.lock().await[idx] = Some(new_slot);
+					}
 				}
 			},
 			InputEvent::GamepadTouch(gamepad_touch) => {

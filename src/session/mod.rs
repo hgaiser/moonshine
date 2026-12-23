@@ -444,6 +444,7 @@ impl LaunchedSession {
 				ten_bit,
 				resume,
 				controls,
+				started: std::time::Instant::now(),
 				browser: None,
 				attachment: Arc::new(AtomicU64::new(0)),
 				video_port,
@@ -623,6 +624,8 @@ pub(crate) struct ActiveSession {
 	ten_bit: bool,
 	resume: ResumeState,
 	controls: SessionControls,
+	/// When the streams started.
+	started: std::time::Instant,
 	/// The attached browser, if any.
 	browser: Option<browser::Attachment>,
 	/// Counts attachments; the client of the current one owns the sinks.
@@ -834,6 +837,31 @@ impl ActiveSession {
 	/// The game's Quick Suspend.
 	pub(crate) fn quick_suspend(&self) -> Arc<quick_suspend::QuickSuspend> {
 		self.controls.quick_suspend.clone()
+	}
+
+	/// The owner's video.
+	pub(crate) fn video(&self) -> VideoStreamHandle {
+		self.controls.video.clone()
+	}
+
+	/// What is wrong with the owner's stream now, or with a guest's.
+	pub(crate) fn problems(&self, guest: Option<&GuestLink>) -> Vec<&'static str> {
+		/// The first PING of a stream's audio comes within a second of its start.
+		const CONNECTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+		let input = guest.map_or(&*self.controls.input, |guest| &guest.input);
+		// The sound of a browser and of guests goes other ways.
+		let silent = guest.is_none()
+			&& self.browser.is_none()
+			&& self.started.elapsed() > CONNECTS_WITHIN
+			&& !self.audio_port.owner_connected();
+		[
+			(silent, "sound_not_connected"),
+			(input.pads_fail(), "controller_driver"),
+			(input.input_refused(), "input_not_allowed"),
+		]
+		.into_iter()
+		.filter_map(|(wrong, problem)| wrong.then_some(problem))
+		.collect()
 	}
 
 	/// The curtain over the start of the app.

@@ -984,7 +984,8 @@ impl Webserver {
 		fingerprint: &str,
 		permissions: Permissions,
 	) -> Result<Response<Full<Bytes>>, Refusal> {
-		use super::doctor::stepdown_target;
+		use super::doctor::{Remedy, stepdown_target};
+		use crate::session::stream::video::keep_awake;
 		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
 			return Err(Refusal::new(
 				StatusCode::FORBIDDEN,
@@ -1003,79 +1004,110 @@ impl Webserver {
 			None => None,
 		};
 		let current_kbps = || bitrate.as_ref().map_or(0, |bitrate| bitrate.kbps().0);
-		// Why the step-down cannot be applied now, if it cannot.
-		let not_eligible = |current: u32| -> Option<(&'static str, &'static str)> {
-			if !owner {
-				Some((
+		let video = match owner {
+			true => self.session_manager.owner_video().await,
+			false => None,
+		};
+		let gap_ms = || {
+			video
+				.as_ref()
+				.and_then(|video| video.keep_awake())
+				.map_or(0, |gap| gap.as_millis() as u32)
+		};
+		// What a remedy changes now: the stream's value, and why it cannot be applied, if it
+		// cannot, or the value it sets.
+		let state_of = |remedy: Remedy| -> (u32, Result<u32, (&'static str, &'static str)>) {
+			let current = match remedy {
+				Remedy::BitrateStepdown => current_kbps(),
+				Remedy::WifiKeepAwake => gap_ms(),
+			};
+			let offer = if !owner {
+				Err((
 					"not_owner",
-					"Only the device that owns the game changes the host's encoder.",
+					"Only the device that owns the game changes the host's stream.",
 				))
-			} else if self.doctor.trial().is_some() {
-				Some(("trial_active", "A step-down is in force already."))
-			} else if current == 0 {
-				Some(("bitrate_unknown", "The stream's bitrate is not known yet."))
-			} else if stepdown_target(current).is_none() {
-				Some(("at_minimum", "The bitrate is at its lowest already."))
+			} else if self.doctor.trials().iter().any(|trial| trial.remedy == remedy) {
+				Err(("trial_active", "This remedy is in force already."))
 			} else {
-				None
-			}
+				match remedy {
+					Remedy::BitrateStepdown if current == 0 => {
+						Err(("bitrate_unknown", "The stream's bitrate is not known yet."))
+					},
+					Remedy::BitrateStepdown => {
+						stepdown_target(current).ok_or(("at_minimum", "The bitrate is at its lowest already."))
+					},
+					Remedy::WifiKeepAwake if current != 0 => {
+						Err(("already_on", "The stream keeps the Wi-Fi awake already."))
+					},
+					Remedy::WifiKeepAwake => Ok(keep_awake::TRIAL_GAP.as_millis() as u32),
+				}
+			};
+			(current, offer)
 		};
 		if let Some(apply) = apply {
-			if apply.remedy != "bitrate_stepdown" {
+			let Some(remedy) = Remedy::ALL.into_iter().find(|remedy| remedy.id() == apply.remedy) else {
 				return Err(Refusal::new(
 					StatusCode::UNPROCESSABLE_ENTITY,
 					"invalid_value",
-					"Moonshine offers the bitrate step-down only.",
+					"This PC does not offer that remedy.",
 				));
-			}
-			let Some(bitrate) = &bitrate else {
-				return Err(Refusal::new(
+			};
+			let ended = || {
+				Refusal::new(
 					StatusCode::CONFLICT,
 					"no_session",
 					"This device does not stream a game.",
-				));
+				)
+			};
+			let bitrate = bitrate.as_ref().ok_or_else(ended)?;
+			let set = async |value: u32| match (remedy, &video) {
+				(Remedy::BitrateStepdown, _) => bitrate.request(value).await,
+				(Remedy::WifiKeepAwake, Some(video)) => {
+					video.set_keep_awake(keep_awake::interval(value));
+					Some(value)
+				},
+				(Remedy::WifiKeepAwake, None) => None,
 			};
 			match (apply.action.as_str(), apply.trial_id) {
 				("apply", None) => {
-					let current = current_kbps();
-					if let Some((reason, message)) = not_eligible(current) {
-						return Err(Refusal::new(StatusCode::CONFLICT, reason, message));
-					}
-					let target = stepdown_target(current).unwrap_or(current);
-					let Some(trial) = self.doctor.start_trial(current, target) else {
-						return Err(Refusal::new(
-							StatusCode::CONFLICT,
-							"trial_active",
-							"A step-down is in force already.",
-						));
-					};
-					match bitrate.request(target).await {
+					let (current, offer) = state_of(remedy);
+					let refuse = |(reason, message)| Refusal::new(StatusCode::CONFLICT, reason, message);
+					let target = offer.map_err(refuse)?;
+					let trial = self
+						.doctor
+						.start_trial(remedy, current, target)
+						.ok_or_else(|| refuse(("trial_active", "This remedy is in force already.")))?;
+					match set(target).await {
 						Some(applied) => self.doctor.set_applied(&trial.id, applied),
 						None => {
 							self.doctor.end_trial(&trial.id);
-							return Err(Refusal::new(StatusCode::CONFLICT, "no_session", "The stream ended."));
+							return Err(ended());
 						},
 					}
 				},
 				("undo", Some(id)) => {
-					let trial = self.doctor.trial().filter(|trial| trial.id == id).ok_or_else(|| {
-						Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such step-down is in force.")
-					})?;
+					let trials = self.doctor.trials();
+					let trial = trials
+						.iter()
+						.find(|trial| trial.id == id && trial.remedy == remedy)
+						.ok_or_else(|| {
+							Refusal::new(StatusCode::NOT_FOUND, "not_found", "No such remedy is in force.")
+						})?;
 					if !owner {
 						return Err(Refusal::new(
 							StatusCode::CONFLICT,
 							"not_owner",
-							"Only the device that owns the game changes the host's encoder.",
+							"Only the device that owns the game changes the host's stream.",
 						));
 					}
-					if current_kbps() != trial.applied_kbps {
+					if state_of(remedy).0 != trial.applied {
 						return Err(Refusal::new(
 							StatusCode::CONFLICT,
 							"undo_unavailable",
-							"The bitrate changed since the step-down: undoing it would overwrite that.",
+							"The setting changed since: undoing the remedy would overwrite that.",
 						));
 					}
-					bitrate.request(trial.previous_kbps).await;
+					set(trial.previous).await;
 					self.doctor.end_trial(&trial.id);
 				},
 				_ => {
@@ -1117,38 +1149,36 @@ impl Webserver {
 			},
 			None => None,
 		};
-		let active_trials: Vec<serde_json::Value> = match owner {
-			true => self
-				.doctor
-				.trial()
-				.map(|trial| {
-					json!({
-						"trial_id": trial.id,
-						"remedy": "bitrate_stepdown",
-						"applied_value": trial.applied_kbps,
-						"previous_value": trial.previous_kbps,
-						"can_undo": current == trial.applied_kbps,
-					})
-				})
-				.into_iter()
-				.collect(),
+		let trials = match owner {
+			true => self.doctor.trials(),
 			false => Vec::new(),
 		};
-		let eligible_remedies: Vec<serde_json::Value> = match role {
-			Some(_) => {
-				let mut remedy = json!({ "id": "bitrate_stepdown", "configurable": true });
-				match not_eligible(current) {
-					Some((reason, message)) => {
-						remedy["configurable"] = false.into();
-						remedy["reason"] = reason.into();
-						remedy["message"] = message.into();
-					},
-					None => remedy["target_kbps"] = stepdown_target(current).into(),
-				}
-				vec![remedy]
-			},
-			None => Vec::new(),
-		};
+		let active_trials: Vec<serde_json::Value> = trials
+			.iter()
+			.map(|trial| {
+				json!({
+					"trial_id": trial.id,
+					"remedy": trial.remedy.id(),
+					"applied_value": trial.applied,
+					"previous_value": trial.previous,
+					"can_undo": state_of(trial.remedy).0 == trial.applied,
+				})
+			})
+			.collect();
+		let eligible_remedies: Vec<serde_json::Value> = Remedy::ALL
+			.into_iter()
+			.filter(|_| role.is_some())
+			.map(|remedy| match (remedy, state_of(remedy).1) {
+				(Remedy::BitrateStepdown, Ok(target)) => {
+					json!({ "id": remedy.id(), "configurable": true, "target_kbps": target })
+				},
+				(_, Ok(_)) => json!({ "id": remedy.id(), "configurable": true }),
+				(_, Err((reason, message))) => {
+					json!({ "id": remedy.id(), "configurable": false, "reason": reason, "message": message })
+				},
+			})
+			.collect();
+		let problems = self.session_manager.stream_problems(fingerprint).await;
 		Ok(json_response(
 			StatusCode::OK,
 			&json!({
@@ -1160,6 +1190,7 @@ impl Webserver {
 				"host_stages": stages,
 				"active_trials": active_trials,
 				"eligible_remedies": eligible_remedies,
+				"problems": problems,
 			}),
 		))
 	}

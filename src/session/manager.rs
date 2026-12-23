@@ -1377,6 +1377,30 @@ impl SessionManager {
 		}
 	}
 
+	/// The video of the owner's stream, while it runs.
+	pub(crate) async fn owner_video(&self) -> Option<crate::session::stream::video::VideoStreamHandle> {
+		match self.inner.lock().await.session.as_ref() {
+			Some(SessionState::Active(active)) => Some(active.video()),
+			_ => None,
+		}
+	}
+
+	/// What is wrong with the stream of `caller` now, by Stream Doctor's names, the most
+	/// disruptive first.
+	pub(crate) async fn stream_problems(&self, caller: &str) -> Vec<&'static str> {
+		let guard = self.inner.lock().await;
+		let Some(SessionState::Active(active)) = guard.session.as_ref() else {
+			return Vec::new();
+		};
+		if guard.session_client.as_deref() == Some(caller) {
+			active.problems(None)
+		} else {
+			active
+				.guest_of(caller)
+				.map_or_else(Vec::new, |guest| active.problems(Some(&guest)))
+		}
+	}
+
 	/// The video FEC share of the streams, in percent.
 	pub(crate) async fn fec_percentage(&self) -> u8 {
 		self.inner.lock().await.video_config.fec_percentage

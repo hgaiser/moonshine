@@ -14,6 +14,9 @@ pub const DATAGRAM: [u8; 4] = *b"RLKA";
 /// The protocol version in serverinfo and DESCRIBE.
 pub const VERSION: u8 = 1;
 
+/// The gap the host fills when the player tries keep-awake during the stream.
+pub const TRIAL_GAP: Duration = Duration::from_millis(5);
+
 /// The shortest and longest gap a client may ask for, in milliseconds.
 const INTERVAL_MS: std::ops::RangeInclusive<u32> = 2..=10;
 

@@ -1,6 +1,6 @@
 //! Stream Doctor 2.0's host side (`stream/doctor`): which stage of the host lost the owner's
-//! stream time over the last [`WINDOW_SECONDS`], and the bitrate step-down, a remedy the owner
-//! applies and undoes for its stream only.
+//! stream time over the last [`WINDOW_SECONDS`], and the remedies the owner applies and undoes
+//! for its stream only: a bitrate step-down, and Wi-Fi keep-awake.
 //!
 //! The doctor reads the frame timings the video pipeline already reports for every frame. A
 //! picture is late when it took at least half a frame longer than the window's usual (median)
@@ -53,23 +53,46 @@ impl Frame {
 	}
 }
 
-/// A step-down in force.
+/// What the owner can have changed for its stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+	/// A bitrate a fifth lower, in kb/s.
+	BitrateStepdown,
+	/// Datagrams in the video's gaps, in milliseconds between them (0: none).
+	WifiKeepAwake,
+}
+
+impl Remedy {
+	pub const ALL: [Self; 2] = [Self::BitrateStepdown, Self::WifiKeepAwake];
+
+	pub fn id(self) -> &'static str {
+		match self {
+			Self::BitrateStepdown => "bitrate_stepdown",
+			Self::WifiKeepAwake => "wifi_keep_awake",
+		}
+	}
+}
+
+/// A remedy in force.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trial {
 	pub id: String,
-	pub applied_kbps: u32,
-	pub previous_kbps: u32,
+	pub remedy: Remedy,
+	pub applied: u32,
+	pub previous: u32,
 }
 
 #[derive(Default)]
 struct State {
 	stream: Option<StreamInfo>,
 	frames: VecDeque<Frame>,
-	trial: Option<Trial>,
-	trials: u64,
+	/// At most one of each remedy.
+	trials: Vec<Trial>,
+	/// How many there were, for their ids.
+	started: u64,
 }
 
-/// The owner's stream's frame timings, and the step-down in force.
+/// The owner's stream's frame timings, and the remedies in force.
 #[derive(Default)]
 pub struct Doctor {
 	state: Mutex<State>,
@@ -104,7 +127,7 @@ impl Doctor {
 			StreamEvent::Started(info) => {
 				*state = State {
 					stream: Some(info),
-					trials: state.trials,
+					started: state.started,
 					..State::default()
 				};
 			},
@@ -121,7 +144,7 @@ impl Doctor {
 			},
 			StreamEvent::Stopped => {
 				*state = State {
-					trials: state.trials,
+					started: state.started,
 					..State::default()
 				};
 			},
@@ -144,41 +167,39 @@ impl Doctor {
 		(Some(stream), host_stages(&frames, stream.fps, now))
 	}
 
-	/// The step-down in force.
-	pub fn trial(&self) -> Option<Trial> {
-		self.state.lock().unwrap().trial.clone()
+	/// The remedies in force.
+	pub fn trials(&self) -> Vec<Trial> {
+		self.state.lock().unwrap().trials.clone()
 	}
 
-	/// Start a step-down from `previous_kbps` to `applied_kbps`, unless one is in force.
-	pub fn start_trial(&self, previous_kbps: u32, applied_kbps: u32) -> Option<Trial> {
+	/// Start `remedy`, which changes `previous` to `applied`, unless it is in force.
+	pub fn start_trial(&self, remedy: Remedy, previous: u32, applied: u32) -> Option<Trial> {
 		let mut state = self.state.lock().unwrap();
-		if state.trial.is_some() || state.stream.is_none() {
+		if state.trials.iter().any(|trial| trial.remedy == remedy) || state.stream.is_none() {
 			return None;
 		}
-		state.trials += 1;
+		state.started += 1;
 		let trial = Trial {
-			id: format!("t-{}", state.trials),
-			applied_kbps,
-			previous_kbps,
+			id: format!("t-{}", state.started),
+			remedy,
+			applied,
+			previous,
 		};
-		state.trial = Some(trial.clone());
+		state.trials.push(trial.clone());
 		Some(trial)
 	}
 
-	/// The bitrate the encoder took for step-down `id`.
-	pub fn set_applied(&self, id: &str, applied_kbps: u32) {
+	/// What the stream took for trial `id`.
+	pub fn set_applied(&self, id: &str, applied: u32) {
 		let mut state = self.state.lock().unwrap();
-		if let Some(trial) = state.trial.as_mut().filter(|trial| trial.id == id) {
-			trial.applied_kbps = applied_kbps;
+		if let Some(trial) = state.trials.iter_mut().find(|trial| trial.id == id) {
+			trial.applied = applied;
 		}
 	}
 
-	/// End the step-down `id`.
+	/// End the trial `id`.
 	pub fn end_trial(&self, id: &str) {
-		let mut state = self.state.lock().unwrap();
-		if state.trial.as_ref().is_some_and(|trial| trial.id == id) {
-			state.trial = None;
-		}
+		self.state.lock().unwrap().trials.retain(|trial| trial.id != id);
 	}
 }
 
@@ -294,9 +315,10 @@ mod tests {
 	}
 
 	#[test]
-	fn one_trial_at_a_time_while_a_stream_runs() {
+	fn one_trial_of_a_remedy_while_a_stream_runs() {
+		const STEPDOWN: Remedy = Remedy::BitrateStepdown;
 		let doctor = Doctor::default();
-		assert!(doctor.start_trial(20_000, 16_000).is_none());
+		assert!(doctor.start_trial(STEPDOWN, 20_000, 16_000).is_none());
 		doctor.state.lock().unwrap().stream = Some(StreamInfo {
 			width: 1920,
 			height: 1080,
@@ -306,16 +328,18 @@ mod tests {
 			dynamic_range: Default::default(),
 			chroma_sampling_type: Default::default(),
 		});
-		let trial = doctor.start_trial(20_000, 16_000).unwrap();
+		let trial = doctor.start_trial(STEPDOWN, 20_000, 16_000).unwrap();
 		assert_eq!(trial.id, "t-1");
-		assert!(doctor.start_trial(16_000, 12_800).is_none());
+		assert!(doctor.start_trial(STEPDOWN, 16_000, 12_800).is_none());
+		// Another remedy runs beside it.
+		let other = doctor.start_trial(Remedy::WifiKeepAwake, 0, 5).unwrap();
+		assert_eq!(other.id, "t-2");
 		doctor.end_trial("t-9");
-		assert!(doctor.trial().is_some());
+		assert_eq!(doctor.trials(), [trial, other.clone()]);
 		doctor.end_trial("t-1");
-		assert!(doctor.trial().is_none());
-		// A new stream ends the trial.
-		doctor.start_trial(20_000, 16_000).unwrap();
+		assert_eq!(doctor.trials(), [other]);
+		// A new stream ends the trials.
 		doctor.record(StreamEvent::Stopped, Instant::now());
-		assert!(doctor.trial().is_none());
+		assert!(doctor.trials().is_empty());
 	}
 }

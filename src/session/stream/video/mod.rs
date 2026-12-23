@@ -623,6 +623,8 @@ pub(crate) struct VideoStreamHandle {
 	counters: Arc<pipeline_rates::PipelineCounters>,
 	/// The times of its pictures on the host.
 	timing: Arc<host_timing::HostTiming>,
+	/// Fills the video's gaps with keep-awake datagrams.
+	keep_awake: watch::Sender<Option<std::time::Duration>>,
 	/// The stream's share of video FEC in percent.
 	fec_percent: Arc<AtomicU8>,
 	/// What the rate controller starts from.
@@ -739,6 +741,16 @@ impl VideoStreamHandle {
 	/// Frame counts of the pipeline's stages.
 	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
 		&self.counters
+	}
+
+	/// The gap after which keep-awake datagrams fill in, if they do.
+	pub fn keep_awake(&self) -> Option<std::time::Duration> {
+		*self.keep_awake.borrow()
+	}
+
+	/// Fill the video's gaps from now on, or no more (`None`).
+	pub fn set_keep_awake(&self, gap: Option<std::time::Duration>) {
+		self.keep_awake.send_replace(gap);
 	}
 
 	/// The times of the stream's pictures on the host.
@@ -966,6 +978,7 @@ impl VideoPort {
 		let send_log = Arc::new(congestion::SendLog::new());
 		let counters = context.counters.clone();
 		let timing = context.timing.clone();
+		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
 		let fec_percent = match context.fec_choice {
 			client_fec::FecChoice::Fixed(percent) => percent,
 			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
@@ -1002,7 +1015,7 @@ impl VideoPort {
 			send_log.clone(),
 			timing.clone(),
 			context.encrypt_video,
-			context.wifi_keep_awake,
+			keep_awake_rx,
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1037,6 +1050,7 @@ impl VideoPort {
 			send_log,
 			counters,
 			timing,
+			keep_awake,
 			fec_percent: fec_percent_shared,
 			rate_config,
 			audio_repeats: Default::default(),
@@ -1087,7 +1101,7 @@ fn spawn_handle_video_packets(
 	send_log: Arc<congestion::SendLog>,
 	timing: Arc<host_timing::HostTiming>,
 	encrypted: bool,
-	keep_awake: Option<std::time::Duration>,
+	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1108,15 +1122,16 @@ fn spawn_handle_video_packets(
 		let mut sink_open = true;
 		// When the last datagram went to the client, for the keep-awake datagrams.
 		let mut last_send = tokio::time::Instant::now();
-		if let Some(gap) = keep_awake {
+		if let Some(gap) = *keep_awake.borrow() {
 			tracing::info!(
 				"Filling video gaps of {} ms with keep-awake datagrams.",
 				gap.as_millis()
 			);
 		}
 		while !stop_session_manager.is_shutdown_triggered() {
-			let fill =
-				keep_awake.filter(|_| client_address.is_some() && matches!(*sink.borrow(), VideoSink::GameStream));
+			let fill = keep_awake
+				.borrow()
+				.filter(|_| client_address.is_some() && matches!(*sink.borrow(), VideoSink::GameStream));
 			tokio::select! {
 				_ = tokio::time::sleep_until(last_send + fill.unwrap_or_default()), if fill.is_some() => {
 					if let Some(addr) = client_address {
@@ -1124,6 +1139,8 @@ fn spawn_handle_video_packets(
 					}
 					last_send = tokio::time::Instant::now();
 				},
+				// A change of the gap: the next turn waits for it.
+				Ok(()) = keep_awake.changed() => {},
 				changed = sink.changed(), if sink_open => {
 					if changed.is_err() {
 						sink_open = false;
@@ -1261,7 +1278,7 @@ mod tests {
 			Arc::new(congestion::SendLog::new()),
 			Default::default(),
 			false,
-			None,
+			watch::channel(None).1,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1292,7 +1309,7 @@ mod tests {
 			Arc::new(congestion::SendLog::new()),
 			Default::default(),
 			false,
-			None,
+			watch::channel(None).1,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

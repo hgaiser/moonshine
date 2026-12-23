@@ -119,6 +119,11 @@ impl PingRoutes {
 }
 
 impl ClientAddress {
+	/// The address of the client's newest PING, for others to look at.
+	pub(crate) fn watch(&self) -> watch::Receiver<Option<SocketAddr>> {
+		self.receiver.clone()
+	}
+
 	/// The address of the client's newest PING, if one came.
 	pub(crate) fn current(&self) -> Option<SocketAddr> {
 		*self.receiver.borrow()
