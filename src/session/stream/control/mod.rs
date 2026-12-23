@@ -26,6 +26,8 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::cipher::Aead;
 use crate::session::stream::video::VideoStreamHandle;
+use crate::session::stream::video::host_timing::{self, CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
+use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 
 pub(crate) mod capture_timing;
 pub(crate) mod clipboard;
@@ -637,6 +639,34 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			kind: repeat_input::INPUT_REPEAT_MESSAGE,
 			body,
 		} => return GuestEvent::Input(guest.repeat_input.message(body)),
+		ControlMessage::Extension {
+			kind: PIPELINE_RATES_MESSAGE,
+			body,
+		} => {
+			if let Ok(interval) = pipeline_rates::parse_request(body) {
+				guest.pipeline_rates =
+					interval.map(|interval| RateReports::new(interval, video.counters(), std::time::Instant::now()));
+			}
+		},
+		ControlMessage::Extension {
+			kind: HOST_TIMING_MESSAGE,
+			body,
+		} => {
+			if let Some(request) = host_timing::Request::parse(body) {
+				video.timing().request(request);
+			}
+		},
+		ControlMessage::Extension {
+			kind: CLOCK_SYNC_MESSAGE,
+			body,
+		} => {
+			if let Some(body) = video.timing().clock_reply(body, std::time::Instant::now()) {
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: CLOCK_SYNC_MESSAGE,
+					body,
+				});
+			}
+		},
 		ControlMessage::Extension { kind, body } => {
 			guest.rate.handle(kind, body);
 		},
@@ -802,7 +832,7 @@ async fn run_control_loop(
 	// Input that the client repeats until it is confirmed.
 	let mut repeat_input = repeat_input::RepeatInput::default();
 	let mut send_hdr_mode = false;
-	// The answer to a capture clock probe, sent after the event is handled.
+	// The answer to a clock probe, sent after the event is handled.
 	let mut clock_reply = None;
 	let mut audio_triggered = false;
 	// The state of the app's start, for a client that covers the stream until the window is up.
@@ -987,6 +1017,24 @@ async fn run_control_loop(
 		// The guests' feedback goes to each guest, with its keys.
 		for (peer_id, guest) in guests.iter_mut() {
 			guest.rate.poll_http();
+			let now = std::time::Instant::now();
+			let video = &guest.link.video;
+			if let Some(report) = guest
+				.pipeline_rates
+				.as_mut()
+				.and_then(|reports| reports.poll(video.counters(), now))
+			{
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: PIPELINE_RATES_MESSAGE,
+					body: report.to_vec(),
+				});
+			}
+			if let Some(body) = video.timing().report(now) {
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: HOST_TIMING_MESSAGE,
+					body,
+				});
+			}
 			while let Ok(command) = guest.feedback_rx.try_recv() {
 				let key = guest.link.keys_rx.borrow().clone();
 				send_to_peer(
@@ -1006,7 +1054,7 @@ async fn run_control_loop(
 			let Some(peer_id) = connected_peer else {
 				continue;
 			};
-			tracing::debug!("Sending control feedback command: {command:?}");
+			tracing::trace!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let key = context.keys_rx.borrow().clone();
 			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
@@ -1231,7 +1279,15 @@ async fn run_control_loop(
 						kind: capture_timing::CLOCK_REQUEST_MESSAGE,
 						body,
 					} if context.capture_timing => {
-						clock_reply = capture_timing::clock_reply(body, std::time::Instant::now());
+						let reply = capture_timing::clock_reply(body, std::time::Instant::now());
+						clock_reply = reply.map(|reply| (capture_timing::CLOCK_REPLY_MESSAGE, reply.to_vec()));
+					},
+					ControlMessage::Extension {
+						kind: CLOCK_SYNC_MESSAGE,
+						body,
+					} => {
+						let reply = video_handle.timing().clock_reply(body, std::time::Instant::now());
+						clock_reply = reply.map(|reply| (CLOCK_SYNC_MESSAGE, reply));
 					},
 					ControlMessage::Extension {
 						kind: crate::dvr::message::MESSAGE,
@@ -1339,14 +1395,10 @@ async fn run_control_loop(
 			}
 		}
 
-		if let Some(reply) = clock_reply.take()
+		if let Some((kind, body)) = clock_reply.take()
 			&& let Some(peer_id) = connected_peer
 		{
-			let payload = FeedbackCommand::Extension {
-				kind: capture_timing::CLOCK_REPLY_MESSAGE,
-				body: reply.to_vec(),
-			}
-			.as_packet();
+			let payload = FeedbackCommand::Extension { kind, body }.as_packet();
 			let key = context.keys_rx.borrow().clone();
 			send_to_peer_as(
 				&mut host,

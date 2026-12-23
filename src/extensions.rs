@@ -26,6 +26,7 @@ use crate::session::stream::control::repeat_input::{INPUT_REPEAT_MESSAGE, INPUT_
 use crate::session::stream::control::text_field::TEXT_FIELD_MESSAGE;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
+use crate::session::stream::video::host_timing::{CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
 use crate::session::stream::video::link_notice::LINK_NOTICE_MESSAGE;
 use crate::session::stream::video::pipeline_rates::PIPELINE_RATES_MESSAGE;
 use crate::session::stream::video::rate::RATE_CHANGE_MESSAGE;
@@ -293,6 +294,8 @@ const CONTROL_IDS: &[u16] = &[
 	KEYBOARD_LAYOUT_MESSAGE,
 	TEXT_FIELD_MESSAGE,
 	PIPELINE_RATES_MESSAGE,
+	HOST_TIMING_MESSAGE,
+	CLOCK_SYNC_MESSAGE,
 	FEC_REPORT_MESSAGE,
 	DISPLAY_CAPS_MESSAGE,
 ];
@@ -331,6 +334,8 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String {
 	// Client roaming, wire format version 1.
 	let mut lines = String::from("a=x-rl-roaming:1\n");
+	// SETUP requests together: each has a connection and an answer of its own.
+	lines.push_str("a=x-rl-rtsp-parallel:1\n");
 	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
 	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
 	lines.push_str("a=x-rl-video.fecGf16:1\n");
@@ -520,7 +525,7 @@ mod tests {
 	fn every_launch_lists_roaming_and_its_messages() {
 		assert_eq!(
 			describe_lines(&LaunchExtensions::default(), &ADAPTIVE),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538\n"
+			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5538\n"
 		);
 		assert!(!describe_lines(&LaunchExtensions::default(), &super::HostOffers::default()).contains("0x5538"));
 	}
@@ -532,7 +537,7 @@ mod tests {
 		assert!(params.is_empty());
 		assert_eq!(
 			describe_lines(&launch, &ADAPTIVE),
-			"a=x-rl-roaming:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5539,0x5531,0x5538,0x553C\n"
+			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5538,0x553C\n"
 		);
 	}
 

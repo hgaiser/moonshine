@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use super::FeedbackCommand;
 use super::input::InputHandler;
 use crate::clients::Permissions;
+use crate::session::stream::video::pipeline_rates;
 
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::frame::HdrModeState;
@@ -239,6 +240,8 @@ pub(crate) struct ConnectedGuest {
 	pub rate: super::guest_rate::GuestRate,
 	/// Its input that it repeats until it is confirmed.
 	pub repeat_input: super::repeat_input::RepeatInput,
+	/// The reports of its stream's frame rates, once it asked for them.
+	pub pipeline_rates: Option<pipeline_rates::RateReports>,
 }
 
 impl ConnectedGuest {
@@ -251,6 +254,7 @@ impl ConnectedGuest {
 			hdr_mode,
 			rate,
 			repeat_input: Default::default(),
+			pipeline_rates: None,
 			sequence_number: 0,
 			last_seen: Instant::now(),
 			started: false,

@@ -19,6 +19,7 @@ pub(crate) mod congestion;
 pub(crate) mod frame_hub;
 mod gf16;
 mod gso_socket;
+pub(crate) mod host_timing;
 pub(crate) mod http_bitrate;
 pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
@@ -549,6 +550,9 @@ pub struct VideoStreamContext {
 	/// Frame counts of the pipeline's stages, for the client's statistics.
 	pub counters: Arc<pipeline_rates::PipelineCounters>,
 
+	/// The times of its pictures on the host.
+	pub timing: Arc<host_timing::HostTiming>,
+
 	/// The share of video FEC the client asked for at launch.
 	pub fec_choice: client_fec::FecChoice,
 
@@ -617,6 +621,8 @@ pub(crate) struct VideoStreamHandle {
 	send_log: Arc<congestion::SendLog>,
 	/// Frame counts of the pipeline's stages.
 	counters: Arc<pipeline_rates::PipelineCounters>,
+	/// The times of its pictures on the host.
+	timing: Arc<host_timing::HostTiming>,
 	/// The stream's share of video FEC in percent.
 	fec_percent: Arc<AtomicU8>,
 	/// What the rate controller starts from.
@@ -733,6 +739,11 @@ impl VideoStreamHandle {
 	/// Frame counts of the pipeline's stages.
 	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
 		&self.counters
+	}
+
+	/// The times of the stream's pictures on the host.
+	pub fn timing(&self) -> &host_timing::HostTiming {
+		&self.timing
 	}
 
 	/// The client's display changed: HDR content that declares no metadata gets this display's.
@@ -954,6 +965,7 @@ impl VideoPort {
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
 		let counters = context.counters.clone();
+		let timing = context.timing.clone();
 		let fec_percent = match context.fec_choice {
 			client_fec::FecChoice::Fixed(percent) => percent,
 			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
@@ -988,6 +1000,7 @@ impl VideoPort {
 			stop.clone(),
 			sink_rx.clone(),
 			send_log.clone(),
+			timing.clone(),
 			context.encrypt_video,
 			context.wifi_keep_awake,
 		);
@@ -1023,6 +1036,7 @@ impl VideoPort {
 			rate_tx,
 			send_log,
 			counters,
+			timing,
 			fec_percent: fec_percent_shared,
 			rate_config,
 			audio_repeats: Default::default(),
@@ -1071,6 +1085,7 @@ fn spawn_handle_video_packets(
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
+	timing: Arc<host_timing::HostTiming>,
 	encrypted: bool,
 	keep_awake: Option<std::time::Duration>,
 ) {
@@ -1127,7 +1142,7 @@ fn spawn_handle_video_packets(
 							// Taking the batch frees its frame's in-flight slot, so a slow
 							// send doesn't hold back encoding; a stall still fills the
 							// slots with the batches queued behind it.
-							let (epoch, payload) = batch.into_parts();
+							let (epoch, payload, encoded) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
 							if epoch < reset_epoch {
@@ -1173,6 +1188,9 @@ fn spawn_handle_video_packets(
 								last_send = tokio::time::Instant::now();
 								match sent {
 									Ok(failed_chunks) => {
+										if let Some(encoded) = encoded {
+											timing.sent(encoded, now, last_send.into_std());
+										}
 										if failed_chunks > 0
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
@@ -1241,6 +1259,7 @@ mod tests {
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
+			Default::default(),
 			false,
 			None,
 		);
@@ -1271,6 +1290,7 @@ mod tests {
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
+			Default::default(),
 			false,
 			None,
 		);

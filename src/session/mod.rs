@@ -959,6 +959,7 @@ mod tests {
 				display_luminance: None,
 				dvr: None,
 				wifi_keep_awake: None,
+				timing: Default::default(),
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,

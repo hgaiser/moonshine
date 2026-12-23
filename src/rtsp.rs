@@ -622,6 +622,7 @@ impl RtspServer {
 			audio_bitrate: None,
 			audio_repeat_bps: None,
 			counters: Default::default(),
+			timing: Default::default(),
 			fec_choice,
 			acknowledged_references,
 			fec_percent: Default::default(),

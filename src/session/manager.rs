@@ -1112,6 +1112,7 @@ impl SessionManager {
 			audio_bitrate: None,
 			audio_repeat_bps: None,
 			counters: Default::default(),
+			timing: Default::default(),
 			fec_choice: Default::default(),
 			acknowledged_references: false,
 			fec_percent: Default::default(),

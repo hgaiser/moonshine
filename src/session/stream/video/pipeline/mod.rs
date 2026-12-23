@@ -8,6 +8,7 @@ mod dmabuf;
 mod encoder;
 mod fence;
 mod hdr_sei;
+mod slow_game;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
@@ -26,8 +27,11 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
+use slow_game::SlowGame;
+
 use crate::session::stream::control::capture_timing;
 use crate::session::stream::video::gf16;
+use crate::session::stream::video::host_timing::Encoded;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
 use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{
@@ -337,6 +341,8 @@ struct InFlightGuard(Arc<AtomicUsize>);
 pub(super) struct PacketBatch {
 	epoch: u32,
 	payload: BatchPayload,
+	/// The times of a new picture, for a client that wants them.
+	timing: Option<Encoded>,
 	in_flight: InFlightGuard,
 }
 
@@ -350,13 +356,13 @@ pub(super) enum BatchPayload {
 
 impl PacketBatch {
 	/// Release the frame's in-flight slot and return the reset epoch the frame
-	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its payload.
+	/// was packetized in (see [`ConsumerMessage::ResetCounters`]), its payload and its times.
 	///
 	/// The slot is released here, when the sender dequeues the batch, not when
 	/// its shards are sent or leave the host.
-	pub(super) fn into_parts(self) -> (u32, BatchPayload) {
+	pub(super) fn into_parts(self) -> (u32, BatchPayload, Option<Encoded>) {
 		drop(self.in_flight);
-		(self.epoch, self.payload)
+		(self.epoch, self.payload, self.timing)
 	}
 
 	/// An empty batch holding a new in-flight slot, as the encoding thread and
@@ -367,6 +373,7 @@ impl PacketBatch {
 		Self {
 			epoch: 0,
 			payload: BatchPayload::Shards(ShardBatch::empty()),
+			timing: None,
 			in_flight: InFlightGuard(in_flight.clone()),
 		}
 	}
@@ -411,7 +418,6 @@ async fn run_packet_consumer(
 	let mut latency_samples: Vec<LatencySample> = Vec::with_capacity(512);
 	let mut last_summary_time = std::time::Instant::now();
 	let frame_interval_us = 1_000_000_000 / ctx.fps_millihz.max(1) as u128;
-	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
 	// When the DVR last asked for a keyframe.
 	let mut dvr_asked: Option<std::time::Instant> = None;
@@ -485,7 +491,7 @@ async fn run_packet_consumer(
 		let is_key_frame = packet.key_frame;
 
 		// Clients take the RTP timestamp (90 kHz) as the frame's presentation time.
-		let epoch = *epoch.get_or_insert(frame_context.created_at);
+		let epoch = ctx.timing.epoch(frame_context.created_at);
 		let since_epoch = frame_context.created_at.duration_since(epoch);
 		// A re-encoded frame is stamped when it is encoded, which can be later
 		// than the capture time of a frame still in the queue.
@@ -589,6 +595,14 @@ async fn run_packet_consumer(
 		let batch = PacketBatch {
 			epoch: reset_epoch,
 			payload,
+			// A picture that is sent again has no capture of its own.
+			timing: (frame_context.sequence.is_some() && ctx.timing.reports()).then(|| Encoded {
+				frame: frame_number,
+				captured_at: frame_context.created_at,
+				capture: frame_context.channel_wait,
+				queue: frame_context.submitted_at.duration_since(frame_context.created_at),
+				encode: encode_wait_dur,
+			}),
 			in_flight: in_flight_slot,
 		};
 		if packet_tx.send(batch).await.is_err() {
@@ -1194,6 +1208,8 @@ impl VideoPipelineInner {
 		let mut wanted = shape;
 		// The rate the frames come at, for the encoder's budget of each frame.
 		let mut content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
+		// The pictures of a slower game, for a client that wants them on every beat.
+		let mut slow_game = SlowGame::new(frame_interval);
 
 		// The metadata of HDR content that declares none.
 		let mut hdr_fallback = HdrMetadata::fallback_for(ctx.display_luminance);
@@ -1325,22 +1341,42 @@ impl VideoPipelineInner {
 			);
 
 			// Try to receive a frame from compositor (with timeout).
-			let received_frame = match frames.recv_timeout(frame_interval) {
+			let repeat_at = slow_game.due().filter(|_| ctx.timing.repeats() && !away);
+			let wait = repeat_at.map_or(frame_interval, |at| {
+				at.saturating_duration_since(std::time::Instant::now())
+					.min(frame_interval)
+			});
+			let received_frame = match frames.recv_timeout(wait) {
 				Ok(frame) => Some(frame),
 				Err(ferriscope::RecvTimeoutError::Timeout) => {
 					// No frame received within timeout.
+					// A slower game's picture goes again on the beats between two new ones. It is
+					// less important than a new one, so not while the encoder or the network lags.
+					let beat = repeat_at
+						.filter(|at| *at <= std::time::Instant::now())
+						.and_then(|_| slow_game.repeat())
+						.filter(|_| in_flight.load(Ordering::Relaxed) + 1 < MAX_FRAMES_IN_FLIGHT);
 					// If the client waits for an IDR or a recovery frame, re-encode the
 					// last frame, which the encoder still holds in its input image.
-					if (pending_idr || pending_recovery) && has_encoded && !away {
-						tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
-						// Use current time as created_at for the re-encoded IDR (no actual frame).
+					if (pending_idr || pending_recovery || beat.is_some()) && has_encoded && !away {
 						let now = std::time::Instant::now();
+						if beat.is_some() {
+							// The encoder budgets for these too.
+							if let Some(fps_millihz) = content_rate.frame(now)
+								&& let Err(e) = encoder.set_frame_rate(fps_millihz)
+							{
+								tracing::warn!("The encoder did not take a frame rate of {fps_millihz} mHz: {e}");
+							}
+						} else {
+							tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
+						}
 						match encoder.repeat() {
 							Ok(future) => {
 								let submitted_at = std::time::Instant::now();
 								let inject_hdr = injects_hdr(&encoder);
 								let frame_context = FrameContext {
-									created_at: now,
+									// The time of its beat, or for an IDR (no actual frame) the current time.
+									created_at: beat.unwrap_or(now).min(now),
 									sequence: None,
 									channel_wait: std::time::Duration::ZERO,
 									import: std::time::Duration::ZERO,
@@ -1436,6 +1472,7 @@ impl VideoPipelineInner {
 				let (width, height) = (dmabuf.width(), dmabuf.height());
 				let captured_at = frame.info.captured_at;
 				let sequence = frame.info.sequence;
+				slow_game.picture(captured_at, t1_received);
 
 				tracing::trace!(
 					"Received frame: format=0x{fourcc:08X}, modifier={modifier:#x}, {width}x{height}, planes={}",
@@ -1547,6 +1584,7 @@ impl VideoPipelineInner {
 					shape = next;
 					content_rate = content_rate::ContentRate::new(shape.fps_millihz, std::time::Instant::now());
 					frame_interval = std::time::Duration::from_secs_f64(1000.0 / f64::from(shape.fps_millihz.max(1)));
+					slow_game = SlowGame::new(frame_interval);
 					// The new encoder numbers its frames from 0; the client's frame indices carry on.
 					frame_number_base = frame_number_base.wrapping_sub(submitted_count);
 					submitted_count = 0;

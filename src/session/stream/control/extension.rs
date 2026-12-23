@@ -20,6 +20,7 @@ use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
+use crate::session::stream::video::host_timing::{self, HOST_TIMING_MESSAGE};
 use crate::session::stream::video::http_bitrate::BitrateRequest;
 use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
@@ -211,6 +212,7 @@ impl Extensions {
 		}
 		self.rate_reports = None;
 		self.link_notices = None;
+		self.video.timing().request(host_timing::Request::default());
 		if self.text_fields.on() {
 			self.text_fields.set(false);
 			self.compositor.set_text_field_reports(false);
@@ -299,7 +301,7 @@ impl Extensions {
 		}
 	}
 
-	/// A message that is due now: a link notice, or the pipeline's frame rates.
+	/// A message that is due now: a link notice, the pictures' times, or the pipeline's frame rates.
 	pub fn due(&mut self, now: std::time::Instant) -> Option<FeedbackCommand> {
 		if let Some(notices) = self.link_notices.as_mut() {
 			let notice = self.rate.link_notice();
@@ -311,10 +313,20 @@ impl Extensions {
 				});
 			}
 		}
-		let report = self.rate_reports.as_mut()?.poll(self.video.counters(), now)?;
+		if let Some(report) = self
+			.rate_reports
+			.as_mut()
+			.and_then(|reports| reports.poll(self.video.counters(), now))
+		{
+			return Some(FeedbackCommand::Extension {
+				kind: PIPELINE_RATES_MESSAGE,
+				body: report.to_vec(),
+			});
+		}
+		let body = self.video.timing().report(now)?;
 		Some(FeedbackCommand::Extension {
-			kind: PIPELINE_RATES_MESSAGE,
-			body: report.to_vec(),
+			kind: HOST_TIMING_MESSAGE,
+			body,
 		})
 	}
 
@@ -392,6 +404,13 @@ impl Extensions {
 			PHASE_REPORT_MESSAGE => self.phase(body),
 			KEYBOARD_LAYOUT_MESSAGE => self.keyboard_layout(body),
 			PIPELINE_RATES_MESSAGE => self.pipeline_rates(body),
+			HOST_TIMING_MESSAGE => match host_timing::Request::parse(body) {
+				Some(request) => {
+					tracing::debug!("Client asks for the pictures' times: {request:?}");
+					self.video.timing().request(request);
+				},
+				None => tracing::debug!("Ignoring an invalid timing request of {} bytes.", body.len()),
+			},
 			FEC_REPORT_MESSAGE => self.fec_report(body),
 			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
 			TEXT_FIELD_MESSAGE => self.text_field_request(body),
