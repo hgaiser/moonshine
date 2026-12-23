@@ -23,6 +23,7 @@ pub mod heroic;
 pub mod lutris;
 pub mod manager;
 pub mod steam;
+pub mod store;
 
 pub use manager::ApplicationManager;
 

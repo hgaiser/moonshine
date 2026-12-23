@@ -816,7 +816,13 @@ impl Webserver {
 			},
 		};
 
-		let boxart_path = match &application.boxart {
+		let hero = params.remove("AssetType").and_then(|kind| kind.parse().ok()) == Some(ASSET_HERO);
+		let picture = if hero {
+			application.store.as_ref().and_then(|store| store.hero.as_ref())
+		} else {
+			application.boxart.as_ref()
+		};
+		let boxart_path = match picture {
 			Some(boxart) => boxart,
 			None => {
 				let message = format!("No boxart defined for app '{}'.", application.title);
@@ -850,6 +856,20 @@ impl Webserver {
 				return bad_request(message);
 			},
 		};
+
+		// The wide picture goes as it is: only Nightjar asks for it.
+		if hero {
+			let kind = match image::guess_format(&image_bytes) {
+				Ok(ImageFormat::Png) => "image/png",
+				Ok(ImageFormat::Jpeg) => "image/jpeg",
+				_ => return bad_request("The picture is not a PNG or JPEG.".to_string()),
+			};
+			let mut response = Response::new(Full::new(Bytes::from(image_bytes)));
+			response
+				.headers_mut()
+				.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+			return response;
+		}
 
 		let asset = match image::load_from_memory(&image_bytes) {
 			Ok(asset) => asset,
@@ -1894,6 +1914,11 @@ fn xml_error(status_code: u16, message: &str) -> Response<Full<Bytes>> {
 		},
 	}
 }
+
+/// The `AssetType` of an app's box art, as every client asks for it.
+const ASSET_COVER: u32 = 2;
+/// The `AssetType` of a game's wide picture. Only the native library names it.
+const ASSET_HERO: u32 = 3;
 
 const BOXART_WIDTH: u32 = 600;
 const BOXART_HEIGHT: u32 = 801;

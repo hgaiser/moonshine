@@ -169,6 +169,7 @@ fn parse_desktop_application(
 		profile: config.profile.clone(),
 		host_gamepads: false,
 		stream_limits: Default::default(),
+		store: None,
 		title,
 		boxart,
 		command,

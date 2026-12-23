@@ -81,6 +81,9 @@ pub struct ApplicationConfig {
 	/// Limits on the application's stream, whatever the client asks for (`[application.stream_limits]`).
 	#[serde(default, skip_serializing_if = "StreamLimits::is_empty")]
 	pub stream_limits: StreamLimits,
+	/// The game in its store, for one that a scanner found.
+	#[serde(skip)]
+	pub store: Option<crate::app_scanner::store::StoreGame>,
 }
 
 /// Limits the PC sets on an application's stream, whatever the client asks for. Nightjar shows
@@ -166,6 +169,7 @@ impl Default for ApplicationConfig {
 			profile: None,
 			host_gamepads: false,
 			stream_limits: StreamLimits::default(),
+			store: None,
 		}
 	}
 }

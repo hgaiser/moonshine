@@ -462,6 +462,7 @@ fn build_application(
 		profile: config.profile.clone(),
 		host_gamepads: false,
 		stream_limits: Default::default(),
+		store: None,
 		title: title.to_string(),
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),

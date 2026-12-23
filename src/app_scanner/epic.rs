@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
+use crate::app_scanner::store::StoreGame;
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -311,6 +312,7 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 			profile: config.profile.clone(),
 			host_gamepads: false,
 			stream_limits: Default::default(),
+			store: Some(StoreGame::new("epic", app_name.as_str())),
 			title,
 			boxart,
 			command,

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use steamlocate::SteamDir;
 use walkdir::WalkDir;
 
+use super::store::{SteamFiles, StoreGame};
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
 use crate::session::application::ApplicationConfig;
 
@@ -101,6 +102,21 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				continue;
 			}
 
+			let game_dir = Path::new(&library_root)
+				.join("appcache/librarycache")
+				.join(app.app_id.to_string());
+			let store = StoreGame {
+				hero: search_file(&game_dir, "library_hero.jpg"),
+				steam: Some(SteamFiles {
+					root: library_root.clone(),
+					manifest: library
+						.path()
+						.join("steamapps")
+						.join(format!("appmanifest_{}.acf", app.app_id)),
+				}),
+				..StoreGame::new("steam", app.app_id.to_string())
+			};
+
 			// Build the ApplicationConfig.
 			let mut application = ApplicationConfig {
 				title,
@@ -122,12 +138,10 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				profile: config.profile.clone(),
 				host_gamepads: false,
 				stream_limits: Default::default(),
+				store: Some(store),
 			};
 
 			// Search for boxart.
-			let game_dir = Path::new(&library_root)
-				.join("appcache/librarycache")
-				.join(app.app_id.to_string());
 			if let Some(boxart) =
 				search_file(&game_dir, "library_600x900.jpg").or_else(|| search_file(&game_dir, "library_capsule.jpg"))
 			{

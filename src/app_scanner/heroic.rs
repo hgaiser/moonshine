@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
+use crate::app_scanner::store::{Played, StoreGame};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,7 +215,10 @@ pub(crate) fn source_fingerprint(config: &HeroicApplicationScannerConfig) -> Sou
 	fingerprint(&[config_dir], SOURCE_FILES_MAX_DEPTH, |path| {
 		let filename = path.file_name().and_then(|filename| filename.to_str());
 		filename.is_some_and(|filename| {
-			filename.ends_with(LIBRARY_SUFFIX) || filename == "library.json" || filename == "installed.json"
+			filename.ends_with(LIBRARY_SUFFIX)
+				|| filename == "library.json"
+				|| filename == "installed.json"
+				|| filename == TIMESTAMPS
 		})
 	})
 }
@@ -230,6 +234,7 @@ pub(crate) fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) 
 		return Ok(Vec::new());
 	}
 
+	let timestamps = read_timestamps(&config_dir);
 	let mut applications = Vec::new();
 	let mut skipped = 0;
 	let mut dlc = 0;
@@ -269,10 +274,19 @@ pub(crate) fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) 
 
 			let boxart = find_boxart(&config_dir, &game);
 
+			let store = store_source(runner).map(|source| StoreGame {
+				played: timestamps
+					.get(&game.app_name)
+					.map(Timestamps::played)
+					.unwrap_or_default(),
+				..StoreGame::new(source, game.app_name.as_str())
+			});
+
 			let application = ApplicationConfig {
 				profile: config.profile.clone(),
 				host_gamepads: false,
 				stream_limits: Default::default(),
+				store,
 				title: game.title,
 				pre_command: config.pre_command.clone(),
 				post_command: config.post_command.clone(),
@@ -341,6 +355,80 @@ fn read_installed(path: &Path) -> HashMap<String, bool> {
 		.into_iter()
 		.filter_map(|game| Some((game.app_name?, game.is_dlc)))
 		.collect()
+}
+
+/// The file in Heroic's `store` folder with the times each game was played.
+const TIMESTAMPS: &str = "timestamp.json";
+
+/// When and how long a game was played, by its `app_name`.
+#[derive(Debug, Deserialize)]
+struct Timestamps {
+	/// In ISO 8601, UTC.
+	#[serde(default, rename = "lastPlayed")]
+	last_played: String,
+	/// In minutes.
+	#[serde(default, rename = "totalPlayed")]
+	total_played: f64,
+}
+
+impl Timestamps {
+	fn played(&self) -> Played {
+		Played {
+			last: unix_seconds(&self.last_played),
+			minutes: Some(self.total_played.max(0.0) as u64),
+		}
+	}
+}
+
+/// The times of the games that were played. A game that is not there was not played, or Heroic
+/// does not keep times.
+fn read_timestamps(config_dir: &Path) -> HashMap<String, Timestamps> {
+	std::fs::read(config_dir.join("store").join(TIMESTAMPS))
+		.ok()
+		.and_then(|contents| {
+			serde_json::from_slice(&contents)
+				.map_err(|e| tracing::debug!("Failed to read Heroic's play times: {e}"))
+				.ok()
+		})
+		.unwrap_or_default()
+}
+
+/// The seconds since the epoch of a time as JavaScript writes it (`2024-05-01T12:34:56.789Z`).
+fn unix_seconds(text: &str) -> Option<u64> {
+	let (date, time) = text.split_once('T')?;
+	let numbers = |text: &str, separator| {
+		text.split(separator)
+			.map(|part| part.parse::<u64>().ok())
+			.collect::<Option<Vec<_>>>()
+	};
+	let time = time.strip_suffix('Z')?;
+	let [year, month @ 1..=12, day @ 1..=31] = numbers(date, '-')?[..] else {
+		return None;
+	};
+	let [hour, minute, second] = numbers(time.split('.').next()?, ':')?[..] else {
+		return None;
+	};
+	if !(1970..=9999).contains(&year) {
+		return None;
+	}
+	// Days since the epoch, with years that start in March so that the leap day comes last.
+	let (year, month) = if month > 2 {
+		(year, month - 3)
+	} else {
+		(year - 1, month + 9)
+	};
+	let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+	Some((days - 719_468) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The store behind a runner; none for games the user added.
+fn store_source(runner: &str) -> Option<&'static str> {
+	match runner {
+		"legendary" => Some("epic"),
+		"gog" => Some("gog"),
+		"nile" => Some("amazon"),
+		_ => None,
+	}
 }
 
 /// Heroic requests Epic art through a resizing CDN and caches it under whichever
@@ -414,6 +502,37 @@ mod tests {
 			env: Default::default(),
 			profile: None,
 		}
+	}
+
+	#[test]
+	fn play_times_are_read() {
+		assert_eq!(unix_seconds("1970-01-01T00:00:00.000Z"), Some(0));
+		assert_eq!(unix_seconds("2024-02-29T12:34:56.789Z"), Some(1_709_210_096));
+		assert_eq!(unix_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
+		for wrong in [
+			"",
+			"yesterday",
+			"2024-13-01T00:00:00Z",
+			"2024-01-01 00:00:00",
+			"1969-01-01T00:00:00Z",
+		] {
+			assert_eq!(unix_seconds(wrong), None, "{wrong}");
+		}
+		let folder = tempdir().unwrap();
+		assert!(read_timestamps(folder.path()).is_empty());
+		fs::create_dir(folder.path().join("store")).unwrap();
+		fs::write(
+			folder.path().join("store").join(TIMESTAMPS),
+			r#"{"Fig":{"firstPlayed":"2024-01-01T00:00:00.000Z","lastPlayed":"2024-02-29T12:34:56.789Z","totalPlayed":61}}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			read_timestamps(folder.path())["Fig"].played(),
+			Played {
+				last: Some(1_709_210_096),
+				minutes: Some(61)
+			}
+		);
 	}
 
 	fn write_library(config_dir: &Path, library_file: &str, contents: &str) {

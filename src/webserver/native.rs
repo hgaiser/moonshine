@@ -26,6 +26,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::Webserver;
+use crate::app_scanner::store::{GameUpdate, steam_games};
 use crate::clients::Permissions;
 use crate::config::ApplicationConfig;
 use crate::power::{Action, Power, Tokens};
@@ -120,16 +121,33 @@ struct Game {
 	app_id: u32,
 	title: String,
 	game_id: Option<String>,
-	store: Option<()>,
+	store: Option<GameStore>,
 	installed: Option<bool>,
 	running: bool,
 	artwork: Artwork,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	last_played: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	playtime_minutes: Option<u64>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	collections: Vec<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	update: Option<GameUpdate>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq, Hash)]
+struct GameStore {
+	source: &'static str,
+	id: String,
+	name: &'static str,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq, Hash)]
 struct Artwork {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	cover: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	hero: Option<String>,
 	version: String,
 }
 
@@ -255,59 +273,81 @@ fn install_id(application: &ApplicationConfig) -> String {
 	application.uuid()
 }
 
-/// What changes when an app's box art file changes: a hash of its path, size and time.
+/// What changes when an app's pictures change: a hash of the path, size and time of each file.
 fn art_version(application: &ApplicationConfig) -> String {
-	let Some(path) = &application.boxart else {
+	let hero = application.store.as_ref().and_then(|store| store.hero.clone());
+	let paths: Vec<_> = boxart_path(application).into_iter().chain(hero).collect();
+	if paths.is_empty() {
 		return String::new();
-	};
-	let path = shellexpand::full(&path.to_string_lossy())
-		.map(|path| path.into_owned())
-		.unwrap_or_else(|_| path.to_string_lossy().into_owned());
+	}
 	let mut hash = Sha256::new();
-	hash.update(path.as_bytes());
-	if let Ok(metadata) = std::fs::metadata(&path) {
-		hash.update(metadata.len().to_le_bytes());
-		if let Ok(modified) = metadata
-			.modified()
-			.and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
-		{
-			hash.update(modified.as_nanos().to_le_bytes());
+	for path in paths {
+		hash.update(path.to_string_lossy().as_bytes());
+		if let Ok(metadata) = std::fs::metadata(&path) {
+			hash.update(metadata.len().to_le_bytes());
+			if let Ok(modified) = metadata
+				.modified()
+				.and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
+			{
+				hash.update(modified.as_nanos().to_le_bytes());
+			}
 		}
 	}
 	hex::encode(&hash.finalize()[..8])
 }
 
 /// The library of `applications`, with `running` the app of the session.
+///
+/// It reads the pictures' times and Steam's files, so it blocks.
 fn library(applications: &[ApplicationConfig], running: Option<i32>) -> Library {
+	let steam = steam_games(applications.iter().filter_map(|application| {
+		let store = application.store.as_ref()?;
+		Some((store.id.as_str(), store.steam.as_ref()?))
+	}));
 	let games: Vec<Game> = applications
 		.iter()
-		.map(|application| Game {
-			install_id: install_id(application),
-			app_id: application.id() as u32,
-			title: application.title.clone(),
-			game_id: None,
-			store: None,
-			installed: None,
-			running: running == Some(application.id()),
-			artwork: Artwork {
-				cover: application
-					.boxart
-					.as_ref()
-					.map(|_| format!("/appasset?appid={}&AssetType=2&AssetIdx=0", application.id())),
-				version: art_version(application),
-			},
+		.map(|application| {
+			let store = application.store.as_ref();
+			let steam = store
+				.and_then(|store| steam.get(&store.steam.as_ref()?.manifest).cloned())
+				.unwrap_or_default();
+			let played = store.map(|store| store.played).unwrap_or_default();
+			let asset = |kind: u32| format!("/appasset?appid={}&AssetType={kind}&AssetIdx=0", application.id());
+			Game {
+				install_id: install_id(application),
+				app_id: application.id() as u32,
+				title: application.title.clone(),
+				game_id: store.map(|store| format!("{}:{}", store.source, store.id)),
+				store: store.map(|store| GameStore {
+					source: store.source,
+					id: store.id.clone(),
+					name: store.store_name(),
+				}),
+				// The scanners list only installed games.
+				installed: store.map(|_| true),
+				running: running == Some(application.id()),
+				artwork: Artwork {
+					cover: application.boxart.as_ref().map(|_| asset(super::ASSET_COVER)),
+					hero: store
+						.and_then(|store| store.hero.as_ref())
+						.map(|_| asset(super::ASSET_HERO)),
+					version: art_version(application),
+				},
+				last_played: steam.played.last.or(played.last),
+				playtime_minutes: steam.played.minutes.or(played.minutes),
+				collections: steam.collections,
+				update: steam.update,
+			}
 		})
 		.collect();
 	// The revision leaves `running` out, so a game that starts does not reload Home's apps.
 	let mut hash = Sha256::new();
 	for game in &games {
-		hash.update(game.install_id.as_bytes());
-		hash.update([0]);
-		hash.update(game.title.as_bytes());
-		hash.update([0]);
-		hash.update(game.artwork.cover.as_deref().unwrap_or("").as_bytes());
-		hash.update([0]);
-		hash.update(game.artwork.version.as_bytes());
+		let mut game = serde_json::to_value(game).unwrap_or_default();
+		if let Some(game) = game.as_object_mut() {
+			game.remove("running");
+		}
+		hash.update(game.to_string().as_bytes());
 		hash.update([0]);
 	}
 	Library {
@@ -1453,10 +1493,17 @@ impl Webserver {
 			.status()
 			.await
 			.map(|status| status.context.application_id);
-		Ok(json_response(
-			StatusCode::OK,
-			&library(&self.application_manager.applications(), running),
-		))
+		let applications = self.application_manager.applications();
+		let library = tokio::task::spawn_blocking(move || library(&applications, running))
+			.await
+			.map_err(|_| {
+				Refusal::new(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"internal_error",
+					"This PC could not read its library.",
+				)
+			})?;
+		Ok(json_response(StatusCode::OK, &library))
 	}
 
 	/// Whether a device with `permissions` may answer pairing requests now.
@@ -1996,6 +2043,7 @@ mod tests {
 	}
 
 	use super::*;
+	use crate::app_scanner::store::{Played, SteamFiles, StoreGame};
 	use crate::session::SessionContext;
 	use crate::session::manager::StreamMove;
 
@@ -2151,7 +2199,74 @@ mod tests {
 			game["artwork"]["cover"],
 			format!("/appasset?appid={}&AssetType=2&AssetIdx=0", steam.id())
 		);
-		assert!(game["artwork"].get("hero").is_none(), "Moonshine has no hero art");
+		for absent in ["last_played", "playtime_minutes", "collections", "update"] {
+			assert!(game.get(absent).is_none(), "{absent}");
+		}
+		assert!(game["artwork"].get("hero").is_none());
+
+		let mut portal = app("Portal");
+		let folder = tempfile::tempdir().unwrap();
+		let manifest = folder.path().join("appmanifest_400.acf");
+		let flags = |flags: u32| {
+			let text = format!("\"AppState\" {{ \"StateFlags\" \"{flags}\" \"BytesToDownload\" \"9\" }}");
+			std::fs::write(&manifest, text).unwrap();
+		};
+		portal.store = Some(StoreGame {
+			played: Played {
+				last: Some(5),
+				minutes: Some(7),
+			},
+			hero: Some(folder.path().join("hero.jpg")),
+			steam: Some(SteamFiles {
+				root: folder.path().to_path_buf(),
+				manifest: manifest.clone(),
+			}),
+			..StoreGame::new("steam", "400")
+		});
+		flags(6);
+		let waiting = library(&[portal.clone()], None);
+		let value = serde_json::to_value(&waiting).unwrap();
+		let game = &value["games"][0];
+		assert_eq!(game["game_id"], "steam:400");
+		assert_eq!(game["store"], json!({"source": "steam", "id": "400", "name": "Steam"}));
+		assert_eq!(game["installed"], true);
+		assert_eq!(game["last_played"], 5);
+		assert_eq!(game["playtime_minutes"], 7);
+		assert_eq!(
+			game["update"],
+			json!({"state": "waiting", "bytes_total": 9, "bytes_done": 0})
+		);
+		assert_eq!(
+			game["artwork"]["hero"],
+			format!("/appasset?appid={}&AssetType=3&AssetIdx=0", portal.id())
+		);
+		// A client reloads its library when an update ends.
+		flags(4);
+		let updated = library(&[portal], None);
+		assert_eq!(updated.games[0].update, None);
+		assert_ne!(waiting.revision, updated.revision);
+	}
+
+	/// Reads the Steam library of this computer, and prints counts only.
+	#[test]
+	#[ignore = "needs a Steam library"]
+	fn this_computers_steam_library_reads() {
+		let config = serde_json::from_value(json!({"library": "~/.local/share/Steam", "command": ["steam"]})).unwrap();
+		let apps = crate::app_scanner::steam::scan_steam_applications(&config).unwrap();
+		let started = std::time::Instant::now();
+		let library = library(&apps, None);
+		let count = |of: &dyn Fn(&Game) -> bool| library.games.iter().filter(|game| of(game)).count();
+		println!(
+			"{} games in {:?}: {} with a date, {} played, {} in collections, {} with an update, {} with a wide picture",
+			apps.len(),
+			started.elapsed(),
+			count(&|game| game.last_played.is_some_and(|last| last > 0)),
+			count(&|game| game.playtime_minutes.is_some_and(|minutes| minutes > 0)),
+			count(&|game| !game.collections.is_empty()),
+			count(&|game| game.update.is_some()),
+			count(&|game| game.artwork.hero.is_some()),
+		);
+		assert!(!apps.is_empty());
 	}
 
 	#[test]

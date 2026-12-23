@@ -212,6 +212,7 @@ pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) 
 			profile: config.profile.clone(),
 			host_gamepads: false,
 			stream_limits: Default::default(),
+			store: None,
 			title: game.title,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
