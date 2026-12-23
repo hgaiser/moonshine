@@ -206,9 +206,12 @@ in
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
       # bubblewrap: Moonshine starts every application in a sandbox.
+      # pipewire and wireplumber: each session runs its own, for its audio.
       path = [
         pkgs.xwayland
         pkgs.bubblewrap
+        pkgs.pipewire
+        pkgs.wireplumber
       ];
       environment = {
         MOONSHINE_LOG = cfg.logFilter;

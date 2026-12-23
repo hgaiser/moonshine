@@ -11,6 +11,8 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
 - **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream.
 - **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
+- **HDR10+ and Dolby Vision**: optionally tells the screen how bright each HDR picture is (`dynamic_hdr = true` in `[stream.video]`). Dolby Vision (profiles 8.1 and 10.1) is for Nightjar clients.
+- **Sharp coloured text without 4:4:4 hardware**: packs full-resolution colour into a normal HEVC or AV1 stream, for Nightjar clients.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
 - **Your game library**: Scanners find the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus, and your desktop applications.

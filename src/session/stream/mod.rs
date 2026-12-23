@@ -6,7 +6,10 @@ use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 
 pub mod audio;
+pub mod cipher;
+pub mod client_ids;
 pub mod control;
+pub(crate) mod ping_routes;
 mod start;
 pub mod video;
 

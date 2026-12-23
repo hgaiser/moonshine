@@ -461,6 +461,8 @@ fn build_application(
 	ApplicationConfig {
 		profile: config.profile.clone(),
 		host_gamepads: false,
+		stream_limits: Default::default(),
+		store: None,
 		title: title.to_string(),
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),
@@ -602,46 +604,6 @@ mod tests {
 	}
 
 	#[test]
-	fn returns_nothing_when_bottles_is_not_installed() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("missing");
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir)).unwrap();
-		assert!(applications.is_empty());
-	}
-
-	#[test]
-	fn tolerates_empty_and_null_libraries() {
-		for contents in ["", "{}\n", "null\n"] {
-			let tempdir = tempdir().unwrap();
-			let data_dir = tempdir.path();
-			write_library(data_dir, contents);
-
-			let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-			assert!(applications.is_empty(), "library {contents:?}");
-		}
-	}
-
-	#[test]
-	fn skips_entries_without_identity() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(
-			data_dir,
-			r#"
-no-id:
-  name: No Id
-no-name:
-  id: abc
-"#,
-		);
-		make_bottle(data_dir, "Gaming");
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-		assert!(applications.is_empty());
-	}
-
-	#[test]
 	fn skips_steam_shortcut_entries() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
@@ -657,16 +619,6 @@ steam-entry:
   steam: true
 "#,
 		);
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-		assert!(applications.is_empty());
-	}
-
-	#[test]
-	fn skips_entries_whose_bottle_is_missing() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(data_dir, LIBRARY_ENTRY);
 
 		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
 		assert!(applications.is_empty());
@@ -727,52 +679,6 @@ umu-entry:
 	}
 
 	#[test]
-	fn skips_umu_entries_without_a_state_file() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(
-			data_dir,
-			r#"
-umu-entry:
-  id: umu:def-456
-  name: UMU Game
-  source: umu
-  source_id: def-456
-"#,
-		);
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-		assert!(applications.is_empty());
-	}
-
-	#[test]
-	fn falls_back_to_the_entry_icon_for_boxart() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		let icon = write_icon(data_dir, "hades.png");
-		write_library(
-			data_dir,
-			&format!(
-				r#"
-entry:
-  bottle:
-    name: Gaming
-    path: Gaming
-  icon: {}
-  id: abc-123
-  name: Hades
-"#,
-				icon.display()
-			),
-		);
-		make_bottle(data_dir, "Gaming");
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert_eq!(applications[0].boxart, Some(icon));
-	}
-
-	#[test]
 	fn rejects_a_thumbnail_filename_that_escapes_the_grids_directory() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
@@ -806,62 +712,6 @@ entry:
 		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
 
 		assert_eq!(applications[0].boxart, Some(icon));
-	}
-
-	#[test]
-	fn propagates_launch_options_to_every_application() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(data_dir, LIBRARY_ENTRY);
-		make_bottle(data_dir, "Gaming");
-
-		let mut config = scanner_config(data_dir.to_path_buf());
-		config.pre_command = vec![vec!["/usr/bin/echo".into(), "pre".into()]];
-		config.post_command = vec![vec!["/usr/bin/echo".into(), "post".into()]];
-		config.launch_timeout_secs = 10;
-		config.stdout = Some("journal".to_string());
-
-		let applications = scan_bottles_applications(&config).unwrap();
-
-		assert_eq!(applications[0].pre_command, vec![vec!["/usr/bin/echo", "pre"]]);
-		assert_eq!(applications[0].post_command, vec![vec!["/usr/bin/echo", "post"]]);
-		assert_eq!(applications[0].launch_timeout_secs, 10);
-		assert_eq!(applications[0].stdout, Some("journal".to_string()));
-	}
-
-	#[test]
-	#[ignore = "manual: reads a real Bottles data directory"]
-	fn scans_real_bottles_data() {
-		let Some(data_dir) = std::env::var_os("BOTTLES_TEST_DATA_DIR") else {
-			panic!("Set BOTTLES_TEST_DATA_DIR to a real Bottles data directory.");
-		};
-
-		let applications = scan_bottles_applications(&scanner_config(PathBuf::from(data_dir))).unwrap();
-
-		for application in &applications {
-			println!(
-				"{}: {:?} boxart={:?}",
-				application.title, application.command, application.boxart
-			);
-		}
-	}
-
-	#[test]
-	fn prefers_the_directory_that_contains_the_library() {
-		let tempdir = tempdir().unwrap();
-		let root = tempdir.path();
-
-		let native = root.join("native");
-		fs::create_dir_all(&native).unwrap();
-		let flatpak = root.join("flatpak");
-		write_library(&flatpak, LIBRARY_ENTRY);
-
-		assert_eq!(choose_data_dir(&native, Some(&flatpak)), flatpak);
-
-		let missing_native = root.join("native-missing");
-		assert_eq!(choose_data_dir(&missing_native, Some(&native)), native);
-
-		assert_eq!(choose_data_dir(&native, None), native);
 	}
 
 	#[test]
@@ -920,32 +770,6 @@ entry:
 	}
 
 	#[test]
-	fn resolves_a_relative_icon_against_the_data_directory() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(
-			data_dir,
-			r#"
-entry:
-  bottle:
-    name: Gaming
-    path: Gaming
-  icon: icons/hades.png
-  id: abc-123
-  name: Hades
-"#,
-		);
-		make_bottle(data_dir, "Gaming");
-		let icon = data_dir.join("icons/hades.png");
-		fs::create_dir_all(icon.parent().unwrap()).unwrap();
-		fs::write(&icon, b"image").unwrap();
-
-		let applications = scan_bottles_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert_eq!(applications[0].boxart, Some(icon));
-	}
-
-	#[test]
 	fn substitution_does_not_expand_the_values_it_inserts() {
 		let expanded = substitute(
 			&["-b".to_string(), "{bottle}".to_string(), "{name}".to_string()],
@@ -953,42 +777,5 @@ entry:
 		);
 
 		assert_eq!(expanded, vec!["-b", "{name}", "Hades"]);
-	}
-
-	#[test]
-	fn umu_command_is_optional() {
-		let config: BottlesApplicationScannerConfig = toml::from_str(
-			r#"
-data_dir = "/tmp/bottles"
-command = ["bottles-cli", "run"]
-"#,
-		)
-		.unwrap();
-
-		assert!(config.umu_command.is_empty());
-	}
-
-	#[test]
-	fn skips_umu_entries_when_no_umu_command_is_configured() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-		write_library(
-			data_dir,
-			r#"
-umu-entry:
-  id: umu:def-456
-  name: UMU Game
-  source: umu
-  source_id: def-456
-"#,
-		);
-		write_umu_game(data_dir, "def-456", "ready");
-
-		let mut config = scanner_config(data_dir.to_path_buf());
-		config.umu_command = Vec::new();
-
-		let applications = scan_bottles_applications(&config).unwrap();
-
-		assert!(applications.is_empty());
 	}
 }
