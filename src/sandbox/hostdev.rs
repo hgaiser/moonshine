@@ -16,6 +16,7 @@
 //! works. A new node directly in `/dev` (for example a `hidraw` or `ttyACM` node of a device that is
 //! plugged in later) comes through the device task, with the same rules.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The entries that bwrap's `--dev` makes itself, and the ones the sandbox makes in another way.
@@ -126,6 +127,31 @@ pub(super) fn is_host_gamepad(sysfs_node: &Path) -> bool {
 		return false;
 	}
 	has_gamepad_buttons(&device)
+}
+
+/// Whether a host input node (by its sysfs folder) is a virtual device that a program made through
+/// `/dev/uinput`, and not one of Moonshine's pads. When the sandbox has the real `/dev/uinput`,
+/// this is how the devices that Steam Input makes there come into it.
+pub(super) fn is_foreign_virtual_input(sysfs_node: &Path) -> bool {
+	if !sysfs_node.starts_with("/sys/devices/virtual/input") {
+		return false;
+	}
+	let device = sysfs_node.join("device");
+	let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
+	let name = read("name");
+	!name.starts_with("Moonshine ")
+		&& !name.trim_end().ends_with(super::NAME_SUFFIX)
+		&& !read("phys").starts_with(MOONSHINE_PHYS)
+}
+
+/// The nodes of the virtual input devices that exist now (see [`is_foreign_virtual_input`]). They
+/// are other programs', such as the desktop's Steam.
+pub(super) fn foreign_virtual_nodes() -> BTreeSet<String> {
+	let entries = std::fs::read_dir("/sys/class/input").into_iter().flatten().flatten();
+	entries
+		.filter(|entry| std::fs::canonicalize(entry.path()).is_ok_and(|path| is_foreign_virtual_input(&path)))
+		.map(|entry| format!("/dev/input/{}", entry.file_name().to_string_lossy()))
+		.collect()
 }
 
 /// `HID_PHYS` of a HID device (its `uevent`).
@@ -278,6 +304,17 @@ mod tests {
 		// A game pad usage in a physical collection (0x00) is not an application.
 		assert!(!descriptor_is_gamepad(&[0x05, 0x01, 0x09, 0x05, 0xa1, 0x00, 0xc0]));
 		assert!(!descriptor_is_gamepad(&[0x05]));
+	}
+
+	#[test]
+	fn hardware_is_not_a_foreign_virtual_input() {
+		for node in [
+			"/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/input/input3/event3",
+			"/sys/devices/virtual/misc/uhid/0003:054C:0CE6.0001/input/input4/event4",
+			"/nonexistent/devices/virtual/input/input9/event9",
+		] {
+			assert!(!is_foreign_virtual_input(Path::new(node)), "{node}");
+		}
 	}
 
 	#[test]
