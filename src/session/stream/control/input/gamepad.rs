@@ -686,6 +686,7 @@ impl Gamepad {
 			client_kind = ?info.kind,
 			capabilities = format_args!("{:#06x}", info.capabilities),
 			profile = ?kind,
+			wired = matches!(pad, Pad::Usb(_)),
 			"Gamepad connected."
 		);
 
