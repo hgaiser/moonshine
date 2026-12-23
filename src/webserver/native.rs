@@ -499,6 +499,10 @@ impl Webserver {
 					.await
 			},
 			(Method::POST, "session/continue-here") => self.native_continue_here(fingerprint, permissions).await,
+			(Method::GET, "session/curtain") => self.native_curtain(None, fingerprint, permissions).await,
+			(Method::POST, "session/curtain/dismiss") => {
+				self.native_curtain(Some(request), fingerprint, permissions).await
+			},
 			(Method::GET, "session/guests") => self.native_guests(fingerprint, permissions).await,
 			(Method::POST, route) if route.starts_with("session/guests/") => {
 				self.native_guest_action(request, &route["session/guests/".len()..], fingerprint, permissions)
@@ -572,6 +576,7 @@ impl Webserver {
 			"session",
 			"session.continue_here",
 			"session.close_game",
+			"session.launch_curtain",
 			"wake",
 			"clipboard.image",
 			"session.mic_only",
@@ -656,6 +661,73 @@ impl Webserver {
 			.map(|device| device.name)
 			.filter(|name| !name.trim().is_empty())
 			.unwrap_or_else(|| UNNAMED.to_string())
+	}
+
+	/// `GET session/curtain`: where the start of the app is, and with a `dismiss` request
+	/// `POST session/curtain/dismiss`, with which the device that plays lifts the curtain.
+	async fn native_curtain(
+		&self,
+		dismiss: Option<Request<hyper::body::Incoming>>,
+		fingerprint: &str,
+		permissions: Permissions,
+	) -> Result<Response<Full<Bytes>>, Refusal> {
+		if !permissions.allows(Permissions::VIEW | Permissions::LAUNCH) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not do that.",
+			));
+		}
+		let status = self.session_manager.status().await;
+		let curtain = self.session_manager.launch_curtain().await;
+		let owner = status
+			.as_ref()
+			.is_some_and(|status| status.client.as_deref() == Some(fingerprint));
+		if let Some(request) = dismiss {
+			let EmptyBody {} = read_body(request).await?;
+			if !owner {
+				return Err(Refusal::new(
+					StatusCode::CONFLICT,
+					"not_session_owner",
+					"Another device plays this game.",
+				));
+			}
+			if curtain.as_ref().is_some_and(|curtain| curtain.dismiss()) {
+				tracing::info!("The player lifted the launch curtain.");
+			}
+		}
+		let snapshot = curtain.map(|curtain| curtain.snapshot(Instant::now()));
+		// Before the stream runs, the session's own phase says where the start is.
+		let starting = status.filter(|_| snapshot.is_none()).map(|status| {
+			let phase = match status.phase {
+				SessionPhase::Initialized => "preparing",
+				_ => "starting_app",
+			};
+			let asked = status.context.extensions.launch_curtain;
+			(asked, phase, status.started.elapsed().unwrap_or_default())
+		});
+		let (revision, active, phase, elapsed, reason) = match (snapshot, starting) {
+			(Some(shown), _) => (
+				u64::from(shown.sequence) + 2,
+				shown.active,
+				shown.phase,
+				shown.elapsed,
+				shown.reason,
+			),
+			(None, Some((true, phase, elapsed))) => (1, true, phase, elapsed, None),
+			_ => (0, false, "ready", Duration::ZERO, None),
+		};
+		let answer = json!({
+			"revision": revision,
+			"active": active,
+			"phase": phase,
+			// Only a curtain of a running stream has a client to tell.
+			"dismissible": active && owner && revision > 1,
+			"elapsed_ms": elapsed.as_millis() as u64,
+			"prompt": null,
+			"reason": reason,
+		});
+		Ok(json_response(StatusCode::OK, &answer))
 	}
 
 	/// Continue here: the stream of the device that plays ends, the game keeps running, and the

@@ -399,7 +399,9 @@ impl LaunchedSession {
 		// frame counters (see `ActiveSession::reset_video_stream`).
 		let video_handle_for_resume = video_handle.clone();
 
+		let control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		let controls = SessionControls {
+			launch_curtain: control_ctx.launch_curtain.clone(),
 			video: video_handle.clone(),
 			audio: audio_handle,
 			audio_start: audio_trigger.clone(),
@@ -411,7 +413,6 @@ impl LaunchedSession {
 		};
 
 		// Start control stream — receives both handles.
-		let control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		control_stream.start(
 			stream_timeout,
 			owner_away,
@@ -469,6 +470,8 @@ pub(crate) struct SessionControls {
 	pub guests: GuestLinks,
 	/// Pauses the game's processes.
 	pub quick_suspend: Arc<quick_suspend::QuickSuspend>,
+	/// Covers the stream on the client until the app's window is up.
+	pub launch_curtain: Arc<crate::session::stream::control::launch_curtain::LaunchCurtain>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -831,6 +834,11 @@ impl ActiveSession {
 	/// The game's Quick Suspend.
 	pub(crate) fn quick_suspend(&self) -> Arc<quick_suspend::QuickSuspend> {
 		self.controls.quick_suspend.clone()
+	}
+
+	/// The curtain over the start of the app.
+	pub(crate) fn launch_curtain(&self) -> Arc<crate::session::stream::control::launch_curtain::LaunchCurtain> {
+		self.controls.launch_curtain.clone()
 	}
 
 	/// Whether a device joined the game as a guest.

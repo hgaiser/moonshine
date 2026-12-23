@@ -1,6 +1,6 @@
 //! The launch curtain (control message 0x5548, host to client): where the start of the app is,
 //! so a client that asked with `rlLaunchCurtain=1` can cover the stream until the app's window
-//! is up.
+//! is up. The native API shows the same state, and lets the player lift the curtain.
 //!
 //! The host waits for an app window to take the focus in the compositor. Until then it sends
 //! "waiting for the window" every [`REPEAT`], so a client that hears nothing for long knows that
@@ -11,6 +11,7 @@
 //! (one more for each message), milliseconds since the start u32, launcher length u8, title
 //! length u16, reason length u16, then the launcher, the title and the reason in UTF-8.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Control message type of the curtain's state.
@@ -33,6 +34,8 @@ enum Phase {
 	WaitingWindow = 2,
 	/// An app window has the focus.
 	Ready = 5,
+	/// The player chose to see the stream.
+	Dismissed = 6,
 	/// No window came up in time.
 	TimedOut = 7,
 }
@@ -45,38 +48,63 @@ mod flags {
 	pub const DISMISSIBLE: u8 = 0x08;
 }
 
-/// The curtain of one stream.
+/// The curtain of the game's stream, which the control stream sends and the native API shows and
+/// lifts.
 pub struct LaunchCurtain {
 	started: Instant,
+	/// Whether the client asked for one.
+	asked: bool,
+	state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
 	sequence: u32,
 	last_sent: Option<Instant>,
-	lifted: bool,
+	/// What lifted it.
+	lifted: Option<Phase>,
+	/// The player lifted it, and the client was not told yet.
+	dismissed: bool,
+}
+
+/// The curtain as the native API shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+	/// How often it changed or was sent.
+	pub sequence: u32,
+	/// Whether it covers the stream.
+	pub active: bool,
+	pub phase: &'static str,
+	pub elapsed: Duration,
+	pub reason: Option<&'static str>,
 }
 
 impl LaunchCurtain {
-	pub fn new(started: Instant) -> Self {
+	pub fn new(asked: bool, started: Instant) -> Self {
 		Self {
 			started,
-			sequence: 0,
-			last_sent: None,
-			lifted: false,
+			asked,
+			state: Mutex::default(),
 		}
 	}
 
 	/// The message to send now, if any, while the client is connected. `focused` tells whether
 	/// an app window has the focus.
-	pub fn poll(&mut self, focused: bool, now: Instant) -> Option<Vec<u8>> {
-		if self.lifted {
+	pub fn poll(&self, focused: bool, now: Instant) -> Option<Vec<u8>> {
+		let mut state = self.lock();
+		if !self.asked || state.lifted.is_some() {
 			return None;
 		}
 		let elapsed = now.saturating_duration_since(self.started);
-		let (phase, flags, reason) = if focused {
+		let (phase, flags, reason) = if state.dismissed {
+			(Phase::Dismissed, 0, "")
+		} else if focused {
 			// The host cannot tell a resumed app from a window that was up before the client
 			// connected: both are only ready.
 			(Phase::Ready, flags::WINDOW_SEEN, "")
 		} else if elapsed >= TIMEOUT {
 			(Phase::TimedOut, 0, TIMEOUT_REASON)
-		} else if self
+		} else if state
 			.last_sent
 			.is_none_or(|sent| now.saturating_duration_since(sent) >= REPEAT)
 		{
@@ -84,11 +112,46 @@ impl LaunchCurtain {
 		} else {
 			return None;
 		};
-		self.lifted = phase != Phase::WaitingWindow;
-		self.last_sent = Some(now);
-		let message = encode(phase, flags, self.sequence, elapsed, reason);
-		self.sequence = self.sequence.wrapping_add(1);
+		state.lifted = (phase != Phase::WaitingWindow).then_some(phase);
+		state.last_sent = Some(now);
+		let message = encode(phase, flags, state.sequence, elapsed, reason);
+		state.sequence = state.sequence.wrapping_add(1);
 		Some(message)
+	}
+
+	/// The player wants to see the stream: the next [`poll`](Self::poll) lifts the curtain.
+	/// `false` when none is up.
+	pub fn dismiss(&self) -> bool {
+		let mut state = self.lock();
+		let up = self.asked && state.lifted.is_none();
+		state.dismissed |= up;
+		up
+	}
+
+	pub fn snapshot(&self, now: Instant) -> Snapshot {
+		let state = self.lock();
+		let phase = match state.lifted {
+			_ if !self.asked => Phase::Ready,
+			Some(phase) => phase,
+			None if state.dismissed => Phase::Dismissed,
+			None => Phase::WaitingWindow,
+		};
+		Snapshot {
+			sequence: state.sequence,
+			active: phase == Phase::WaitingWindow,
+			phase: match phase {
+				Phase::WaitingWindow => "waiting_window",
+				Phase::Ready => "ready",
+				Phase::Dismissed => "dismissed",
+				Phase::TimedOut => "timed_out",
+			},
+			elapsed: now.saturating_duration_since(self.started),
+			reason: (phase == Phase::TimedOut).then_some(TIMEOUT_REASON),
+		}
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+		self.state.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 }
 
@@ -121,7 +184,7 @@ mod tests {
 	#[test]
 	fn the_curtain_waits_for_the_window() {
 		let start = Instant::now();
-		let mut curtain = LaunchCurtain::new(start);
+		let curtain = LaunchCurtain::new(true, start);
 		let first = curtain.poll(false, start).expect("a first state");
 		assert_eq!(first.len(), 17);
 		assert_eq!(phase(&first), (2, flags::DISMISSIBLE, 0));
@@ -139,7 +202,7 @@ mod tests {
 	#[test]
 	fn a_running_app_lifts_the_curtain_at_once() {
 		let start = Instant::now();
-		let mut curtain = LaunchCurtain::new(start);
+		let curtain = LaunchCurtain::new(true, start);
 		let ready = curtain.poll(true, start).expect("ready");
 		assert_eq!(phase(&ready), (5, flags::WINDOW_SEEN, 0));
 	}
@@ -147,7 +210,7 @@ mod tests {
 	#[test]
 	fn no_window_times_out_with_a_reason() {
 		let start = Instant::now();
-		let mut curtain = LaunchCurtain::new(start);
+		let curtain = LaunchCurtain::new(true, start);
 		curtain.poll(false, start);
 		let timed_out = curtain.poll(false, start + TIMEOUT).expect("timed out");
 		assert_eq!(timed_out[1], 7);
@@ -155,5 +218,31 @@ mod tests {
 		assert_eq!(&timed_out[17..], TIMEOUT_REASON.as_bytes());
 		assert_eq!(reason_length, TIMEOUT_REASON.len());
 		assert_eq!(curtain.poll(true, start + TIMEOUT + SECOND), None);
+	}
+
+	#[test]
+	fn the_player_lifts_the_curtain() {
+		let start = Instant::now();
+		let curtain = LaunchCurtain::new(true, start);
+		curtain.poll(false, start);
+		assert!(curtain.snapshot(start).active);
+		assert!(curtain.dismiss());
+		let shown = curtain.snapshot(start + SECOND);
+		assert_eq!((shown.active, shown.phase, shown.elapsed), (false, "dismissed", SECOND));
+		let told = curtain.poll(false, start + SECOND).expect("the client is told at once");
+		assert_eq!(phase(&told), (6, 0, 1));
+		assert_eq!(curtain.poll(true, start + 2 * SECOND), None);
+		assert!(!curtain.dismiss());
+		assert_eq!(curtain.snapshot(start).phase, "dismissed");
+	}
+
+	#[test]
+	fn a_stream_without_a_curtain_is_ready() {
+		let start = Instant::now();
+		let curtain = LaunchCurtain::new(false, start);
+		assert_eq!(curtain.poll(false, start), None);
+		assert!(!curtain.dismiss());
+		let shown = curtain.snapshot(start);
+		assert_eq!((shown.active, shown.phase), (false, "ready"));
 	}
 }

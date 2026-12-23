@@ -1307,6 +1307,16 @@ impl SessionManager {
 		active.microphone_busy(microphone)
 	}
 
+	/// The curtain over the start of the app, once its stream runs.
+	pub(crate) async fn launch_curtain(
+		&self,
+	) -> Option<Arc<crate::session::stream::control::launch_curtain::LaunchCurtain>> {
+		match self.inner.lock().await.session.as_ref() {
+			Some(SessionState::Active(active)) => Some(active.launch_curtain()),
+			_ => None,
+		}
+	}
+
 	/// The names of the server commands, in order.
 	pub(crate) async fn server_commands(&self) -> Vec<String> {
 		self.inner
