@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ pub(crate) mod host_timing;
 pub(crate) mod http_bitrate;
 pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
+mod live;
 pub mod pacing;
 mod packetizer;
 mod pipeline;
@@ -34,6 +35,7 @@ mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
 use gso_socket::UdpGsoSocket;
+use live::LiveVideo;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
 
@@ -566,25 +568,12 @@ pub struct VideoStreamContext {
 	/// packets.
 	pub audio_repeat_bps: Option<u64>,
 
-	/// Frame counts of the pipeline's stages, for the client's statistics.
-	pub counters: Arc<pipeline_rates::PipelineCounters>,
-
-	/// The times of its pictures on the host.
-	pub timing: Arc<host_timing::HostTiming>,
-
 	/// The share of video FEC the client asked for at launch.
 	pub fec_choice: client_fec::FecChoice,
 
 	/// Whether the client acknowledges LTR frames (`rlLtrAck=1`), so the encoder keeps the newest
 	/// one it acknowledged to recover from.
 	pub acknowledged_references: bool,
-
-	/// The stream's share of video FEC in percent, set when the stream starts.
-	pub fec_percent: Arc<AtomicU8>,
-
-	/// Whether the client is away: its encoder skips the captures until it is back, and then
-	/// starts again with a key frame.
-	pub away: Arc<AtomicBool>,
 
 	/// The client's measured display, which HDR apps were told to target; it gives the HDR
 	/// metadata of content that declares none.
@@ -595,11 +584,6 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// The stream's share of video FEC, in percent of the data.
-	pub fn fec_percentage(&self) -> u8 {
-		self.fec_percent.load(Ordering::Relaxed)
-	}
-
 	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
 	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
@@ -638,22 +622,16 @@ pub(crate) struct VideoStreamHandle {
 	rate_tx: mpsc::UnboundedSender<rate::StreamChange>,
 	/// When each video datagram was sent, for the client's arrival reports.
 	send_log: Arc<congestion::SendLog>,
-	/// Frame counts of the pipeline's stages.
-	counters: Arc<pipeline_rates::PipelineCounters>,
-	/// The times of its pictures on the host.
-	timing: Arc<host_timing::HostTiming>,
+	/// What changes while the stream runs.
+	live: Arc<LiveVideo>,
 	/// Fills the video's gaps with keep-awake datagrams.
 	keep_awake: watch::Sender<Option<std::time::Duration>>,
-	/// The stream's share of video FEC in percent.
-	fec_percent: Arc<AtomicU8>,
 	/// What the rate controller starts from.
 	rate_config: rate_control::RateConfig,
 	/// Whether audio packets go out twice, which the rate controller decides.
 	audio_repeats: Arc<AtomicBool>,
 	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
 	http_bitrate: http_bitrate::HttpBitrate,
-	/// Whether the client is away, so its encoder rests.
-	away: Arc<AtomicBool>,
 	/// A guest's HDR mode and metadata, as its encoder finds them in the capture. The owner's go
 	/// to the session.
 	guest_hdr_mode: Option<watch::Receiver<HdrModeState>>,
@@ -748,7 +726,7 @@ impl VideoStreamHandle {
 	}
 
 	fn share_plan(&self, plan: &rate_control::RatePlan) {
-		self.fec_percent.store(plan.fec_percent, Ordering::Relaxed);
+		self.live.set_fec_percentage(plan.fec_percent);
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
 	}
 
@@ -759,7 +737,7 @@ impl VideoStreamHandle {
 
 	/// Frame counts of the pipeline's stages.
 	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
-		&self.counters
+		&self.live.counters
 	}
 
 	/// The gap after which keep-awake datagrams fill in, if they do.
@@ -774,7 +752,7 @@ impl VideoStreamHandle {
 
 	/// The times of the stream's pictures on the host.
 	pub fn timing(&self) -> &host_timing::HostTiming {
-		&self.timing
+		&self.live.timing
 	}
 
 	/// The client's display changed: HDR content that declares no metadata gets this display's.
@@ -803,7 +781,7 @@ impl VideoStreamHandle {
 			self.request_reset();
 		}
 		// Whoever takes the frames now is there.
-		self.away.store(false, Ordering::Relaxed);
+		self.live.set_away(false);
 		self.sink.send_replace(sink);
 	}
 
@@ -814,7 +792,7 @@ impl VideoStreamHandle {
 
 	/// Let the encoder rest while the client is away, or start it again with a key frame.
 	pub fn set_away(&self, away: bool) {
-		self.away.store(away, Ordering::Relaxed);
+		self.live.set_away(away);
 	}
 }
 
@@ -1005,15 +983,12 @@ impl VideoPort {
 
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
-		let counters = context.counters.clone();
-		let timing = context.timing.clone();
 		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
 		let fec_percent = match context.fec_choice {
 			client_fec::FecChoice::Fixed(percent) => percent,
 			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
 		};
-		context.fec_percent.store(fec_percent, Ordering::Relaxed);
-		let fec_percent_shared = context.fec_percent.clone();
+		let live = Arc::new(LiveVideo::new(fec_percent));
 		// PyroWave keeps its own share.
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
@@ -1029,7 +1004,6 @@ impl VideoPort {
 		};
 
 		let address = self.routes.add(keys_rx.clone(), owner);
-		let away = context.away.clone();
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -1042,7 +1016,7 @@ impl VideoPort {
 			stop.clone(),
 			sink_rx.clone(),
 			send_log.clone(),
-			timing.clone(),
+			live.clone(),
 			context.encrypt_video,
 			keep_awake_rx,
 			context.pace.map(pacing::Pacer::new),
@@ -1054,6 +1028,7 @@ impl VideoPort {
 			self.gpu.clone(),
 			config,
 			context,
+			live.clone(),
 			keys_rx,
 			packet_tx,
 			idr_tx.clone(),
@@ -1078,14 +1053,11 @@ impl VideoPort {
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
-			counters,
-			timing,
+			live,
 			keep_awake,
-			fec_percent: fec_percent_shared,
 			rate_config,
 			audio_repeats: Default::default(),
 			http_bitrate: http_bitrate::HttpBitrate::new(),
-			away,
 			guest_hdr_mode,
 		})
 	}
@@ -1129,7 +1101,7 @@ fn spawn_handle_video_packets(
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
-	timing: Arc<host_timing::HostTiming>,
+	live: Arc<LiveVideo>,
 	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
 	mut pacer: Option<pacing::Pacer>,
@@ -1253,7 +1225,7 @@ fn spawn_handle_video_packets(
 								match sent {
 									Ok(failed_chunks) => {
 										if let Some(encoded) = encoded {
-											timing.sent(encoded, now, last_send.into_std());
+											live.timing.sent(encoded, now, last_send.into_std());
 										}
 										if failed_chunks > 0
 											&& last_send_warn

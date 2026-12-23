@@ -24,6 +24,7 @@ use super::{
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::frame_hub::FrameHub;
+use crate::session::stream::video::live::LiveVideo;
 use crate::session::stream::video::rate::{
 	self, Outcome, RateRequest, RateResult, Reason, Shape, Status, StreamChange,
 };
@@ -122,6 +123,7 @@ impl FrameNumbers {
 pub(super) struct EncodeLoop<'a> {
 	pipeline: &'a VideoPipelineInner,
 	ctx: &'a VideoStreamContext,
+	live: &'a LiveVideo,
 	context: VideoContext,
 	requests: Requests,
 	encoded: EncodedFrames,
@@ -192,6 +194,7 @@ impl<'a> EncodeLoop<'a> {
 		Self {
 			pipeline,
 			ctx,
+			live: &pipeline.live,
 			context,
 			requests,
 			encoded,
@@ -232,7 +235,7 @@ impl<'a> EncodeLoop<'a> {
 			self.take_reference_requests();
 			self.apply_changes();
 
-			let repeat_at = (self.slow_game.due()).filter(|_| self.ctx.timing.repeats() && !self.away);
+			let repeat_at = (self.slow_game.due()).filter(|_| self.live.timing.repeats() && !self.away);
 			let wait = repeat_at.map_or(self.frame_interval, |at| {
 				at.saturating_duration_since(Instant::now()).min(self.frame_interval)
 			});
@@ -268,7 +271,7 @@ impl<'a> EncodeLoop<'a> {
 
 	/// The encoder rests while the client is away. A client that comes back starts from a key frame.
 	fn follow_presence(&mut self) {
-		let away = self.ctx.away.load(Ordering::Relaxed);
+		let away = self.live.away();
 		if away == self.away {
 			return;
 		}
@@ -511,7 +514,7 @@ impl<'a> EncodeLoop<'a> {
 					content: None,
 				};
 				self.numbers.next += 1;
-				self.ctx.counters.repeated();
+				self.live.counters.repeated();
 				self.recovery_due = false;
 				self.encoded.send(context, packet);
 			},
@@ -566,7 +569,7 @@ impl<'a> EncodeLoop<'a> {
 	/// Encode a captured frame. A frame that cannot be used is dropped. Breaks when the consumer is
 	/// gone.
 	fn encode(&mut self, frame: Arc<ferriscope::Frame>) -> Result<ControlFlow<()>, String> {
-		self.ctx.counters.captured(frame.info.sequence);
+		self.live.counters.captured(frame.info.sequence);
 		self.budget_frame(Instant::now());
 		if !self.admits_frame() {
 			return Ok(ControlFlow::Continue(()));
@@ -613,7 +616,7 @@ impl<'a> EncodeLoop<'a> {
 					content: Some(content),
 				};
 				self.numbers.next += 1;
-				self.ctx.counters.submitted();
+				self.live.counters.submitted();
 				self.recovery_due = false;
 				let consumer_there = self.encoded.send(context, packet);
 

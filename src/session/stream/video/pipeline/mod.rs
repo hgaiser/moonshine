@@ -32,6 +32,7 @@ use crate::session::stream::StartWaiter;
 use crate::session::stream::control::capture_timing;
 use crate::session::stream::video::gf16;
 use crate::session::stream::video::host_timing::Encoded;
+use crate::session::stream::video::live::LiveVideo;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
 use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{Shape, StreamChange};
@@ -413,6 +414,7 @@ async fn run_packet_consumer(
 	idr_tx: broadcast::Sender<()>,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
+	live: Arc<LiveVideo>,
 	config: VideoStreamConfig,
 	sink: watch::Receiver<VideoSink>,
 	light_rx: watch::Receiver<Option<Light>>,
@@ -511,7 +513,7 @@ async fn run_packet_consumer(
 		let is_key_frame = packet.key_frame;
 
 		// Clients take the RTP timestamp (90 kHz) as the frame's presentation time.
-		let epoch = ctx.timing.epoch(frame_context.created_at);
+		let epoch = live.timing.epoch(frame_context.created_at);
 		let since_epoch = frame_context.created_at.duration_since(epoch);
 		// A re-encoded frame is stamped when it is encoded, which can be later
 		// than the capture time of a frame still in the queue.
@@ -573,7 +575,7 @@ async fn run_packet_consumer(
 					extra_flags,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
-					ctx.fec_percentage(),
+					live.fec_percentage(),
 					frame_number,
 					&mut sequence_number,
 					rtp_timestamp,
@@ -586,7 +588,7 @@ async fn run_packet_consumer(
 					extra_flags,
 					ctx.packet_size,
 					ctx.minimum_fec_packets,
-					ctx.fec_percentage(),
+					live.fec_percentage(),
 					frame_number,
 					&mut sequence_number,
 					rtp_timestamp,
@@ -616,7 +618,7 @@ async fn run_packet_consumer(
 			epoch: reset_epoch,
 			payload,
 			// A picture that is sent again has no capture of its own.
-			timing: (frame_context.sequence.is_some() && ctx.timing.reports()).then(|| Encoded {
+			timing: (frame_context.sequence.is_some() && live.timing.reports()).then(|| Encoded {
 				frame: frame_number,
 				captured_at: frame_context.created_at,
 				capture: frame_context.channel_wait,
@@ -629,7 +631,7 @@ async fn run_packet_consumer(
 			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
 			break;
 		}
-		ctx.counters.sent();
+		live.counters.sent();
 
 		let t_sent = std::time::Instant::now();
 
@@ -708,6 +710,7 @@ impl VideoPipeline {
 		gpu: GpuContext,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
+		live: Arc<LiveVideo>,
 		keys_rx: SessionKeysReceiver,
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
@@ -728,6 +731,7 @@ impl VideoPipeline {
 			gpu,
 			config,
 			context,
+			live,
 			keys_rx,
 			scale_from,
 		};
@@ -775,6 +779,7 @@ struct VideoPipelineInner {
 	gpu: GpuContext,
 	config: VideoStreamConfig,
 	context: VideoStreamContext,
+	live: Arc<LiveVideo>,
 	keys_rx: SessionKeysReceiver,
 	/// For a stream at its own size (a guest's): the size the frames are expected at. The
 	/// encoder then stays at the stream's size and scales every frame to it. `None` for the
@@ -872,7 +877,7 @@ impl VideoPipelineInner {
 	) -> (tokio::task::JoinHandle<()>, EncodedFrames) {
 		let ctx = &self.context;
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(ctx.fec_percentage(), ctx.minimum_fec_packets);
+		packetizer.warm_up(self.live.fec_percentage(), ctx.minimum_fec_packets);
 		let in_flight = Arc::new(AtomicUsize::new(0));
 		// Sized just above the gate on `in_flight`, so it never blocks the producer: that gate
 		// governs admission, not the channel filling.
@@ -895,6 +900,7 @@ impl VideoPipelineInner {
 			idr_tx,
 			packetizer,
 			ctx.clone(),
+			self.live.clone(),
 			self.config.clone(),
 			sink,
 			light_rx,
@@ -1060,7 +1066,7 @@ impl VideoPipelineInner {
 			stream.limit_frame_bytes(capacity.saturating_sub(8 + capture_time));
 		} else if ctx.pyrowave_records {
 			stream.limit_frame_bytes(
-				packetizer::frame_capacity(ctx.packet_size, ctx.fec_percentage()).saturating_sub(capture_time),
+				packetizer::frame_capacity(ctx.packet_size, self.live.fec_percentage()).saturating_sub(capture_time),
 			);
 		}
 		Ok(StreamEncoder::PyroWave(stream))

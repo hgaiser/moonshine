@@ -1,5 +1,4 @@
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 
 use async_shutdown::ShutdownManager;
 use rtsp_types::Method;
@@ -10,30 +9,27 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
+mod announce;
+
 use crate::ShutdownReason;
-use crate::extensions::{HdrFormat, LaunchExtensions, hdr_format as hdr_format_of};
+use crate::extensions::LaunchExtensions;
 use crate::gpu::GpuContext;
-use crate::network_link::{self, NetworkLink};
+use crate::network_link::NetworkLink;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
-use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamConfig;
-use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::audio::microphone_stream;
-use crate::session::stream::audio::pcm;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
-use crate::session::stream::cipher::{self, Cipher, SessionCiphers};
 use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStreamConfig;
-use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::pacing;
-use crate::session::stream::video::video_bitrate_within;
+pub(crate) use announce::MAX_REFERENCES;
+use announce::{Announce, Refusal};
 
 /// The SETUP answer's header with the payload of the client's video or audio PINGs.
 const PING_PAYLOAD_HEADER: &str = "X-SS-Ping-Payload";
@@ -84,10 +80,6 @@ enum EncryptionFlags {
 	Video = 0x02,
 	Audio = 0x04,
 	Microphone = 0x08,
-}
-
-fn video_bitrate_bps(kbps: usize) -> Option<usize> {
-	kbps.checked_mul(1_000).filter(|bps| u32::try_from(*bps).is_ok())
 }
 
 #[derive(Clone)]
@@ -419,405 +411,27 @@ impl RtspServer {
 
 		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp_session:#?}");
 
-		let width = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportWd") {
-			Ok(width) => width,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-video[0].clientViewportWd in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let height = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportHt") {
-			Ok(height) => height,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-video[0].clientViewportHt in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let fps = match get_sdp_attribute(&sdp_session, "x-nv-video[0].maxFPS") {
-			Ok(fps) => fps,
-			Err(()) => {
-				tracing::warn!("Failed to parse xx-nv-video[0].maxFPS in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		if fps == 0 {
-			tracing::warn!("Rejected zero client video frame rate");
-			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-		}
-		let requested_packet_size: usize = match get_sdp_attribute(&sdp_session, "x-nv-video[0].packetSize") {
-			Ok(packet_size) => packet_size,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-video[0].packetSize in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let packet_size = self.video_config.clamp_packet_size(requested_packet_size);
-		if !VideoStreamConfig::valid_packet_size(packet_size) {
-			tracing::warn!("Rejected invalid client video packet size: {packet_size}");
-			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-		}
-		if packet_size != requested_packet_size {
-			tracing::info!("Clamping client video packet size from {requested_packet_size} to {packet_size} bytes.");
-		}
-		let bitrate_kbps: usize = match get_sdp_attribute(&sdp_session, "x-ml-video.configuredBitrateKbps") {
-			Ok(bitrate) => bitrate,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-ml-video.configuredBitrateKbps in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		// The application's limits, whatever the client asks for.
-		let limits = match self.session_manager.get_session_context().await {
-			Ok(Some(context)) => context.application.stream_limits,
-			_ => Default::default(),
-		};
-		let (fps, bitrate_kbps) = {
-			let (limited_fps, limited_kbps) = (limits.fps(fps), limits.bitrate_kbps(bitrate_kbps));
-			if (limited_fps, limited_kbps) != (fps, bitrate_kbps) {
-				tracing::info!(
-					"The application's limits hold the stream to {limited_fps} fps and {limited_kbps} kb/s (the client asked for {fps} fps and {bitrate_kbps} kb/s)."
-				);
-			}
-			(limited_fps, limited_kbps)
-		};
-		let Some(bitrate) = video_bitrate_bps(bitrate_kbps) else {
-			tracing::warn!("Client video bitrate {bitrate_kbps} kbps overflows bits per second");
-			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-		};
-		let minimum_fec_packets = match get_sdp_attribute(&sdp_session, "x-nv-vqos[0].fec.minRequiredFecPackets") {
-			Ok(minimum_fec_packets) => minimum_fec_packets,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-vqos[0].fec.minRequiredFecPackets in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let video_qos_type: String = match get_sdp_attribute(&sdp_session, "x-nv-vqos[0].qosTrafficType") {
-			Ok(video_qos_type) => video_qos_type,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-vqos[0].qosTrafficType in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let video_format: u32 = match get_sdp_attribute(&sdp_session, "x-nv-vqos[0].bitStreamFormat") {
-			Ok(video_format) => video_format,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-vqos[0].bitStreamFormat in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let video_format = match VideoFormat::try_from(video_format) {
-			Ok(video_format) => video_format,
-			Err(()) => {
-				tracing::warn!("Invalid video format: {}", video_format);
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-
-		let dynamic_range: u32 =
-			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].dynamicRangeMode").unwrap_or_default();
-		let dynamic_range = VideoDynamicRange::try_from(dynamic_range).unwrap_or_default();
-		let dynamic_range = if limits.hdr {
-			dynamic_range
-		} else {
-			VideoDynamicRange::default()
-		};
-
-		// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`.
-		let hdr_format: u8 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].hdrFormat").unwrap_or(0);
-		let hdr_format = match hdr_format_of(hdr_format, video_format, self.video_config.dynamic_hdr) {
-			_ if dynamic_range == VideoDynamicRange::Sdr => HdrFormat::default(),
-			Some(format) => format,
-			None => {
-				tracing::warn!("Client asked for HDR format {hdr_format}, which is not offered; using PQ.");
-				HdrFormat::default()
-			},
-		};
-
-		// Record framing lets a PyroWave frame with lost packets still be shown.
-		let pyrowave_features: u32 =
-			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].pyrowaveFeatures").unwrap_or_default();
-		let pyrowave_records = video_format == VideoFormat::PyroWave && pyrowave_features & 1 != 0;
-		let capture_timing: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-video.captureTiming").unwrap_or(0);
-		let capture_timing = capture_timing == 1;
-		let fec_gf16: u32 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].fecGf16").unwrap_or(0);
-		let fec_gf16 = fec_gf16 == 1;
-		if fec_gf16 {
-			tracing::info!("Client asks for GF(2^16) video FEC.");
-		}
-		let mbps = |name| get_optional_sdp_attribute(&sdp_session, name).unwrap_or(0);
-		let pace = pacing::pace(
-			mbps("x-ss-video[0].pyrowaveLinkMbps"),
-			match video_format {
-				VideoFormat::PyroWave => mbps("x-ss-video[0].pyrowavePaceMbps"),
-				_ => 0,
-			},
-			link.mbps,
-			bitrate,
-		);
-		let wifi_keep_awake = crate::session::stream::video::keep_awake::interval(
-			get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].wifiKeepAwake").unwrap_or(0),
-		);
-
-		let chroma_sampling_type: u32 =
-			get_optional_sdp_attribute(&sdp_session, "x-ss-video[0].chromaSamplingType").unwrap_or_default();
-		let chroma_sampling_type = VideoChromaSampling::try_from(chroma_sampling_type).unwrap_or_default();
-		// Packed 4:4:4, version 1. A refusal that names it lets the client tell why.
-		let packed_444 = match get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].chromaPacking").unwrap_or(0u8) {
-			0 => false,
-			1 if chroma_sampling_type == VideoChromaSampling::Yuv420
-				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1)
-				&& hdr_format == HdrFormat::Pq =>
-			{
-				tracing::info!("Client asks for packed 4:4:4 in {video_format:?}.");
-				true
-			},
-			version => {
-				tracing::warn!(
-					"Client asked for packed 4:4:4 version {version} in {video_format:?}, which is not offered."
-				);
-				return packed_refusal(cseq, request.version(), "packed 4:4:4 is not offered for this stream");
-			},
-		};
-		// The packed picture is twice as high, which can be over the GPU's limit.
-		if packed_444 {
-			let gpu = self.gpu.clone();
-			let ten_bit = dynamic_range == VideoDynamicRange::Hdr;
-			let fits =
-				tokio::task::spawn_blocking(move || packed_444_fits(&gpu, video_format, ten_bit, width, height)).await;
-			if !matches!(fits, Ok(true)) {
-				tracing::warn!("Refusing packed 4:4:4 at {width}x{height}: the GPU cannot encode a picture that high.");
-				return packed_refusal(
+		let launch = self.session_manager.get_session_context().await.ok().flatten();
+		let streams = Announce::parse(&sdp_session)
+			.and_then(|announce| announce.negotiate(&self.video_config, link, launch.as_ref()));
+		let streams = match streams {
+			Ok(streams) if self.packed_444_fits(&streams.video).await => streams,
+			Ok(_) => {
+				return refusal_response(
 					cseq,
 					request.version(),
 					"packed 4:4:4 is too large for this GPU at this resolution",
 				);
-			}
-		}
-		let packed_hdr10_plus =
-			get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].packed444Hdr10Plus") == Some(1u8);
-		if video_format == VideoFormat::PyroWave {
-			tracing::info!(
-				"Client asks for PyroWave: {chroma_sampling_type:?}, {dynamic_range:?}, record framing {pyrowave_records}."
-			);
-		}
-
-		let max_reference_frames = reference_frames(
-			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
-			fps,
-		);
-		tracing::info!("Requesting {max_reference_frames} reference frames (the encoder may hold fewer).");
-
-		// Bit 0 selects full-range luma, the remaining bits an SDR colorspace.
-		// Sunshine: `colorspace_from_client_config()`
-		const CSC_COLORSPACE_REC601: u32 = 0;
-		const CSC_COLORSPACE_REC709: u32 = 1;
-		let encoder_csc_mode: Option<u32> = get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].encoderCscMode");
-		// Dolby Vision is offered in limited range only.
-		let full_range = encoder_csc_mode.unwrap_or_default() & 0x1 != 0 && hdr_format != HdrFormat::DolbyVision;
-
-		// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for
-		// clients that never chose a colorspace, so it stays quiet; higher
-		// values are explicit requests worth a warning.
-		match encoder_csc_mode.map(|mode| mode >> 1) {
-			Some(CSC_COLORSPACE_REC601) => {
-				tracing::debug!("Client sent SDR colorspace Rec.601 (the protocol default), encoding Rec.709.");
 			},
-			Some(colorspace) if colorspace != CSC_COLORSPACE_REC709 => {
-				tracing::warn!(
-					"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
-				);
-			},
-			_ => {},
-		}
-		tracing::debug!(
-			"Client requested {} range video.",
-			if full_range { "full" } else { "limited" }
-		);
-
-		// Parse the client's encryption flags from the ANNOUNCE SDP.
-		let client_encryption_flags: u8 =
-			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
-
-		// The session ciphers a Nightjar client picked from `x-rl-cipher`. A choice the host did not
-		// offer is refused: the client would decrypt with it, and every packet would fail.
-		let choice = sdp_attribute_text(&sdp_session, cipher::CHOICE_ATTRIBUTE);
-		let Some(cipher) = Cipher::from_choice(choice) else {
-			tracing::warn!("Client asked for session cipher {choice:?}, which is not offered.");
-			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-		};
-		let audio_aead = cipher::audio_aead_requested(sdp_attribute_text(&sdp_session, cipher::AUDIO_AEAD_ATTRIBUTE));
-		if cipher != Cipher::default() || audio_aead {
-			tracing::info!("Client asks for {cipher:?} video and control, AEAD audio and microphone {audio_aead}.");
-		}
-
-		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
-		let (launch_rate, fec_choice, acknowledged_references, display_luminance, no_dynamic_hdr) =
-			match self.session_manager.get_session_context().await {
-				Ok(Some(context)) => (
-					Some(context.refresh_rate_millihz),
-					context.extensions.fec,
-					context.extensions.ltr_ack,
-					context
-						.extensions
-						.hdr_calibration
-						.map(|calibration| calibration.display_luminance()),
-					context.extensions.no_dynamic_hdr,
-				),
-				_ => (None, Default::default(), false, None, false),
-			};
-
-		let mut video_stream_context = VideoStreamContext {
-			width,
-			height,
-			fps,
-			fps_millihz: exact_frame_rate(fps, launch_rate),
-			packet_size,
-			bitrate,
-			minimum_fec_packets,
-			qos: video_qos_type != "0",
-			video_format,
-			dynamic_range,
-			hdr_format,
-			hdr10_plus: self.video_config.dynamic_hdr
-				&& !no_dynamic_hdr
-				&& dynamic_range == VideoDynamicRange::Hdr
-				&& hdr_format == HdrFormat::Pq
-				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1)
-				&& (!packed_444 || packed_hdr10_plus),
-			packed_444,
-			pyrowave_records,
-			capture_timing,
-			fec_gf16,
-			wifi_keep_awake,
-			chroma_sampling_type,
-			max_reference_frames,
-			full_range,
-			encrypt_video: self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0),
-			launch_bitrate_kbps: bitrate_kbps as u32,
-			audio_bitrate: None,
-			audio_repeat_bps: None,
-			counters: Default::default(),
-			timing: Default::default(),
-			pace,
-			jumbo_packets: network_link::is_jumbo(packet_size)
-				&& link.jumbo_packet(self.video_config.max_packet_size).is_some(),
-			fec_choice,
-			acknowledged_references,
-			fec_percent: Default::default(),
-			away: Default::default(),
-			display_luminance,
-			dvr: None,
-		};
-
-		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {
-			Ok(packet_duration) => packet_duration,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-aqos.packetDuration in SDP session.");
+			Err(Refusal::Reason(reason)) => return refusal_response(cseq, request.version(), reason),
+			Err(Refusal::Invalid) => {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		let audio_qos_type: String = match get_sdp_attribute(&sdp_session, "x-nv-aqos.qosTrafficType") {
-			Ok(audio_qos_type) => audio_qos_type,
-			Err(()) => {
-				tracing::warn!("Failed to parse x-nv-aqos.qosTrafficType in SDP session.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-
-		// Parse surround audio attributes from SDP.
-		let surround_channels: u8 =
-			get_optional_sdp_attribute(&sdp_session, "x-nv-audio.surround.numChannels").unwrap_or(2);
-		let surround_mask: u32 =
-			get_optional_sdp_attribute(&sdp_session, "x-nv-audio.surround.channelMask").unwrap_or(0x3);
-		let surround_enable: u8 = get_optional_sdp_attribute(&sdp_session, "x-nv-audio.surround.enable").unwrap_or(0);
-		let audio_quality: u8 =
-			get_optional_sdp_attribute(&sdp_session, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
-
-		let session_ctx = self.session_manager.get_session_context().await.ok().flatten();
-		let (channels, channel_mask) = if surround_enable != 0 {
-			let audio_channels = AudioChannels::from_wire_or_stereo(surround_channels);
-
-			(audio_channels, surround_mask)
-		} else {
-			// Fall back to the values from the HTTP launch request.
-			match session_ctx.as_ref() {
-				Some(session_ctx) => (session_ctx.audio_channels, session_ctx.audio_channel_mask),
-				None => (AudioChannels::Stereo, 0x3),
-			}
-		};
-		let surround_params = session_ctx.and_then(|ctx| ctx.surround_params);
-		let high_quality = audio_quality != 0;
-		let audio_config =
-			AudioConfig::from_channels_with_surround_params(channels, channel_mask, high_quality, surround_params);
-
-		// The codec a Nightjar client picked from `x-rl-audio.codecs`, Opus otherwise.
-		let audio_attribute = |name: &str| get_optional_sdp_attribute::<String>(&sdp_session, name);
-		let audio_choice = match pcm::negotiate(
-			audio_attribute(pcm::CODEC_ATTRIBUTE).as_deref(),
-			audio_attribute(pcm::PCM_FORMAT_ATTRIBUTE).as_deref(),
-			audio_attribute(pcm::REDUNDANCY_ATTRIBUTE).as_deref(),
-		) {
-			Ok(choice) => choice,
-			Err(reason) => {
-				// The client does not wait for an answer to its choice: it would misread any other
-				// audio, so the stream does not start.
-				tracing::warn!("Refusing the stream: {reason}.");
-				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
-			},
-		};
-		let audio_bitrate = audio_choice.codec.bitrate(&audio_config) as usize;
-
-		tracing::debug!(
-			"Audio config: {} channels, mask=0x{:x}, high_quality={}, config={:?}",
-			audio_config.channels,
-			audio_config.channel_mask,
-			audio_config.high_quality,
-			audio_config.stream_config
-		);
-
-		// Moonlight sends the bitrate the user picked so the host can fit the
-		// stream's FEC and other traffic inside it.
-		let video_bitrate = video_bitrate_within(bitrate, self.video_config.fec_percentage, audio_bitrate);
-		tracing::info!(
-			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {bitrate_kbps} kb/s.",
-			video_bitrate / 1_000
-		);
-		video_stream_context.bitrate = video_bitrate;
-		video_stream_context.audio_bitrate = Some(audio_bitrate);
-
-		let mut audio_stream_context = AudioStreamContext {
-			packet_duration_ms: packet_duration,
-			qos: audio_qos_type != "0",
-			audio_config,
-			encrypt_audio: client_encryption_flags & EncryptionFlags::Audio as u8 != 0,
-			microphone_single_framing: get_optional_sdp_attribute::<u8>(
-				&sdp_session,
-				microphone_stream::FRAMING_ATTRIBUTE,
-			) == Some(1),
-			codec: audio_choice.codec,
-			redundancy: false,
-			dvr: None,
-		};
-		if audio_choice.redundancy {
-			audio_stream_context.redundancy = audio_stream_context.repeats_fit(bitrate_kbps as u32);
-			if audio_stream_context.redundancy {
-				video_stream_context.audio_repeat_bps = Some(audio_stream_context.data_wire_bps());
-			}
-			if !audio_stream_context.redundancy {
-				tracing::info!(
-					"The client takes repeated audio packets, but {} kb/s of repeats do not fit in its {bitrate_kbps} kb/s.",
-					audio_stream_context.data_wire_bps() / 1000
-				);
-			}
-		}
 
 		if self
 			.session_manager
-			.set_stream_context(
-				video_stream_context,
-				audio_stream_context,
-				SessionCiphers { cipher, audio_aead },
-			)
+			.set_stream_context(streams.video, streams.audio, streams.ciphers)
 			.await
 			.is_err()
 		{
@@ -827,6 +441,23 @@ impl RtspServer {
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
 			.build(Vec::new())
+	}
+
+	/// Whether the GPU encodes the picture, when it is packed 4:4:4: that is twice as high, which can
+	/// be over the GPU's limit.
+	async fn packed_444_fits(&self, video: &VideoStreamContext) -> bool {
+		if !video.packed_444 {
+			return true;
+		}
+		let gpu = self.gpu.clone();
+		let (format, width, height) = (video.video_format, video.width, video.height);
+		let ten_bit = video.dynamic_range == VideoDynamicRange::Hdr;
+		let fits = tokio::task::spawn_blocking(move || packed_444_fits(&gpu, format, ten_bit, width, height)).await;
+		let fits = matches!(fits, Ok(true));
+		if !fits {
+			tracing::warn!("Refusing packed 4:4:4 at {width}x{height}: the GPU cannot encode a picture that high.");
+		}
+		fits
 	}
 
 	async fn handle_play_request(
@@ -995,8 +626,8 @@ fn rtsp_response(
 		.build(Vec::new())
 }
 
-/// A refusal of packed 4:4:4. The reason names it, so that the client can tell the player.
-fn packed_refusal(cseq: i32, version: rtsp_types::Version, reason: &str) -> rtsp_types::Response<Vec<u8>> {
+/// A refusal with a reason, so that the client can tell the player.
+fn refusal_response(cseq: i32, version: rtsp_types::Version, reason: &str) -> rtsp_types::Response<Vec<u8>> {
 	rtsp_types::Response::builder(version, rtsp_types::StatusCode::BadRequest)
 		.reason_phrase(reason)
 		.header(headers::CSEQ, cseq.to_string())
@@ -1025,62 +656,6 @@ fn packed_444_fits(gpu: &GpuContext, format: VideoFormat, ten_bit: bool, width: 
 	}
 }
 
-/// The text of an SDP attribute, or `None` when it is absent or has no value.
-fn sdp_attribute_text<'a>(sdp_session: &'a sdp_types::Session, attribute: &str) -> Option<&'a str> {
-	sdp_session.get_first_attribute_value(attribute).ok().flatten()
-}
-
-fn get_optional_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &str) -> Option<F> {
-	sdp_session
-		.get_first_attribute_value(attribute)
-		.ok()
-		.flatten()
-		.map(|s| s.trim())
-		.and_then(|s| s.parse().ok())
-}
-
-fn get_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &str) -> Result<F, ()> {
-	sdp_session
-		.get_first_attribute_value(attribute)
-		.map_err(|e| tracing::warn!("Failed to attribute {attribute} from request: {e}"))?
-		.ok_or_else(|| tracing::warn!("No {attribute} attribute in request"))?
-		.trim()
-		.parse()
-		.map_err(|_| tracing::warn!("Attribute {attribute} can't be parsed."))
-}
-
-/// How long ago a lost frame can be and still be recovered by invalidation when the host
-/// chooses the count. It has to cover the round trip, the client's loss detection and the
-/// frames already in flight.
-const INVALIDATION_WINDOW_MS: u32 = 150;
-/// Fewest references held for invalidation, for low frame rates.
-const MIN_INVALIDATION_REFERENCES: u32 = 4;
-/// Most references the codecs can hold (H.264 `max_num_ref_frames`).
-pub(crate) const MAX_REFERENCES: u32 = 16;
-
-/// The reference frames to hold for a client's `maxNumReferenceFrames`.
-///
-/// moonlight-common-c sends 0, "host's choice", when its decoder supports reference frame
-/// invalidation, and 1 otherwise. The encoder predicts from one; the rest let invalidation
-/// reach back to a frame before the loss.
-/// The exact frame rate in thousandths of a frame per second: the launch's when it rounds to
-/// `fps`, the stream's frame rate, and `fps` itself otherwise.
-fn exact_frame_rate(fps: u32, launch_millihz: Option<u32>) -> u32 {
-	match launch_millihz {
-		Some(millihz) if millihz.saturating_add(500) / 1000 == fps => millihz,
-		_ => fps.saturating_mul(1000),
-	}
-}
-
-fn reference_frames(requested: u32, fps: u32) -> u32 {
-	match requested {
-		0 => (fps * INVALIDATION_WINDOW_MS)
-			.div_ceil(1000)
-			.clamp(MIN_INVALIDATION_REFERENCES, MAX_REFERENCES),
-		n => n,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1095,25 +670,6 @@ mod tests {
 		assert_eq!(read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap(), 2);
 		let error = read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap_err();
 		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-	}
-
-	#[test]
-	fn exact_frame_rate_follows_a_matching_launch() {
-		assert_eq!(exact_frame_rate(60, Some(59_940)), 59_940);
-		assert_eq!(exact_frame_rate(120, Some(119_880)), 119_880);
-		// The stream runs at another rate than the launch asked for.
-		assert_eq!(exact_frame_rate(30, Some(59_940)), 30_000);
-		assert_eq!(exact_frame_rate(60, None), 60_000);
-	}
-
-	#[test]
-	fn client_bitrate_conversion_rejects_overflow() {
-		assert_eq!(video_bitrate_bps(150_000), Some(150_000_000));
-		// The encoder accepts u32 bits/sec, so the RTSP value must fit this too.
-		let largest_kbps = (u32::MAX as usize) / 1_000;
-		assert_eq!(video_bitrate_bps(largest_kbps), Some(largest_kbps * 1_000));
-		assert_eq!(video_bitrate_bps(largest_kbps + 1), None);
-		assert_eq!(video_bitrate_bps(usize::MAX), None);
 	}
 
 	#[test]

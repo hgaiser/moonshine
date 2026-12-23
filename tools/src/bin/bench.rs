@@ -13,11 +13,9 @@ use moonshine::session::SessionKeys;
 use moonshine::session::compositor::CompositorConfig;
 use moonshine::session::manager::SessionManager;
 use moonshine::session::stream::audio::AudioChannels;
-use moonshine::session::stream::audio::AudioConfig;
 use moonshine::session::stream::audio::AudioStreamConfig;
 use moonshine::session::stream::audio::AudioStreamContext;
 use moonshine::session::stream::control::ControlStreamConfig;
-use moonshine::session::stream::video::VideoChromaSampling;
 use moonshine::session::stream::video::VideoDynamicRange;
 use moonshine::session::stream::video::VideoFormat;
 use moonshine::session::stream::video::VideoStreamConfig;
@@ -781,49 +779,21 @@ async fn run_benchmark(
 		fps_millihz: target_fps * 1000,
 		packet_size: 1400,
 		bitrate: args.bitrate,
+		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
 		minimum_fec_packets: 2,
-		qos: false,
 		video_format,
 		dynamic_range: if args.hdr {
 			VideoDynamicRange::Hdr
 		} else {
 			VideoDynamicRange::Sdr
 		},
-		hdr_format: Default::default(),
-		hdr10_plus: false,
-		packed_444: false,
-		pyrowave_records: false,
-		capture_timing: false,
-		fec_gf16: false,
-		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
-		full_range: false,
-		encrypt_video: false,
-		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
-		audio_bitrate: None,
-		audio_repeat_bps: None,
-		counters: Default::default(),
-		timing: Default::default(),
-		pace: None,
-		jumbo_packets: false,
-		fec_choice: Default::default(),
-		acknowledged_references: false,
-		fec_percent: Default::default(),
-		away: Default::default(),
-		display_luminance: None,
-		dvr: None,
-		wifi_keep_awake: None,
+		..Default::default()
 	};
 
 	let audio_ctx = AudioStreamContext {
 		packet_duration_ms: 20,
-		qos: false,
-		audio_config: AudioConfig::default(),
-		encrypt_audio: false,
-		microphone_single_framing: false,
-		codec: Default::default(),
-		redundancy: false,
-		dvr: None,
+		..Default::default()
 	};
 
 	tracing::info!("Setting stream contexts...");

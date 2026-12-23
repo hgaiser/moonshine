@@ -443,7 +443,7 @@ impl AudioConfig {
 	}
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AudioStreamContext {
 	/// Duration of each audio packet in milliseconds, typically 20ms for Opus.
 	pub packet_duration_ms: u32,

@@ -977,8 +977,6 @@ mod guest_tests {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::session::stream::audio::AudioConfig;
-	use crate::session::stream::video::{VideoChromaSampling, VideoDynamicRange};
 
 	fn keys(id: i64) -> SessionKeyData {
 		SessionKeyData::new(vec![0x42; 16], id)
@@ -990,47 +988,19 @@ mod tests {
 				width: 1920,
 				height: 1080,
 				fps: 60,
+				fps_millihz: 60_000,
 				packet_size: 1392,
 				bitrate: 20_000,
 				minimum_fec_packets: 2,
-				qos: false,
 				video_format,
-				dynamic_range: VideoDynamicRange::Sdr,
-				chroma_sampling_type: VideoChromaSampling::Yuv420,
 				max_reference_frames: 1,
-				full_range: false,
 				encrypt_video: true,
-				fps_millihz: 60_000,
-				pyrowave_records: false,
-				capture_timing: false,
-				fec_gf16: false,
-				launch_bitrate_kbps: 20,
-				audio_bitrate: None,
-				audio_repeat_bps: None,
-				counters: Default::default(),
-				fec_choice: Default::default(),
-				acknowledged_references: false,
-				fec_percent: Default::default(),
-				away: Default::default(),
-				display_luminance: None,
-				dvr: None,
-				wifi_keep_awake: None,
-				timing: Default::default(),
-				pace: None,
-				jumbo_packets: false,
-				hdr_format: Default::default(),
-				hdr10_plus: false,
-				packed_444: false,
+				..Default::default()
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,
-				qos: false,
-				audio_config: AudioConfig::default(),
 				encrypt_audio: true,
-				microphone_single_framing: false,
-				codec: Default::default(),
-				redundancy: false,
-				dvr: None,
+				..Default::default()
 			},
 		)
 	}

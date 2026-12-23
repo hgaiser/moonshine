@@ -1091,6 +1091,8 @@ impl SessionManager {
 			return Err("The application failed to start. The log of Moonshine says why.".to_string());
 		}
 
+		// What a browser does not have stays at the default: HDR other than PQ, the host's own FEC
+		// share, a paced link and a display calibration.
 		let video = VideoStreamContext {
 			width: request.width,
 			height: request.height,
@@ -1099,23 +1101,14 @@ impl SessionManager {
 			// Moonlight's default, for a Moonlight client that takes the session over.
 			packet_size: 1392,
 			bitrate: request.bitrate,
+			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
 			minimum_fec_packets: 2,
-			qos: false,
 			video_format,
 			dynamic_range: if request.hdr {
 				VideoDynamicRange::Hdr
 			} else {
 				VideoDynamicRange::Sdr
 			},
-			// A browser plays HDR as PQ.
-			hdr_format: Default::default(),
-			hdr10_plus: false,
-			packed_444: false,
-			// The browser frames PyroWave itself.
-			pyrowave_records: false,
-			capture_timing: false,
-			fec_gf16: false,
-			wifi_keep_awake: None,
 			chroma_sampling_type: if request.yuv444 && video_format == VideoFormat::PyroWave {
 				VideoChromaSampling::Yuv444
 			} else {
@@ -1124,27 +1117,10 @@ impl SessionManager {
 			// The browser recovers from a lost frame with reference frame invalidation. It sees a
 			// loss later than Moonlight does (it waits for late datagrams), so it gets the most.
 			max_reference_frames: crate::rtsp::MAX_REFERENCES,
-			full_range: false,
-			encrypt_video: false,
-			launch_bitrate_kbps: (request.bitrate / 1000) as u32,
-			audio_bitrate: None,
-			audio_repeat_bps: None,
-			counters: Default::default(),
-			timing: Default::default(),
-			pace: None,
-			jumbo_packets: false,
-			fec_choice: Default::default(),
-			acknowledged_references: false,
-			fec_percent: Default::default(),
-			away: Default::default(),
-			// A browser sends no calibration.
-			display_luminance: None,
-			dvr: None,
+			..Default::default()
 		};
 		let audio = AudioStreamContext {
-			microphone_single_framing: false,
 			packet_duration_ms: 10,
-			qos: false,
 			// High-quality surround packets do not fit in one datagram on every path (Tailscale's
 			// MTU is 1280), so surround uses the normal quality.
 			audio_config: AudioConfig::from_channels(
@@ -1155,9 +1131,7 @@ impl SessionManager {
 			// A browser gets plain Opus either way; a Moonlight client that takes over asks for
 			// encrypted audio (Moonlight does on a LAN), and the running encoder must match.
 			encrypt_audio: true,
-			codec: Default::default(),
-			redundancy: false,
-			dvr: None,
+			..Default::default()
 		};
 		// A browser gets plain media; a Moonlight client that takes over sends its own ciphers.
 		if self
