@@ -34,6 +34,7 @@ use crate::session::stream::video::VideoStreamHandle;
 use self::application::Application;
 use self::application::ApplicationConfig;
 use self::application::ApplicationContext;
+use self::application::scale_envs;
 use self::compositor::Compositor;
 use self::compositor::CompositorContext;
 use self::compositor::LaunchedCompositor;
@@ -307,7 +308,10 @@ impl InitializedSession {
 						"MOONSHINE_CLIENT_FRAMERATE".to_string(),
 						context.refresh_rate.to_string(),
 					),
-				]),
+				])
+				.into_iter()
+				.chain(context.extensions.display_scale.into_iter().flat_map(scale_envs))
+				.collect(),
 				sandbox,
 				session_name,
 			},

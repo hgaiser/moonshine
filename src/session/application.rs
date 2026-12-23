@@ -344,6 +344,22 @@ async fn warn_about_host_steam(command: &[String]) {
 /// power menu has "Exit Big Picture Mode", not "Switch to Desktop").
 const GAMESCOPE_SESSION_ENV: &[&str] = &["XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY"];
 
+/// The variables that make an app draw its text and controls at `percent` of their size, for the
+/// toolkits that take one: Qt, GTK 3, Enlightenment and the Steam client's windows. A game
+/// draws its own interface and does not look at them.
+pub(crate) fn scale_envs(percent: u32) -> [(String, String); 5] {
+	let factor = format!("{}", f64::from(percent) / 100.0);
+	[
+		("QT_SCALE_FACTOR", factor.clone()),
+		// `GDK_SCALE` takes whole numbers only, and works under X11 only.
+		("GDK_DPI_SCALE", factor.clone()),
+		("ELM_SCALE", factor.clone()),
+		("STEAM_FORCE_DESKTOPUI_SCALING", factor),
+		("XCURSOR_SIZE", (24 * percent / 100).to_string()),
+	]
+	.map(|(key, value)| (key.to_string(), value))
+}
+
 fn make_envs(
 	context: &ApplicationContext,
 	config_env: &BTreeMap<String, String>,

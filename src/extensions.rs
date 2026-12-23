@@ -61,6 +61,8 @@ pub struct LaunchExtensions {
 	/// A foldable tells which of its screens it plays on (`rlScreenChange=1`, control message
 	/// 0x555E).
 	pub screen_change: bool,
+	/// The size of text and controls in the app, in percent (`rlDisplayScale`, 100 to 500).
+	pub display_scale: Option<u32>,
 	/// Input that the client repeats until the host confirms it (`rlInputRepeat=1`, control
 	/// message 0x5554), over direct datagrams beside ENet.
 	pub input_repeat: bool,
@@ -138,6 +140,10 @@ impl LaunchExtensions {
 			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 			screen_change: params.remove("rlScreenChange").is_some_and(|value| value == "1")
 				&& params.remove("rlOtherScreen").is_some(),
+			display_scale: params
+				.remove("rlDisplayScale")
+				.and_then(|value| value.parse().ok())
+				.filter(|percent| (100..=500).contains(percent)),
 			input_repeat: params.remove("rlInputRepeat").is_some_and(|value| value.trim() == "1"),
 			hdr_calibration: HdrCalibration::from_params(params),
 			controllers: params
@@ -419,6 +425,7 @@ pub fn serverinfo_fields() -> String {
 		 <FecControlVersion>1</FecControlVersion>\
 		 <LtrAckVersion>1</LtrAckVersion>\
 		 <ScreenChangeVersion>{}</ScreenChangeVersion>\
+		 <DisplayScaleVersion>1</DisplayScaleVersion>\
 		 <InputRepeatVersion>{INPUT_REPEAT_VERSION}</InputRepeatVersion>\
 		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
@@ -550,6 +557,18 @@ mod tests {
 			describe_lines(&launch, &ADAPTIVE),
 			"a=x-rl-roaming:1\na=x-rl-rtsp-parallel:1\na=x-rl-video.hdrFormats:131\na=x-rl-video.fecGf16:1\na=x-rl-video.wifiKeepAwake:1\na=x-rl-cipher:7\na=x-rl-audio.codecs:3\na=x-rl-audio.pcmFormats:48000,16\na=x-rl-control:0x5532,0x5547,0x5540,0x5542,0x5530,0x553E,0x553B,0x553D,0x5536,0x5537,0x5539,0x5531,0x5538,0x553C\n"
 		);
+	}
+
+	#[test]
+	fn a_display_scale_is_a_percentage_of_100_to_500() {
+		let scale = |value: &str| {
+			LaunchExtensions::from_params(&mut HashMap::from([("rlDisplayScale".into(), value.into())])).display_scale
+		};
+		assert_eq!(scale("150"), Some(150));
+		assert_eq!(scale("500"), Some(500));
+		for wrong in ["0", "99", "501", "x", ""] {
+			assert_eq!(scale(wrong), None, "{wrong}");
+		}
 	}
 
 	#[test]
