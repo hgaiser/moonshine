@@ -696,9 +696,6 @@ async fn run_control_loop(
 	// When a guest was connected last.
 	let mut guest_seen: Option<Instant> = None;
 
-	// When a pad's sound was sent last.
-	let mut pad_sound_at: Option<Instant> = None;
-
 	let mut owner = Client::owner(
 		context.keys_rx.clone(),
 		video_handle.clone(),
@@ -775,9 +772,7 @@ async fn run_control_loop(
 
 		// Send what waits for each client, with its keys.
 		for client in guests.values_mut().map(|guest| &mut guest.client).chain([&mut owner]) {
-			if client.send_feedback(&mut host) {
-				pad_sound_at = Some(Instant::now());
-			}
+			client.send_feedback(&mut host);
 			client.confirm_input(&mut host, Instant::now());
 			client.send_hdr(&mut host, || features.hdr_fallback());
 		}
@@ -791,9 +786,8 @@ async fn run_control_loop(
 		let wait = confirm_at.map_or(Duration::MAX, |at| {
 			at.saturating_duration_since(std::time::Instant::now())
 		});
-		// A pad's sound comes every 5 ms, and must not wait here.
-		let sound = pad_sound_at.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
-		let idle = Duration::from_millis(if sound { 2 } else { 10 });
+		// A pad's haptics come every 1 ms, and must not wait here.
+		let idle = Duration::from_millis(if input::pad_sound::is_playing() { 1 } else { 10 });
 		match host
 			.service(wait.min(idle))
 			.await
