@@ -734,7 +734,14 @@ impl SessionManager {
 			sandbox,
 			input_permissions,
 		)
-		.await?;
+		.await;
+		let Ok(session) = session else {
+			// The parts that did start stop, and may have triggered this session's stop: the next
+			// session needs a new one.
+			let _ = guard.stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+			guard.stop = ShutdownManager::new();
+			return Err(());
+		};
 		guard.session = Some(SessionState::Initialized(session));
 		guard.session_started = Some(SystemTime::now());
 
