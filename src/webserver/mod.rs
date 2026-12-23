@@ -39,11 +39,12 @@ use crate::{
 	tls::TlsAcceptor,
 };
 
+use self::launch_request::{LaunchRequest, ResumeRequest};
 use self::pairing::handle_pair_request;
 
-use super::session::stream::audio::{AudioChannels, SurroundParams};
+use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
-use crate::session::manager::{GUEST_HANDSHAKE, Join};
+use crate::session::manager::{GUEST_HANDSHAKE, GuestChoices, Join};
 
 mod bandwidth_probe;
 mod pace_probe;
@@ -64,6 +65,7 @@ mod doctor;
 pub mod files;
 mod folders;
 mod hub;
+mod launch_request;
 mod native;
 mod network_path;
 mod pairing;
@@ -1287,41 +1289,27 @@ impl Webserver {
 
 	async fn launch(
 		&self,
-		mut params: HashMap<String, String>,
+		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
-		// Input only, microphone only and a second screen join the running game; they start none.
-		if params.get("input_only").is_some_and(|value| value == "1")
-			|| params
-				.get(crate::extensions::SECOND_SCREEN)
-				.is_some_and(|value| value == "1")
-		{
+		if ResumeRequest::joins(&params) {
 			return self
 				.join_or_resume(params, local_address, peer_cert_fingerprint, true)
 				.await;
 		}
 		// The game needs the network, and the video's port.
 		let _no_probe = self.pace_probes.stop().await;
-		let application_id = match params.remove("appid") {
-			Some(application_id) => application_id,
-			None => {
-				let message = format!("Expected 'appid' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let application_id: i32 = match application_id.parse() {
-			Ok(application_id) => application_id,
-			Err(e) => {
-				let message = format!("Failed to parse application ID: {e}");
+		let mut request = match LaunchRequest::parse(params) {
+			Ok(request) => request,
+			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
 			},
 		};
 		// A client that knows the app's UUID names it: the UUID wins over the ID.
-		let application_id = params
-			.remove("appuuid")
+		let application_id = request
+			.application_uuid
 			.and_then(|uuid| {
 				self.application_manager
 					.applications()
@@ -1329,96 +1317,12 @@ impl Webserver {
 					.find(|application| application.uuid().eq_ignore_ascii_case(uuid.trim()))
 					.map(|application| application.id())
 			})
-			.unwrap_or(application_id);
-
-		let mode = match params.remove("mode") {
-			Some(mode) => mode,
-			None => {
-				let message = format!("Expected 'mode' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let mode_parts: Vec<&str> = mode.split('x').collect();
-		if mode_parts.len() != 3 {
-			let message = format!("Expected mode in format WxHxR, but got '{mode}'.");
-			tracing::warn!("{message}");
-			return xml_error(400, &message);
-		}
-		let width: u32 = match mode_parts[0].parse() {
-			Ok(width) => width,
-			Err(e) => {
-				let message = format!("Failed to parse width: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let height: u32 = match mode_parts[1].parse() {
-			Ok(height) => height,
-			Err(e) => {
-				let message = format!("Failed to parse height: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		// Apollo-family clients send a fractional rate, such as 59.94.
-		let Some(refresh_rate_millihz) = parse_refresh_rate(mode_parts[2]) else {
-			let message = format!("Failed to parse refresh rate '{}'.", mode_parts[2]);
-			tracing::warn!("{message}");
-			return xml_error(400, &message);
-		};
-
-		let remote_input_key = match params.remove("rikey") {
-			Some(remote_input_key) => remote_input_key,
-			None => {
-				let message = format!("Expected 'rikey' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let remote_input_key = match hex::decode(remote_input_key) {
-			Ok(remote_input_key) => remote_input_key,
-			Err(e) => {
-				let message = format!("Failed to decode remote input key: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
-		let remote_input_key_id: String = match params.remove("rikeyid") {
-			Some(remote_input_key_id) => remote_input_key_id,
-			None => {
-				let message = format!("Expected 'rikey_id' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let remote_input_key_id: i64 = match remote_input_key_id.parse() {
-			Ok(remote_input_key_id) => remote_input_key_id,
-			Err(e) => {
-				let message =
-					format!("Couldn't parse 'rikey_id' in launch request, got '{remote_input_key_id}' with error: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
-		let surround_audio_info: u32 = params
-			.remove("surroundAudioInfo")
-			.and_then(|s| s.parse().ok())
-			.unwrap_or(196610); // Default: stereo (0x30002)
-		let audio_channels = AudioChannels::from_wire_or_stereo((surround_audio_info & 0xFFFF) as u8);
-		let audio_channel_mask = surround_audio_info >> 16;
-		let surround_params = SurroundParams::parse_optional(params.remove("surroundParams").as_deref());
-
-		let hdr_mode: u32 = params.remove("hdrMode").and_then(|s| s.parse().ok()).unwrap_or(0);
-		let hdr = hdr_mode != 0;
-		let mut extensions = crate::extensions::LaunchExtensions::from_params(&mut params);
+			.unwrap_or(request.application_id);
 		// A device that turned headphone surround on during its last stream keeps it.
 		if let Some(fingerprint) = peer_cert_fingerprint.as_deref()
 			&& self.wants_headphones(fingerprint)
 		{
-			extensions.headphone_surround = true;
+			request.extensions.headphone_surround = true;
 		}
 
 		let application = match self.application_manager.find(application_id) {
@@ -1432,15 +1336,14 @@ impl Webserver {
 
 		// The application's limits, whatever the client asks for.
 		let limits = application.stream_limits;
-		let refresh_rate_millihz = limits.refresh_rate_millihz(refresh_rate_millihz);
+		let refresh_rate_millihz = limits.refresh_rate_millihz(request.refresh_rate_millihz);
 		let refresh_rate = (refresh_rate_millihz + 500) / 1000;
-		if hdr && !limits.hdr {
+		if request.hdr && !limits.hdr {
 			tracing::info!("The application streams in SDR only; the client asked for HDR.");
 		}
-		let hdr = hdr && limits.hdr;
 
 		// A client that asks its user before it closes the running game says whether they agreed.
-		if let Some(agreed) = params.get("rlConfirmReplace").map(|value| value == "1")
+		if let Some(agreed) = request.replace
 			&& let Some(running) = self.session_manager.status().await
 		{
 			let own = running.client.is_some() && running.client == peer_cert_fingerprint;
@@ -1473,15 +1376,15 @@ impl Webserver {
 			.initialize_session(SessionContext {
 				application,
 				application_id,
-				resolution: (width, height),
+				resolution: request.resolution,
 				refresh_rate,
 				refresh_rate_millihz,
-				keys: SessionKeys::new(remote_input_key, remote_input_key_id),
-				audio_channels,
-				audio_channel_mask,
-				surround_params,
-				hdr,
-				extensions,
+				keys: SessionKeys::new(request.key, request.key_id),
+				audio_channels: request.audio_channels,
+				audio_channel_mask: request.audio_channel_mask,
+				surround_params: request.surround_params,
+				hdr: request.hdr && limits.hdr,
+				extensions: request.extensions,
 			})
 			.await;
 
@@ -1550,51 +1453,21 @@ impl Webserver {
 	/// A resume, or a launch that joins the running game (`launched`): its answer is a launch's.
 	async fn join_or_resume(
 		&self,
-		mut params: HashMap<String, String>,
+		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_cert_fingerprint: Option<String>,
 		launched: bool,
 	) -> Response<Full<Bytes>> {
-		let flag = |name: &str| params.get(name).is_some_and(|value| value == "1");
-		let media = GuestMedia::of(flag("input_only"), flag("rlMicOnly"));
-		// The virtual pad it picked for its pads.
-		let gamepad = crate::extensions::gamepad_choice(params.get("rlGamepad").map(String::as_str));
-		// The owner's device's second screen.
-		let second_screen = flag(crate::extensions::SECOND_SCREEN);
-		let remote_input_key = match params.remove("rikey") {
-			Some(remote_input_key) => remote_input_key,
-			None => {
-				let message = format!("Expected 'rikey' in resume request, got {:?}.", params.keys());
+		let request = match ResumeRequest::parse(params) {
+			Ok(request) => request,
+			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
 			},
 		};
-		let remote_input_key = match hex::decode(remote_input_key) {
-			Ok(remote_input_key) => remote_input_key,
-			Err(e) => {
-				let message = format!("Failed to decode remote input key: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
-		let remote_input_key_id: String = match params.remove("rikeyid") {
-			Some(remote_input_key_id) => remote_input_key_id,
-			None => {
-				let message = format!("Expected 'rikey_id' in resume request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let remote_input_key_id: i64 = match remote_input_key_id.parse() {
-			Ok(remote_input_key_id) => remote_input_key_id,
-			Err(e) => {
-				let message =
-					format!("Couldn't parse 'rikey_id' in resume request, got '{remote_input_key_id}' with error: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
+		let GuestChoices {
+			media, second_screen, ..
+		} = request.choices;
 
 		let layout = |channels: AudioChannels| match channels {
 			AudioChannels::Stereo => "stereo",
@@ -1611,11 +1484,10 @@ impl Webserver {
 			.await
 			.filter(|_| media == GuestMedia::Full)
 		{
-			let channels = params
-				.get("surroundAudioInfo")
-				.and_then(|s| s.parse::<u32>().ok())
-				.map(|info| AudioChannels::from_wire_or_stereo((info & 0xFFFF) as u8));
-			if let Some(channels) = channels.filter(|channels| *channels != status.context.audio_channels) {
+			if let Some(channels) = request
+				.audio_channels
+				.filter(|channels| *channels != status.context.audio_channels)
+			{
 				let message = format!(
 					"The running session has {} audio, and this client asks for {}. Stop the session first, or change the client's audio setting.",
 					layout(status.context.audio_channels),
@@ -1627,10 +1499,7 @@ impl Webserver {
 					.await;
 				return xml_error(400, &message);
 			}
-			let hdr = params
-				.get("hdrMode")
-				.and_then(|s| s.parse::<u32>().ok())
-				.map(|mode| mode != 0 && status.context.application.stream_limits.hdr);
+			let hdr = (request.hdr).map(|hdr| hdr && status.context.application.stream_limits.hdr);
 			if let Some(hdr) = hdr.filter(|hdr| *hdr != status.context.hdr) {
 				let message = format!(
 					"The running session streams {}, and this client asks for {}. Stop the session first, or change the client's HDR setting.",
@@ -1645,14 +1514,8 @@ impl Webserver {
 			}
 		}
 
-		let keys = SessionKeyData::new(remote_input_key, remote_input_key_id);
 		// Another device than the owner's, while the owner's streams: it joins the game.
-		let choices = crate::session::manager::GuestChoices {
-			media,
-			gamepad,
-			second_screen,
-		};
-		match self.join(&peer_cert_fingerprint, &keys, choices).await {
+		match self.join(&peer_cert_fingerprint, &request.keys, request.choices).await {
 			Join::Joins => return resume_response(local_address, self.rtsp_port, launched, None),
 			// A second screen needs the device's own stream; it never takes the game over.
 			Join::NotAGuest if second_screen => {
@@ -1669,7 +1532,7 @@ impl Webserver {
 			Join::NotAGuest | Join::Wait { .. } => {},
 		}
 
-		match self.session_manager.stage_resume_keys(keys).await {
+		match self.session_manager.stage_resume_keys(request.keys).await {
 			Ok(()) => {},
 			Err(()) => {
 				let message = "Failed to stage resume session keys".to_string();
@@ -1919,26 +1782,6 @@ impl Webserver {
 	}
 }
 
-/// Bind a TCP listener for the webserver. When the address is IPv6 we disable
-/// `IPV6_V6ONLY` so the single socket also accepts IPv4-mapped connections. This
-/// lets clients reach us over whichever family mDNS advertised (avahi publishes
-/// both an A and AAAA record), avoiding the "online/offline" flip-flop that
-/// happens when one family has no listener.
-/// A refresh rate in hertz, such as `60` or `59.94`, in thousandths of a hertz. Digits after
-/// the third decimal are ignored. `None` outside 1 to 1000 Hz.
-fn parse_refresh_rate(value: &str) -> Option<u32> {
-	let (whole, fraction) = value.trim().split_once('.').unwrap_or((value.trim(), ""));
-	if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-		return None;
-	}
-	let whole: u32 = whole.parse().ok().filter(|hz| *hz <= 1000)?;
-	let mut thousandths = 0;
-	for (i, digit) in fraction.bytes().take(3).enumerate() {
-		thousandths += u32::from(digit - b'0') * 10u32.pow(2 - i as u32);
-	}
-	Some(whole * 1000 + thousandths).filter(|millihz| (1000..=1_000_000).contains(millihz))
-}
-
 fn bind_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
 	let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
 	if address.is_ipv6() {
@@ -2182,23 +2025,4 @@ fn escape_xml(input: impl AsRef<str>) -> String {
 		.replace(">", "&gt;")
 		.replace("\"", "&quot;")
 		.replace("'", "&apos;")
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn refresh_rates_parse_to_millihertz() {
-		assert_eq!(parse_refresh_rate("60"), Some(60_000));
-		assert_eq!(parse_refresh_rate("59.94"), Some(59_940));
-		assert_eq!(parse_refresh_rate("119.880"), Some(119_880));
-		assert_eq!(parse_refresh_rate("23.9761"), Some(23_976));
-		assert_eq!(parse_refresh_rate("0"), None);
-		assert_eq!(parse_refresh_rate("1001"), None);
-		assert_eq!(parse_refresh_rate("-60"), None);
-		assert_eq!(parse_refresh_rate("60."), Some(60_000));
-		assert_eq!(parse_refresh_rate(".5"), None);
-		assert_eq!(parse_refresh_rate("6O"), None);
-	}
 }
