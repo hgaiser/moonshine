@@ -8,6 +8,7 @@ SupplementaryGroups=moonshine
 ExecStart=/usr/bin/start-moonshine.sh /home/%i/.config/moonshine/config.toml
 Environment=MOONSHINE_LOG=moonshine=info
 Restart=always
+RestartSec=5s
 # The sandbox gives each application a systemd user manager of its own, which must create
 # its own cgroups. Moonshine itself runs in the `main` subgroup.
 Delegate=yes
