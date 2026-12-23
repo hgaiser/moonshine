@@ -7,6 +7,7 @@ use async_shutdown::ShutdownManager;
 use manager::SessionShutdownReason;
 use tokio::sync::watch;
 
+use crate::extensions::HdrFormat;
 use crate::gpu::GpuContext;
 use crate::sandbox::SandboxConfig;
 use crate::session::compositor::CompositorConfig;
@@ -583,7 +584,10 @@ impl ResumeState {
 					running.dynamic_range, video.dynamic_range
 				)
 			}),
-			(running.hlg != video.hlg).then(|| format!("HLG {} (asked: {})", running.hlg, video.hlg)),
+			// Dolby Vision and HDR10+ are HDR10 for a client that does not know them.
+			(running.hdr_format != video.hdr_format
+				&& (running.hdr_format, video.hdr_format) != (HdrFormat::DolbyVision, HdrFormat::Pq))
+				.then(|| format!("HDR format {:?} (asked: {:?})", running.hdr_format, video.hdr_format)),
 			(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
 				format!(
 					"chroma {:?} (asked: {:?})",
@@ -995,7 +999,6 @@ mod tests {
 				full_range: false,
 				encrypt_video: true,
 				fps_millihz: 60_000,
-				hlg: false,
 				pyrowave_records: false,
 				capture_timing: false,
 				fec_gf16: false,
@@ -1013,6 +1016,8 @@ mod tests {
 				timing: Default::default(),
 				pace: None,
 				jumbo_packets: false,
+				hdr_format: Default::default(),
+				hdr10_plus: false,
 			},
 			AudioStreamContext {
 				packet_duration_ms: 5,

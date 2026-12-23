@@ -7,7 +7,9 @@ mod content_rate;
 mod dmabuf;
 mod encoder;
 mod fence;
+mod hdr_dynamic;
 mod hdr_sei;
+mod light;
 mod slow_game;
 
 use std::os::fd::{AsFd, AsRawFd};
@@ -21,6 +23,7 @@ use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::frame_hub::FrameHub;
+use crate::extensions::HdrFormat;
 use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
@@ -47,6 +50,8 @@ use crate::session::stream::video::{
 pub(crate) use dmabuf::KcmpProbe;
 use dmabuf::{DmaBufImporter, DmaBufPlane};
 use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
+use hdr_dynamic::{DynamicHdr, DynamicMetadata};
+use light::{Light, LightMeter, LightSource};
 
 use pixelforge::pyrowave::PyroWaveChroma;
 use pixelforge::{
@@ -108,31 +113,42 @@ fn range(full_range: bool) -> ColorRange {
 }
 
 /// The HDR stream colour of a session: HDR10, or HLG for a client that picked it.
-fn hdr_color(range: ColorRange, hlg: bool) -> StreamColor {
-	match hlg {
-		true => StreamColor::Hlg { range },
-		false => StreamColor::Hdr10 { range },
+fn hdr_color(range: ColorRange, format: HdrFormat) -> StreamColor {
+	match format {
+		HdrFormat::Hlg => StreamColor::Hlg { range },
+		HdrFormat::Pq | HdrFormat::DolbyVision => StreamColor::Hdr10 { range },
 	}
 }
 
 /// What a session's frames hold and what its stream says, before any frame
 /// says otherwise: sRGB as BT.709, or PQ as HDR10 (or HLG).
-fn session_colors(dynamic_range: VideoDynamicRange, hlg: bool, full_range: bool) -> (ColorSpec, StreamColor) {
+fn session_colors(dynamic_range: VideoDynamicRange, format: HdrFormat, full_range: bool) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match dynamic_range {
 		VideoDynamicRange::Sdr => (ColorSpec::Srgb, StreamColor::Sdr { range }),
-		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, hdr_color(range, hlg)),
+		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 	}
 }
 
 /// What an HDR session's frame holds, and what the stream becomes for it: SDR
-/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG).
-fn frame_colors(frame: FrameColorSpace, hlg: bool, full_range: bool) -> (ColorSpec, StreamColor) {
+/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG). A Dolby Vision decoder needs its
+/// data with every frame, so there the stream stays BT.2020+PQ for SDR frames too.
+fn frame_colors(frame: FrameColorSpace, format: HdrFormat, full_range: bool) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match frame {
+		FrameColorSpace::Srgb if format == HdrFormat::DolbyVision => (ColorSpec::Srgb, hdr_color(range, format)),
 		FrameColorSpace::Srgb => (ColorSpec::Srgb, StreamColor::Sdr { range }),
-		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, hlg)),
-		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, hlg)),
+		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
+		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, format)),
+	}
+}
+
+/// What a stream tells the screen about each of its pictures, if anything.
+fn dynamic_hdr(ctx: &VideoStreamContext) -> Option<DynamicHdr> {
+	match ctx.hdr_format {
+		HdrFormat::DolbyVision => Some(DynamicHdr::DolbyVision),
+		HdrFormat::Pq if ctx.hdr10_plus => Some(DynamicHdr::Hdr10Plus),
+		_ => None,
 	}
 }
 
@@ -410,6 +426,7 @@ async fn run_packet_consumer(
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
 	sink: watch::Receiver<VideoSink>,
+	light_rx: watch::Receiver<Option<Light>>,
 	client: &'static str,
 ) {
 	let mut frame_number = 0u32;
@@ -419,6 +436,8 @@ async fn run_packet_consumer(
 	let mut last_summary_time = std::time::Instant::now();
 	let frame_interval_us = 1_000_000_000 / ctx.fps_millihz.max(1) as u128;
 	let mut next_rtp_ticks = 0u64;
+	// The HDR data of each picture, for a stream that has it.
+	let mut dynamic_metadata = dynamic_hdr(&ctx).map(DynamicMetadata::new);
 	// When the DVR last asked for a keyframe.
 	let mut dvr_asked: Option<std::time::Instant> = None;
 
@@ -472,6 +491,17 @@ async fn run_packet_consumer(
 			// mode message does.
 			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
+		}
+		if let Some(dynamic) = dynamic_metadata.as_mut().filter(|_| frame_context.inject_hdr) {
+			let mastering = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
+			let light = light_rx.borrow();
+			dynamic.add_to(
+				&mut packet.data,
+				ctx.video_format,
+				light.as_ref(),
+				&mastering,
+				frame_context.created_at,
+			);
 		}
 
 		// The DVR keeps the frame as the encoder wrote it, and asks for keyframes to start clips on.
@@ -995,7 +1025,7 @@ impl VideoPipelineInner {
 		// The stream's colour, and the RGB frames the compositor hands over. The
 		// frames' real format and colour space are only known per frame; the
 		// encoding loop reconfigures the encoder to them as they arrive.
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
 
 		// Create encode configuration.
 		let config = match codec {
@@ -1073,7 +1103,7 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv420 => PyroWaveChroma::Yuv420,
 			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
 		};
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
 		let mut stream = PyroWaveStream::new(
 			context.clone(),
 			shape.width,
@@ -1142,6 +1172,8 @@ impl VideoPipelineInner {
 		// Lets the drop warning tell a backed-up send queue (network) from frames
 		// still encoding (GPU). Weak, so it doesn't keep the channel open.
 		let send_queue = packet_tx.downgrade();
+		// The light of the newest picture that was measured.
+		let (light_tx, light_rx) = watch::channel(None);
 		let consumer = {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
@@ -1162,6 +1194,7 @@ impl VideoPipelineInner {
 				ctx,
 				config,
 				sink,
+				light_rx,
 				if self.scale_from.is_some() { "guest" } else { "owner" },
 			))
 		};
@@ -1219,6 +1252,18 @@ impl VideoPipelineInner {
 			enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
 			metadata: None,
 		};
+
+		// Measures the pictures, for the HDR formats that tell the screen about each of them.
+		let mut light_meter = dynamic_hdr(ctx).and_then(|kind| match LightMeter::new(context.clone()) {
+			Ok(meter) => {
+				tracing::info!("Measuring each HDR picture for {kind:?}.");
+				Some(meter)
+			},
+			Err(e) => {
+				tracing::warn!("Cannot measure the light of the pictures ({e}); {kind:?} goes without.");
+				None
+			},
+		});
 
 		// Whether the client was away at the last turn.
 		let mut was_away = false;
@@ -1601,8 +1646,8 @@ impl VideoPipelineInner {
 				// 203 nits).
 				let content = color_space(&frame.info.colour);
 				let (frame_source, stream_color) = match ctx.dynamic_range {
-					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hlg, ctx.full_range),
-					VideoDynamicRange::Hdr => frame_colors(content, ctx.hlg, ctx.full_range),
+					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
+					VideoDynamicRange::Hdr => frame_colors(content, ctx.hdr_format, ctx.full_range),
 				};
 				let was_hdr = is_hdr(&encoder);
 				encoder
@@ -1694,6 +1739,24 @@ impl VideoPipelineInner {
 						// frame interval.
 						if let Err(e) = import.source().wait_released() {
 							tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
+						} else if let Some(meter) = light_meter.as_mut().filter(|_| inject_hdr) {
+							let started = std::time::Instant::now();
+							let (image, format, size) = import.image();
+							let source = match content {
+								FrameColorSpace::Srgb => LightSource::Srgb,
+								FrameColorSpace::ScrgbLinear => LightSource::Scrgb,
+								FrameColorSpace::Bt2020Pq => LightSource::Pq,
+							};
+							match meter.measure(image, format, size, source) {
+								Ok(light) => {
+									let _ = light_tx.send(light);
+								},
+								Err(e) => {
+									tracing::warn!("Failed to measure a picture, so this stream stops measuring: {e}");
+									light_meter = None;
+								},
+							}
+							tracing::trace!("Measured the picture in {:?}.", started.elapsed());
 						}
 						drop(frame);
 

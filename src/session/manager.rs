@@ -1103,7 +1103,8 @@ impl SessionManager {
 				VideoDynamicRange::Sdr
 			},
 			// A browser plays HDR as PQ.
-			hlg: false,
+			hdr_format: Default::default(),
+			hdr10_plus: false,
 			// The browser frames PyroWave itself.
 			pyrowave_records: false,
 			capture_timing: false,
@@ -1454,6 +1455,11 @@ impl SessionManager {
 	/// USB forwarding, while clients can use it.
 	pub(crate) async fn usb(&self) -> Option<Arc<crate::usb::UsbHost>> {
 		self.inner.lock().await.usb.clone().filter(|usb| usb.offered())
+	}
+
+	/// Whether the host measures HDR pictures.
+	pub(crate) async fn dynamic_hdr_on(&self) -> bool {
+		self.inner.lock().await.video_config.dynamic_hdr
 	}
 
 	/// Whether the setting of Quick Suspend is on.

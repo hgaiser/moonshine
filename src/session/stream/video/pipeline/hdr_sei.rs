@@ -328,6 +328,21 @@ pub(crate) fn inject_hdr_metadata(data: &[u8], metadata: &HdrMetadata, format: V
 	}
 }
 
+/// Put user data (`itu_t_t35`, from the country code on) before the picture of an encoded frame.
+pub(super) fn insert_t35(data: &mut Vec<u8>, t35: &[u8], format: VideoFormat) {
+	// SEI payload type 4 (user_data_registered_itu_t_t35); AV1 metadata type 4 (ITUT_T35).
+	let (at, unit) = match format {
+		VideoFormat::H264 => (find_first_vcl_nal(data, false), build_sei_nal(4, t35, false)),
+		VideoFormat::Hevc => (find_first_vcl_nal(data, true), build_sei_nal(4, t35, true)),
+		VideoFormat::Av1 => {
+			let payload = [&[4], t35].concat();
+			(find_first_frame_obu(data), build_av1_metadata_obu(&payload))
+		},
+		VideoFormat::PyroWave => return,
+	};
+	data.splice(at..at, unit);
+}
+
 fn inject_h264_sei(data: &[u8], m: &HdrMetadata) -> Vec<u8> {
 	let mdcv_payload = build_mdcv_sei_payload(m, false);
 	let clli_payload = build_clli_sei_payload(m);

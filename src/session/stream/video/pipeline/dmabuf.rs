@@ -247,6 +247,14 @@ impl CachedImport {
 		&self.source
 	}
 
+	/// The imported image, for work of our own while no frame reads it.
+	pub(crate) fn image(&self) -> (vk::Image, vk::Format, (u32, u32)) {
+		let ImportParams {
+			width, height, format, ..
+		} = self.params;
+		(self.image, format, (width, height))
+	}
+
 	/// Check whether `fd` refers to the same DMA-BUF this entry was imported from.
 	fn is_same_buffer(&self, fd: BorrowedFd<'_>) -> bool {
 		self.identity.matches(self.fd.as_fd(), fd)

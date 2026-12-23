@@ -789,7 +789,8 @@ async fn run_benchmark(
 		} else {
 			VideoDynamicRange::Sdr
 		},
-		hlg: false,
+		hdr_format: Default::default(),
+		hdr10_plus: false,
 		pyrowave_records: false,
 		capture_timing: false,
 		fec_gf16: false,

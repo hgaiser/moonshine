@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
-use crate::extensions::LaunchExtensions;
+use crate::extensions::{HdrFormat, LaunchExtensions, hdr_format as hdr_format_of};
 use crate::network_link::{self, NetworkLink};
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
@@ -241,6 +241,7 @@ impl RtspServer {
 				quick_suspend: self.control_config.quick_suspend,
 				stream_dvr,
 				usb,
+				dynamic_hdr: self.video_config.dynamic_hdr,
 			},
 		));
 
@@ -513,12 +514,12 @@ impl RtspServer {
 
 		// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`.
 		let hdr_format: u8 = get_optional_sdp_attribute(&sdp_session, "x-rl-video[0].hdrFormat").unwrap_or(0);
-		let hlg = match crate::extensions::hdr_format(hdr_format) {
-			Some(crate::extensions::HdrFormat::Hlg) => dynamic_range == VideoDynamicRange::Hdr,
-			Some(_) => false,
+		let hdr_format = match hdr_format_of(hdr_format, video_format, self.video_config.dynamic_hdr) {
+			_ if dynamic_range == VideoDynamicRange::Sdr => HdrFormat::default(),
+			Some(format) => format,
 			None => {
 				tracing::warn!("Client asked for HDR format {hdr_format}, which is not offered; using PQ.");
-				false
+				HdrFormat::default()
 			},
 		};
 
@@ -567,7 +568,8 @@ impl RtspServer {
 		const CSC_COLORSPACE_REC601: u32 = 0;
 		const CSC_COLORSPACE_REC709: u32 = 1;
 		let encoder_csc_mode: Option<u32> = get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].encoderCscMode");
-		let full_range = encoder_csc_mode.unwrap_or_default() & 0x1 != 0;
+		// Dolby Vision is offered in limited range only.
+		let full_range = encoder_csc_mode.unwrap_or_default() & 0x1 != 0 && hdr_format != HdrFormat::DolbyVision;
 
 		// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for
 		// clients that never chose a colorspace, so it stays quiet; higher
@@ -605,7 +607,7 @@ impl RtspServer {
 		}
 
 		// The launch's `mode` may carry the exact rate (59.94); ANNOUNCE carries it rounded.
-		let (launch_rate, fec_choice, acknowledged_references, display_luminance) =
+		let (launch_rate, fec_choice, acknowledged_references, display_luminance, no_dynamic_hdr) =
 			match self.session_manager.get_session_context().await {
 				Ok(Some(context)) => (
 					Some(context.refresh_rate_millihz),
@@ -615,8 +617,9 @@ impl RtspServer {
 						.extensions
 						.hdr_calibration
 						.map(|calibration| calibration.display_luminance()),
+					context.extensions.no_dynamic_hdr,
 				),
-				_ => (None, Default::default(), false, None),
+				_ => (None, Default::default(), false, None, false),
 			};
 
 		let mut video_stream_context = VideoStreamContext {
@@ -630,7 +633,12 @@ impl RtspServer {
 			qos: video_qos_type != "0",
 			video_format,
 			dynamic_range,
-			hlg,
+			hdr_format,
+			hdr10_plus: self.video_config.dynamic_hdr
+				&& !no_dynamic_hdr
+				&& dynamic_range == VideoDynamicRange::Hdr
+				&& hdr_format == HdrFormat::Pq
+				&& matches!(video_format, VideoFormat::Hevc | VideoFormat::Av1),
 			pyrowave_records,
 			capture_timing,
 			fec_gf16,

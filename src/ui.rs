@@ -223,6 +223,15 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::NextStream,
 	),
 	setting(
+		"dynamic_hdr",
+		&["stream", "video", "dynamic_hdr"],
+		VIDEO,
+		"HDR data for each picture",
+		"Measure how bright each HDR picture is, and tell the client's screen: as HDR10+, or as Dolby Vision for a Nightjar client that asks for it. A screen without them shows HDR10 as before. Costs a little GPU time for each picture.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
 		"adaptive_bitrate",
 		&["stream", "video", "adaptive_bitrate"],
 		VIDEO,

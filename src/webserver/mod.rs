@@ -1075,7 +1075,7 @@ impl Webserver {
 		{
 			response += &format!("<RustHostLastFailure>{}</RustHostLastFailure>", escape_xml(why));
 		}
-		response += &crate::extensions::serverinfo_fields();
+		response += &crate::extensions::serverinfo_fields(self.session_manager.dynamic_hdr_on().await);
 		let (fec_share, packet_cap) = self.session_manager.fec_share_and_packet_cap().await;
 		let link = local_address.map_or_else(NetworkLink::default, |local| NetworkLink::of(local.ip()));
 		response += &crate::extensions::network_fields(link, packet_cap, fec_share);

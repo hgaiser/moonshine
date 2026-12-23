@@ -121,6 +121,11 @@ pub struct VideoStreamConfig {
 	/// client's bitrate; the share of FEC still follows the client's reports.
 	#[serde(default = "default_adaptive_bitrate")]
 	pub adaptive_bitrate: bool,
+
+	/// Whether the host measures the light of each HDR picture, for screens that adapt to it: the
+	/// stream then carries HDR10+ data (HEVC and AV1), and Nightjar clients may pick Dolby Vision.
+	#[serde(default)]
+	pub dynamic_hdr: bool,
 }
 
 fn default_adaptive_bitrate() -> bool {
@@ -188,6 +193,7 @@ impl Default for VideoStreamConfig {
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
 			adaptive_bitrate: true,
+			dynamic_hdr: false,
 		}
 	}
 }
@@ -506,8 +512,11 @@ pub struct VideoStreamContext {
 	/// Dynamic range of the video stream.
 	pub dynamic_range: VideoDynamicRange,
 
-	/// Whether HDR is HLG rather than PQ (Nightjar's `x-rl-video[0].hdrFormat`).
-	pub hlg: bool,
+	/// What an HDR stream is (Nightjar's `x-rl-video[0].hdrFormat`).
+	pub hdr_format: crate::extensions::HdrFormat,
+
+	/// Whether an HDR10 stream tells the screen about each picture, as HDR10+ does.
+	pub hdr10_plus: bool,
 
 	/// How fast the packets of a frame leave, in bits per second; `None`: as fast as they go.
 	pub pace: Option<u64>,

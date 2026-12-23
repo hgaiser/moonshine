@@ -28,6 +28,7 @@ use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
 use crate::session::stream::control::repeat_input::{INPUT_REPEAT_MESSAGE, INPUT_REPEAT_VERSION};
 use crate::session::stream::control::screen_change::{self, SCREEN_CHANGE_MESSAGE};
 use crate::session::stream::control::text_field::TEXT_FIELD_MESSAGE;
+use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
 use crate::session::stream::video::host_timing::{CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
@@ -74,6 +75,8 @@ pub struct LaunchExtensions {
 	/// The luminance of the client's display, as the client measured it (`rlHdrPeakNits`,
 	/// `rlHdrMaxFallNits`, `rlHdrMinMillinits`). Apps are told to target it.
 	pub hdr_calibration: Option<HdrCalibration>,
+	/// The client wants no HDR10+ (`rlHdrDynamic=0`), whatever the host's setting says.
+	pub no_dynamic_hdr: bool,
 	/// The client's controllers (`rlControllers`): the host makes their pads before the game
 	/// starts, and each controller takes its pad when it arrives.
 	pub controllers: Vec<PreparedController>,
@@ -152,6 +155,7 @@ impl LaunchExtensions {
 				.filter(|percent| (100..=500).contains(percent)),
 			input_repeat: params.remove("rlInputRepeat").is_some_and(|value| value.trim() == "1"),
 			hdr_calibration: HdrCalibration::from_params(params),
+			no_dynamic_hdr: params.remove("rlHdrDynamic").as_deref() == Some("0"),
 			controllers: params
 				.remove("rlControllers")
 				.map(|value| PreparedController::parse_list(&value))
@@ -302,6 +306,8 @@ pub struct HostOffers {
 	pub stream_dvr: bool,
 	/// USB forwarding (`[usb] enabled`), while the kernel's driver is there.
 	pub usb: bool,
+	/// The host measures each HDR picture (`[stream.video] dynamic_hdr`).
+	pub dynamic_hdr: bool,
 }
 
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
@@ -365,7 +371,10 @@ pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String 
 	let mut lines = String::from("a=x-rl-roaming:1\n");
 	// SETUP requests together: each has a connection and an answer of its own.
 	lines.push_str("a=x-rl-rtsp-parallel:1\n");
-	lines.push_str(&format!("a=x-rl-video.hdrFormats:{HDR_FORMATS}\n"));
+	lines.push_str(&format!(
+		"a=x-rl-video.hdrFormats:{}\n",
+		hdr_formats(offers.dynamic_hdr)
+	));
 	// GF(2^16) video FEC, for a client that asks with `x-rl-video[0].fecGf16:1`.
 	lines.push_str("a=x-rl-video.fecGf16:1\n");
 	// Wi-Fi keep-awake datagrams in video gaps, for a client that asks with
@@ -394,23 +403,32 @@ pub fn describe_lines(launch: &LaunchExtensions, offers: &HostOffers) -> String 
 }
 
 /// HDR formats, as bits of `HdrFormats` and `x-rl-video.hdrFormats`: PQ (HDR10), HLG, and HLG also
-/// for PyroWave (0x80). Dolby Vision (8.1, 8.4, 10.1) needs RPU metadata for each frame, which
-/// nothing in Moonshine or pixelforge makes.
-const HDR_FORMATS: u8 = 1 | 2 | 0x80;
-
-/// The HDR format a client picked with `x-rl-video[0].hdrFormat`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HdrFormat {
-	Pq,
-	Hlg,
+/// for PyroWave (0x80). A host that measures the pictures (`dynamic`) also offers Dolby Vision
+/// profiles 8.1 (HEVC, 4) and 10.1 (AV1, 16). Not offered: profile 8.4 (8), with HLG below, and
+/// full range for 8.1 (0x40).
+fn hdr_formats(dynamic: bool) -> u8 {
+	let formats = 1 | 2 | 0x80;
+	if dynamic { formats | 4 | 16 } else { formats }
 }
 
-/// The format of an `x-rl-video[0].hdrFormat` value: 0 (absent) and 1 are PQ, 2 HLG. `None` for
-/// anything not offered.
-pub fn hdr_format(value: u8) -> Option<HdrFormat> {
-	match value {
-		0 | 1 => Some(HdrFormat::Pq),
-		2 => Some(HdrFormat::Hlg),
+/// The HDR format a client picked with `x-rl-video[0].hdrFormat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrFormat {
+	/// HDR10.
+	#[default]
+	Pq,
+	Hlg,
+	/// HDR10, with Dolby Vision's data for each picture (profile 8.1 or 10.1).
+	DolbyVision,
+}
+
+/// The format of an `x-rl-video[0].hdrFormat` value for a stream in `codec`: 0 (absent) and 1 are
+/// PQ, 2 HLG. `None` for anything not offered.
+pub fn hdr_format(value: u8, codec: VideoFormat, dynamic: bool) -> Option<HdrFormat> {
+	match (value, codec) {
+		(0 | 1, _) => Some(HdrFormat::Pq),
+		(2, _) => Some(HdrFormat::Hlg),
+		(4, VideoFormat::Hevc) | (16, VideoFormat::Av1) if dynamic => Some(HdrFormat::DolbyVision),
 		_ => None,
 	}
 }
@@ -421,7 +439,8 @@ pub fn hdr_format(value: u8) -> Option<HdrFormat> {
 const RUST_HOST_VERSION: &str = "3.0.0";
 
 /// The extension fields of `/serverinfo`.
-pub fn serverinfo_fields() -> String {
+/// `dynamic_hdr`: see [`HostOffers::dynamic_hdr`].
+pub fn serverinfo_fields(dynamic_hdr: bool) -> String {
 	format!(
 		"<RustHostVersion>{RUST_HOST_VERSION}</RustHostVersion>\
 		 <ControllerIdentityVersion>1</ControllerIdentityVersion>\
@@ -429,7 +448,8 @@ pub fn serverinfo_fields() -> String {
 		 <AudioLayouts>15</AudioLayouts>\
 		 <AudioCodecs>{}</AudioCodecs>\
 		 <AudioHiResPcmVersion>{}</AudioHiResPcmVersion>\
-		 <HdrFormats>{HDR_FORMATS}</HdrFormats>\
+		 <HdrFormats>{}</HdrFormats>\
+		 <HdrDynamicControl>1</HdrDynamicControl>\
 		 <CursorShapeVersion>{CURSOR_SHAPE_VERSION}</CursorShapeVersion>\
 		 <FecGf16Version>1</FecGf16Version>\
 		 <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
@@ -451,6 +471,7 @@ pub fn serverinfo_fields() -> String {
 		 <ControllerPreparation>1</ControllerPreparation>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
+		hdr_formats(dynamic_hdr),
 		screen_change::VERSION,
 		cipher::OFFERED,
 		crate::pake::PAKE_VERSION,
@@ -499,6 +520,7 @@ mod tests {
 		quick_suspend: false,
 		stream_dvr: false,
 		usb: false,
+		dynamic_hdr: false,
 	};
 
 	#[test]
@@ -623,36 +645,36 @@ mod tests {
 			assert!(params.is_empty());
 		}
 		assert!(!LaunchExtensions::from_params(&mut HashMap::new()).ltr_ack);
-		assert!(serverinfo_fields().contains("<LtrAckVersion>1</LtrAckVersion>"));
+		assert!(serverinfo_fields(false).contains("<LtrAckVersion>1</LtrAckVersion>"));
 	}
 
 	#[test]
 	fn pcm_and_its_format_are_offered() {
-		let fields = serverinfo_fields();
+		let fields = serverinfo_fields(false);
 		assert!(fields.contains("<AudioCodecs>3</AudioCodecs>"));
 		assert!(fields.contains("<AudioHiResPcmVersion>1</AudioHiResPcmVersion>"));
 	}
 
 	#[test]
 	fn only_offered_hdr_formats_are_taken() {
-		assert_eq!(hdr_format(0), Some(HdrFormat::Pq));
-		assert_eq!(hdr_format(1), Some(HdrFormat::Pq));
-		assert_eq!(hdr_format(2), Some(HdrFormat::Hlg));
+		assert_eq!(hdr_format(0, VideoFormat::Hevc, true), Some(HdrFormat::Pq));
+		assert_eq!(hdr_format(1, VideoFormat::Hevc, true), Some(HdrFormat::Pq));
+		assert_eq!(hdr_format(2, VideoFormat::Hevc, true), Some(HdrFormat::Hlg));
 		// Dolby Vision, and the offer flags, are not offered.
 		for value in [4, 8, 16, 0x40, 0x80] {
-			assert_eq!(hdr_format(value), None);
+			assert_eq!(hdr_format(value, VideoFormat::Hevc, false), None);
 		}
-		assert!(serverinfo_fields().contains("<HdrFormats>131</HdrFormats>"));
+		assert!(serverinfo_fields(false).contains("<HdrFormats>131</HdrFormats>"));
 	}
 
 	#[test]
 	fn pake_pairing_is_offered() {
-		assert!(serverinfo_fields().contains("<PairingPakeVersion>1</PairingPakeVersion>"));
+		assert!(serverinfo_fields(false).contains("<PairingPakeVersion>1</PairingPakeVersion>"));
 	}
 
 	#[test]
 	fn all_session_ciphers_are_offered() {
-		assert!(serverinfo_fields().contains("<SessionCiphers>7</SessionCiphers>"));
+		assert!(serverinfo_fields(false).contains("<SessionCiphers>7</SessionCiphers>"));
 		assert!(describe_lines(&LaunchExtensions::default(), &ADAPTIVE).contains("a=x-rl-cipher:7\n"));
 	}
 
@@ -676,8 +698,36 @@ mod tests {
 	}
 
 	#[test]
+	fn dolby_vision_is_offered_by_a_host_that_measures() {
+		assert!(serverinfo_fields(true).contains("<HdrFormats>151</HdrFormats>"));
+		let offers = super::HostOffers {
+			dynamic_hdr: true,
+			..Default::default()
+		};
+		assert!(describe_lines(&LaunchExtensions::default(), &offers).contains("a=x-rl-video.hdrFormats:151\n"));
+		// Profile 8.1 is HEVC, 10.1 is AV1.
+		let dolby_vision = Some(HdrFormat::DolbyVision);
+		assert_eq!(hdr_format(4, VideoFormat::Hevc, true), dolby_vision);
+		assert_eq!(hdr_format(16, VideoFormat::Av1, true), dolby_vision);
+		assert_eq!(hdr_format(4, VideoFormat::Av1, true), None);
+		assert_eq!(hdr_format(16, VideoFormat::Hevc, true), None);
+		assert_eq!(hdr_format(4, VideoFormat::Hevc, false), None);
+		assert_eq!(hdr_format(8, VideoFormat::Hevc, true), None);
+	}
+
+	#[test]
+	fn a_client_turns_hdr10_plus_off() {
+		let launch = |value: &str| {
+			let mut params = [("rlHdrDynamic".to_string(), value.to_string())].into();
+			LaunchExtensions::from_params(&mut params)
+		};
+		assert!(launch("0").no_dynamic_hdr);
+		assert!(!launch("1").no_dynamic_hdr);
+	}
+
+	#[test]
 	fn hdr_calibration_is_offered() {
-		assert!(serverinfo_fields().contains("<HdrCalibrationVersion>1</HdrCalibrationVersion>"));
+		assert!(serverinfo_fields(false).contains("<HdrCalibrationVersion>1</HdrCalibrationVersion>"));
 	}
 
 	#[test]
