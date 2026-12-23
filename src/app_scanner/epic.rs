@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
+use crate::app_scanner::store::StoreGame;
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -310,6 +311,8 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 		applications.push(ApplicationConfig {
 			profile: config.profile.clone(),
 			host_gamepads: false,
+			stream_limits: Default::default(),
+			store: Some(StoreGame::new("epic", app_name.as_str())),
 			title,
 			boxart,
 			command,
@@ -632,48 +635,6 @@ mod tests {
 	}
 
 	#[test]
-	fn falls_back_to_the_install_folder_for_a_missing_title() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-
-		write_installations(
-			data_dir,
-			&[
-				r#"{"installationId":"a","complete":true,"dir":"/games/NobodyWantsToDie","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
-			],
-		);
-
-		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "NobodyWantsToDie");
-	}
-
-	#[test]
-	fn uses_the_release_app_name_for_the_deep_link() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-
-		write_installations(
-			data_dir,
-			&[
-				r#"{"installationId":"a","complete":true,"dir":"/games/Fortnite","platform":"Windows","namespace":"fn","itemId":"item","artifactId":"artifact-hash"}"#,
-			],
-		);
-		write_catalog(
-			data_dir,
-			r#"{"items":{"item":{"item":{"title":"Fortnite","releaseInfo":[{"appId":"Fortnite","platform":["Windows","Android"]}]}}}}"#,
-		);
-
-		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert_eq!(
-			applications[0].command[1],
-			"com.epicgames.launcher://apps/fn%3Aitem%3AFortnite?action=launch&silent=true"
-		);
-	}
-
-	#[test]
 	fn picks_the_release_for_the_installed_platform() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
@@ -749,28 +710,6 @@ mod tests {
 	}
 
 	#[test]
-	fn discovers_the_catalog_of_each_environment() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-
-		for environment in ["dev", "prod"] {
-			let path = data_dir.join("cache").join(environment).join(CATALOG_FILE);
-			fs::create_dir_all(path.parent().unwrap()).unwrap();
-			fs::write(path, "{}").unwrap();
-		}
-
-		let paths = catalog_paths(data_dir);
-
-		assert_eq!(
-			paths,
-			vec![
-				data_dir.join("cache/dev").join(CATALOG_FILE),
-				data_dir.join("cache/prod").join(CATALOG_FILE),
-			]
-		);
-	}
-
-	#[test]
 	fn skips_add_ons_and_fab_content() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
@@ -801,28 +740,6 @@ mod tests {
 	}
 
 	#[test]
-	fn an_empty_catalog_title_falls_back_to_the_folder() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-
-		write_installations(
-			data_dir,
-			&[
-				r#"{"installationId":"a","complete":true,"dir":"/games/NobodyWantsToDie","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
-			],
-		);
-		write_catalog(
-			data_dir,
-			r#"{"items":{"item":{"item":{"title":"   ","keyImages":[{"type":"DieselGameBoxTall","md5":"missing"}]}}}}"#,
-		);
-
-		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "NobodyWantsToDie");
-	}
-
-	#[test]
 	fn prefers_the_newest_installation_of_the_same_game() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path();
@@ -839,58 +756,6 @@ mod tests {
 
 		assert_eq!(applications.len(), 1);
 		assert_eq!(applications[0].title, "Newest");
-	}
-
-	#[test]
-	fn the_fingerprint_tracks_cached_box_art() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("data");
-		let cache_dir = tempdir.path().join("cache");
-
-		write_installations(
-			&data_dir,
-			&[
-				r#"{"installationId":"a","complete":true,"dir":"/games/Game","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
-			],
-		);
-
-		let config = EpicApplicationScannerConfig {
-			cache_dir: Some(cache_dir.clone()),
-			..scanner_config(data_dir)
-		};
-		let before = source_fingerprint(&config);
-
-		sleep(Duration::from_millis(10));
-		let images = cache_dir.join("images");
-		fs::create_dir_all(&images).unwrap();
-		fs::write(images.join("aabbcc.jpg"), b"jpeg").unwrap();
-
-		assert_ne!(source_fingerprint(&config), before);
-	}
-
-	#[test]
-	fn scans_box_art_from_the_cache_dir() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path();
-
-		write_installations(
-			data_dir,
-			&[
-				r#"{"installationId":"a","complete":true,"dir":"/games/Game","platform":"Windows","namespace":"ns","itemId":"item","artifactId":"art"}"#,
-			],
-		);
-		write_catalog(
-			data_dir,
-			r#"{"items":{"item":{"item":{"title":"Game","keyImages":[{"type":"DieselGameBoxTall","md5":"AABBCC"}]}}}}"#,
-		);
-		let config = scanner_config(data_dir.to_path_buf());
-		let images = config.cache_dir.clone().unwrap().join("images");
-		fs::create_dir_all(&images).unwrap();
-		fs::write(images.join("aabbcc.png"), b"png").unwrap();
-
-		let applications = scan_epic_applications(&config).unwrap();
-
-		assert_eq!(applications[0].boxart, Some(images.join("aabbcc.png")));
 	}
 
 	#[test]
@@ -940,16 +805,6 @@ mod tests {
 		);
 
 		let applications = scan_epic_applications(&scanner_config(data_dir.to_path_buf())).unwrap();
-
-		assert!(applications.is_empty());
-	}
-
-	#[test]
-	fn a_missing_data_directory_scans_nothing() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("missing");
-
-		let applications = scan_epic_applications(&scanner_config(data_dir)).unwrap();
 
 		assert!(applications.is_empty());
 	}

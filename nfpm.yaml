@@ -36,6 +36,8 @@ contents:
     dst: /usr/lib/systemd/system/moonshine@.service
   - src: ./dist/50-moonshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+  - src: ./dist/51-moonshine-power.rules
+    dst: /usr/share/polkit-1/rules.d/51-moonshine-power.rules
   - src: ./dist/moonshine-sysusers.conf
     dst: /usr/lib/sysusers.d/moonshine.conf
   # ferriscope's WSI layer, staged by dist/install-wsi.sh.
@@ -67,9 +69,13 @@ overrides:
       - libstdc++6
       - libgcc-s1
       - libwayland-client0
+      - libpipewire-0.3-0t64 | libpipewire-0.3-0
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      - pipewire
+      - wireplumber
   rpm:
     depends:
       - glibc
@@ -79,6 +85,10 @@ overrides:
       - libstdc++
       - libgcc
       - libwayland-client
+      - pipewire-libs
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      - pipewire
+      - wireplumber

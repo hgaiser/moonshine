@@ -1,0 +1,15 @@
+// Allow members of the 'moonshine' group to suspend, hibernate, restart and power off the
+// computer, for a paired device's "Sleep PC", "Hibernate", "Restart" and "Shut down" (the `allow_sleep` and
+// `allow_restart_shutdown` settings). Moonshine runs as a system service without a logind
+// session, so logind asks for an administrator's password unless polkit allows it. Only the plain
+// actions are allowed: logind still refuses while another user is logged in or a program blocks
+// them. Remove this file to take the right away. See TIPS.md.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.hibernate" ||
+         action.id == "org.freedesktop.login1.reboot" ||
+         action.id == "org.freedesktop.login1.power-off") &&
+        subject.isInGroup("moonshine")) {
+        return polkit.Result.YES;
+    }
+});

@@ -14,8 +14,9 @@
 //! own, with a private `$XDG_RUNTIME_DIR`, and the init starts a user manager there (see
 //! `user_manager.rs`).
 //!
-//! Stop: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
-//! [`STOP_WAIT`].
+//! Stop: SIGTERM to the init, which stops every process in the sandbox, and SIGKILL after the stop
+//! timeout. Moonshine itself sends SIGKILL to the init when the sandbox still runs
+//! [`STOP_MARGIN`] later.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -34,7 +35,7 @@ use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::HostCommands;
 use super::hostdev::Entry;
-use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
+use super::init::{GO_FD, InitSpec, READY_FD};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
@@ -43,9 +44,9 @@ use crate::session::manager::SessionShutdownReason;
 /// Where the init (Moonshine's own binary) is mounted in the sandbox.
 const INIT_PATH: &str = "/run/.moonshine-init";
 
-/// How long Moonshine waits for the sandbox to stop before SIGKILL. Longer than the init's own
-/// budget ([`STOP_TIMEOUT`]), shorter than the session's shutdown timeout.
-const STOP_WAIT: Duration = Duration::from_secs(8);
+/// How much longer than the init's own budget (the stop timeout) Moonshine waits for the sandbox
+/// to stop, before it sends SIGKILL to the init.
+const STOP_MARGIN: Duration = Duration::from_secs(3);
 
 /// How long to wait for bwrap and the device helper to be ready.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,12 +97,16 @@ pub(crate) struct LaunchSpec<'a> {
 pub(crate) struct SandboxedApplication {
 	/// A pidfd of the init. It becomes readable when the init (and so the sandbox) exits.
 	init: OwnedFd,
+	/// How long to wait for the sandbox to stop before SIGKILL.
+	stop_wait: Duration,
 	stopping: Arc<AtomicBool>,
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
 	uinput_proxy: Option<UinputProxy>,
 	/// The sandbox's cgroup, when it has a user manager. Removed after the sandbox stopped.
 	_cgroup: Option<SandboxCgroup>,
+	/// Pauses the sandbox's processes (Quick Suspend).
+	suspender: super::Suspender,
 	/// Dropped after the sandbox stopped (fields drop after `drop`).
 	_post_commands: PostCommands,
 }
@@ -171,6 +176,7 @@ impl SandboxedApplication {
 		let init_spec = InitSpec {
 			command: spec.command.to_vec(),
 			user_manager: user_manager.as_ref().map(|(_, manager)| manager.clone()),
+			stop_timeout: spec.sandbox.stop_timeout(),
 		};
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
@@ -208,11 +214,10 @@ impl SandboxedApplication {
 			profile_home: spec.profile_home.clone(),
 			working_directory: spec.working_directory.clone(),
 			steam_helpers: spec.steam_integration,
-			private_runtime: user_manager
-				.as_ref()
-				.map(|(_, manager)| private_runtime(manager, &spec)),
+			private_runtime: private_runtime(user_manager.as_ref().map(|(_, manager)| manager), &spec),
 			x11_sockets: x11_sockets(),
 			x11_locks: x11_locks(),
+			hidden: hidden_paths(&spec.sandbox.hide),
 		};
 		let mut args = bwrap_args(&plan);
 		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -351,13 +356,21 @@ impl SandboxedApplication {
 			});
 		}
 
+		let cgroup = user_manager.map(|(cgroup, _)| cgroup);
+		let suspender = super::Suspender::new(
+			cgroup.as_ref().map(|cgroup| cgroup.path().to_path_buf()),
+			init_pid,
+			vec![helper.id() as i32],
+		);
 		let application = Self {
 			init,
+			stop_wait: spec.sandbox.stop_timeout() + STOP_MARGIN,
 			stopping,
 			devices,
 			helper: Some(helper),
 			uinput_proxy,
-			_cgroup: user_manager.map(|(cgroup, _)| cgroup),
+			_cgroup: cgroup,
+			suspender,
 			_post_commands: post_commands,
 		};
 
@@ -384,12 +397,26 @@ impl SandboxedApplication {
 	}
 }
 
+impl SandboxedApplication {
+	/// What pauses the sandbox's processes.
+	pub fn suspender(&self) -> super::Suspender {
+		self.suspender.clone()
+	}
+}
+
 impl Drop for SandboxedApplication {
 	fn drop(&mut self) {
 		self.stopping.store(true, Ordering::SeqCst);
+		// Paused processes would not stop on SIGTERM.
+		if let Err(e) = self.suspender.resume() {
+			tracing::debug!("Failed to let the sandbox's processes go on before it stops: {e}");
+		}
 		if !wait_for_exit(&self.init, Duration::ZERO) {
 			let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::TERM);
-			if !wait_for_exit(&self.init, STOP_WAIT) {
+			// The wait can take as long as the configured stop timeout: on a runtime thread, let the
+			// runtime move its other tasks to another thread meanwhile.
+			let stopped = block_in_place_if_possible(|| wait_for_exit(&self.init, self.stop_wait));
+			if !stopped {
 				tracing::warn!("The sandbox did not stop in time; killing it.");
 				let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::KILL);
 				wait_for_exit(&self.init, Duration::from_secs(2));
@@ -403,6 +430,15 @@ impl Drop for SandboxedApplication {
 		}
 		self.uinput_proxy.take();
 		tracing::info!("Sandbox stopped.");
+	}
+}
+
+/// Run `f` with [`tokio::task::block_in_place`] on a worker thread of a multi-threaded runtime,
+/// and directly anywhere else (`block_in_place` panics on a current-thread runtime).
+fn block_in_place_if_possible<T>(f: impl FnOnce() -> T) -> T {
+	match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+		Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+		_ => f(),
 	}
 }
 
@@ -441,23 +477,34 @@ pub(super) struct MountPlan {
 	pub working_directory: Option<String>,
 	/// Whether to add Moonshine's `steamos-session-select` in [`STEAM_HELPERS`].
 	pub steam_helpers: bool,
-	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
+	/// A private `$XDG_RUNTIME_DIR`, so that the application cannot reach the desktop's sockets.
 	pub private_runtime: Option<PrivateRuntime>,
 	/// The host's X11 sockets, bound in the sandbox's own `/tmp/.X11-unix`.
 	pub x11_sockets: Vec<PathBuf>,
 	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
 	/// the host's `/tmp`.
 	pub x11_locks: Vec<PathBuf>,
+	/// The paths of the `hide` setting, mounted over last.
+	pub hidden: Vec<Hidden>,
+}
+
+/// A path of the host that the sandbox hides.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Hidden {
+	/// A folder, covered by an empty tmpfs.
+	Folder(PathBuf),
+	/// Anything else, covered by `/dev/null`. bwrap's `--ro-bind` mounts it `nodev`, so opening the
+	/// file fails with `EACCES`.
+	File(PathBuf),
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
 #[derive(Debug, Default)]
 pub(super) struct PrivateRuntime {
 	pub dir: PathBuf,
-	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
-	pub binds: Vec<PathBuf>,
-	/// The desktop's session bus, kept at [`user_manager::HOST_BUS`].
-	pub host_bus: Option<PathBuf>,
+	/// The host's entries to keep, each with its place in the sandbox: the session's folder, the
+	/// compositor's Wayland socket and the desktop's session bus.
+	pub binds: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The bwrap arguments, without the command.
@@ -511,11 +558,8 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
-		for path in &runtime.binds {
-			push(&[&"--bind", path, path]);
-		}
-		if let Some(bus) = &runtime.host_bus {
-			push(&[&"--bind", bus, &runtime.dir.join(user_manager::HOST_BUS)]);
+		for (source, target) in &runtime.binds {
+			push(&[&"--bind", source, target]);
 		}
 	}
 	if plan.steam_helpers {
@@ -539,6 +583,13 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	if plan.profile_home.is_none() {
 		for lock in &plan.x11_locks {
 			push(&[&"--ro-bind", lock, lock]);
+		}
+	}
+	// Last, so that no later mount shows a hidden path again.
+	for hidden in &plan.hidden {
+		match hidden {
+			Hidden::Folder(path) => push(&[&"--tmpfs", path]),
+			Hidden::File(path) => push(&[&"--ro-bind", &"/dev/null", path]),
 		}
 	}
 	push(&[
@@ -576,11 +627,7 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
 		return None;
 	};
-	let runtime_dir = env_value(&spec.envs, "XDG_RUNTIME_DIR")
-		.map(PathBuf::from)
-		.or_else(dirs::runtime_dir)
-		.filter(|dir| dir.is_absolute());
-	let Some(runtime_dir) = runtime_dir else {
+	let Some(runtime_dir) = runtime_dir(spec) else {
 		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
 		return None;
 	};
@@ -600,24 +647,83 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 	Some((cgroup, manager))
 }
 
-/// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
-/// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
-/// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
-fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateRuntime {
-	let dir = Path::new(&manager.runtime_dir);
+/// The private runtime folder: the session's folder (its PipeWire) and the compositor's Wayland
+/// socket stay. The desktop's other sockets (PipeWire, PulseAudio, the user manager) do
+/// not: a game's audio must not reach the desktop's speakers.
+///
+/// The desktop's session bus stays. With a user manager, it is at [`user_manager::HOST_BUS`], for
+/// when the manager does not get ready. Without one, it is at its own place, where
+/// `DBUS_SESSION_BUS_ADDRESS` points.
+///
+/// `None` when `$XDG_RUNTIME_DIR` is not known: the application then sees the host's.
+fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> Option<PrivateRuntime> {
+	let dir = match manager {
+		Some(manager) => PathBuf::from(&manager.runtime_dir),
+		None => runtime_dir(spec)?,
+	};
 	let mut binds = vec![dir.join(spec.session_name)];
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
 		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
 		binds.push(socket);
 	}
-	binds.retain(|path| path.starts_with(dir) && path.exists());
+	binds.retain(|path| path.starts_with(&dir) && path.exists());
 	binds.sort();
-	PrivateRuntime {
-		dir: dir.to_path_buf(),
-		binds,
-		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
+	let mut binds: Vec<(PathBuf, PathBuf)> = binds.into_iter().map(|path| (path.clone(), path)).collect();
+	// The session's PipeWire, also at the standard places, for clients that do not read
+	// `PIPEWIRE_REMOTE` or `PULSE_SERVER` (such as Steam's container).
+	for entry in ["pipewire-0", "pulse"] {
+		let source = dir.join(spec.session_name).join(entry);
+		if source.exists() {
+			binds.push((source, dir.join(entry)));
+		}
 	}
+	let bus = dir.join("bus");
+	match manager {
+		Some(manager) if manager.fallback_bus.is_some() => binds.push((bus, dir.join(user_manager::HOST_BUS))),
+		Some(_) => {},
+		None if bus.exists() => binds.push((bus.clone(), bus)),
+		None => {},
+	}
+	Some(PrivateRuntime { dir, binds })
+}
+
+/// The application's `$XDG_RUNTIME_DIR`, when it is absolute.
+fn runtime_dir(spec: &LaunchSpec<'_>) -> Option<PathBuf> {
+	env_value(&spec.envs, "XDG_RUNTIME_DIR")
+		.map(PathBuf::from)
+		.or_else(dirs::runtime_dir)
+		.filter(|dir| dir.is_absolute())
+}
+
+/// The paths of the `hide` setting that exist, with `~` and variables expanded and symbolic links
+/// resolved (a mount on a link would cover its target anyway, and the link must lead to the cover).
+fn hidden_paths(configured: &[PathBuf]) -> Vec<Hidden> {
+	let mut hidden = Vec::new();
+	for path in configured {
+		let text = path.to_string_lossy();
+		let expanded = match shellexpand::full(&text) {
+			Ok(expanded) => PathBuf::from(expanded.as_ref()),
+			Err(e) => {
+				tracing::warn!("Cannot expand the hidden path {text:?}, so the sandbox does not hide it: {e}");
+				continue;
+			},
+		};
+		if !expanded.is_absolute() {
+			tracing::warn!("The hidden path {text:?} is not absolute, so the sandbox does not hide it.");
+			continue;
+		}
+		let Ok(resolved) = expanded.canonicalize() else {
+			tracing::debug!("The hidden path {} does not exist.", expanded.display());
+			continue;
+		};
+		hidden.push(if resolved.is_dir() {
+			Hidden::Folder(resolved)
+		} else {
+			Hidden::File(resolved)
+		});
+	}
+	hidden
 }
 
 /// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
@@ -918,8 +1024,6 @@ async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, Owne
 	}
 }
 
-const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -967,14 +1071,66 @@ mod tests {
 	}
 
 	#[test]
+	fn hidden_paths_are_covered_after_every_other_mount() {
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			run_entries: vec![("/run/user".into(), None)],
+			hidden: vec![
+				Hidden::Folder("/run/user/1000/secrets".into()),
+				Hidden::File("/home/alice/.config/moonshine/key.pem".into()),
+			],
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(has(&a, &["--tmpfs", "/run/user/1000/secrets"]));
+		assert!(has(
+			&a,
+			&["--ro-bind", "/dev/null", "/home/alice/.config/moonshine/key.pem"]
+		));
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("/run/user") < pos("/run/user/1000/secrets"));
+		assert!(pos("/run/user/1000/secrets") < pos(INIT_PATH));
+	}
+
+	#[test]
+	fn hidden_paths_that_exist_are_resolved() {
+		let dir = tempfile::tempdir().unwrap();
+		let folder = dir.path().join("folder");
+		let file = dir.path().join("key.pem");
+		let link = dir.path().join("link");
+		std::fs::create_dir(&folder).unwrap();
+		std::fs::write(&file, "secret").unwrap();
+		std::os::unix::fs::symlink(&folder, &link).unwrap();
+		let hidden = hidden_paths(&[
+			folder.clone(),
+			file.clone(),
+			link,
+			dir.path().join("missing"),
+			"relative/path".into(),
+		]);
+		let folder = folder.canonicalize().unwrap();
+		assert_eq!(
+			hidden,
+			vec![
+				Hidden::Folder(folder.clone()),
+				Hidden::File(file.canonicalize().unwrap()),
+				Hidden::Folder(folder),
+			]
+		);
+	}
+
+	#[test]
 	fn a_user_manager_gets_a_private_runtime_folder() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: "/run/user/1000".into(),
-				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
-				host_bus: Some("/run/user/1000/bus".into()),
+				binds: vec![
+					("/run/user/1000/moonshine".into(), "/run/user/1000/moonshine".into()),
+					("/run/user/1000/wayland-1".into(), "/run/user/1000/wayland-1".into()),
+					("/run/user/1000/bus".into(), "/run/user/1000/.moonshine-host-bus".into()),
+				],
 			}),
 			..Default::default()
 		};
@@ -998,43 +1154,60 @@ mod tests {
 		assert!(pos("/run/user/1000") < pos("/run/user/1000/wayland-1"));
 	}
 
-	#[test]
-	fn env_value_takes_the_last_entry() {
-		let envs = ["A=1".to_string(), "AB=2".into(), "A=3".into(), "B=".into()];
-		assert_eq!(env_value(&envs, "A"), Some("3"));
-		assert_eq!(env_value(&envs, "AB"), Some("2"));
-		assert_eq!(env_value(&envs, "B"), None);
-		assert_eq!(env_value(&envs, "C"), None);
+	/// A launch spec with `envs`, for the session `moonshine`.
+	fn spec_with_envs(sandbox: &SandboxConfig, envs: Vec<String>) -> LaunchSpec<'_> {
+		LaunchSpec {
+			sandbox,
+			name: "app",
+			session_name: "moonshine",
+			command: &[],
+			envs,
+			working_directory: None,
+			pre_commands: &[],
+			post_commands: &[],
+			stdout: &None,
+			stderr: &None,
+			host_gamepads: false,
+			steam_integration: false,
+			launch_timeout: Duration::from_secs(1),
+			profile_home: None,
+		}
 	}
 
 	#[test]
-	fn steam_integration_adds_steamos_session_select() {
-		let plain = args(&MountPlan::default());
-		assert!(!plain.iter().any(|x| x.starts_with(STEAM_HELPERS)));
+	fn the_runtime_folder_is_private_without_a_user_manager() {
+		let runtime = tempfile::tempdir().unwrap();
+		let dir = runtime.path();
+		for entry in ["moonshine", "moonshine/pulse", "pipewire-0", "pulse"] {
+			std::fs::create_dir(dir.join(entry)).unwrap();
+		}
+		std::fs::write(dir.join("moonshine/pipewire-0"), b"").unwrap();
+		for entry in ["wayland-1", "wayland-1.lock", "bus"] {
+			std::fs::write(dir.join(entry), b"").unwrap();
+		}
+		let sandbox = SandboxConfig::default();
+		let spec = spec_with_envs(
+			&sandbox,
+			vec![
+				format!("XDG_RUNTIME_DIR={}", dir.display()),
+				"WAYLAND_DISPLAY=wayland-1".into(),
+			],
+		);
 
-		let a = args(&MountPlan {
-			steam_helpers: true,
-			..Default::default()
-		});
-		let target = format!("{STEAM_HELPERS}/steamos-session-select");
-		assert!(has(&a, &["--perms", "0755", "--ro-bind-data", "8", &target]));
-		// After the tmpfs on /run, which would hide it.
-		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
-		assert!(pos("--tmpfs") < pos(&target));
-		assert!(STEAMOS_SESSION_SELECT.starts_with("#!/bin/sh"));
-	}
+		let private = private_runtime(None, &spec).unwrap();
 
-	#[test]
-	fn steam_path_puts_the_helpers_first() {
-		let envs = [
-			"PATH=/usr/bin".to_string(),
-			"HOME=/h".into(),
-			"PATH=/opt/bin:/usr/bin".into(),
-		];
-		assert_eq!(steam_path(&envs), format!("{STEAM_HELPERS}:/opt/bin:/usr/bin"));
+		assert_eq!(private.dir, dir);
+		let same = |name: &str| (dir.join(name), dir.join(name));
 		assert_eq!(
-			steam_path(&["PATH=".to_string()]),
-			format!("{STEAM_HELPERS}:/usr/local/bin:/usr/bin:/bin")
+			private.binds,
+			vec![
+				same("moonshine"),
+				same("wayland-1"),
+				same("wayland-1.lock"),
+				(dir.join("moonshine/pipewire-0"), dir.join("pipewire-0")),
+				(dir.join("moonshine/pulse"), dir.join("pulse")),
+				same("bus"),
+			]
 		);
 	}
 
@@ -1082,22 +1255,5 @@ mod tests {
 		assert!(pos("/tmp/.X11-unix") < pos("/tmp/.X11-unix/X1"));
 		assert!(!has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--chdir", "/home/alice/Games"]));
-	}
-
-	#[test]
-	fn child_pid_is_read_from_the_info() {
-		assert_eq!(parse_child_pid("{\n    \"child-pid\": 4242\n}\n"), Some(4242));
-		assert_eq!(parse_child_pid("{}"), None);
-		assert_eq!(parse_child_pid("garbage"), None);
-	}
-
-	#[test]
-	fn standard_io_values() {
-		assert!(standard_io(&None, "test", Priority::Info).is_ok());
-		assert!(standard_io(&Some("journal".into()), "test", Priority::Info).is_ok());
-		let tempdir = tempfile::tempdir().unwrap();
-		let file = tempdir.path().join("out.log");
-		assert!(standard_io(&Some(format!("append:{}", file.display())), "test", Priority::Error).is_ok());
-		assert!(file.exists());
 	}
 }

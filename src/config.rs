@@ -50,6 +50,35 @@ pub struct Config {
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
 
+	/// Let paired devices with the launch permission put the computer to sleep while no stream
+	/// runs (Nightjar's "Sleep PC").
+	///
+	/// Moonshine asks logind to suspend. This requires the polkit rule shipped with Moonshine
+	/// (`51-moonshine-power.rules`, installed by the packages) and the `moonshine` group. Set to
+	/// `false` to disable.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_sleep: bool,
+
+	/// Let paired devices with the launch permission restart and shut down the computer while no
+	/// stream runs (Nightjar's "Restart" and "Shut down").
+	///
+	/// Moonshine asks logind to reboot or power off, through the same polkit rule as sleep. Set
+	/// to `false` to disable. Wake-on-LAN often cannot start a computer that is fully off.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_restart_shutdown: bool,
+
+	/// File transfer with paired devices.
+	#[serde(default, skip_serializing_if = "is_default_files")]
+	pub files: crate::webserver::files::FilesConfig,
+
+	/// Stream DVR: instant replay and recordings of the game's stream.
+	#[serde(default, skip_serializing_if = "is_default_dvr")]
+	pub dvr: crate::dvr::DvrConfig,
+
+	/// USB forwarding: the client's USB devices on this computer.
+	#[serde(default, skip_serializing_if = "is_default_usb")]
+	pub usb: crate::usb::UsbConfig,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -130,6 +159,22 @@ impl Default for UiConfig {
 }
 
 fn default_inhibit_sleep() -> bool {
+	true
+}
+
+fn is_default_dvr(dvr: &crate::dvr::DvrConfig) -> bool {
+	*dvr == crate::dvr::DvrConfig::default()
+}
+
+fn is_default_usb(usb: &crate::usb::UsbConfig) -> bool {
+	*usb == crate::usb::UsbConfig::default()
+}
+
+fn is_default_files(files: &crate::webserver::files::FilesConfig) -> bool {
+	*files == crate::webserver::files::FilesConfig::default()
+}
+
+fn default_allow_sleep() -> bool {
 	true
 }
 
@@ -247,6 +292,11 @@ impl Default for Config {
 			})],
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
+			allow_sleep: true,
+			allow_restart_shutdown: true,
+			files: Default::default(),
+			dvr: Default::default(),
+			usb: Default::default(),
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),

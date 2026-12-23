@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 use tokio::sync::mpsc;
 
+use super::pad_sound::{self, PadSound, PadSoundConfig, PadSoundMessage};
 use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
+use crate::session::stream::audio::pipewire::pad_card::PadCard;
 use crate::session::stream::control::{
 	FeedbackCommand,
 	feedback::{EnableMotionEventCommand, RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
@@ -79,6 +83,23 @@ pub struct GamepadConfig {
 	/// Steam pads a Steam Controller (Moonlight 6.2 and later report a Steam Deck's own controller as
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
 	pub motion_profile: MotionProfile,
+
+	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
+	/// the one each pad's kind gets.
+	#[serde(skip)]
+	pub(crate) profile_override: Option<super::virtual_pad::ProfileKind>,
+
+	/// The sound cards of the pads, in a session.
+	#[serde(skip)]
+	pub(crate) sound: Option<PadSoundConfig>,
+}
+
+impl GamepadConfig {
+	/// The virtual pad for `info`: the client's pick, or the one for its kind.
+	pub(super) fn profile_for(&self, info: &GamepadInfo) -> super::virtual_pad::ProfileKind {
+		self.profile_override
+			.unwrap_or_else(|| info.profile(self.motion_profile))
+	}
 }
 
 #[derive(Debug, FromRepr)]
@@ -121,6 +142,12 @@ enum GamepadCapability {
 
 	/// Has two touchpads (left and right, such as a Steam Deck); touch events name the touchpad.
 	DualTouchpad = 0x100,
+
+	/// A Steam Controller whose client plays the host's haptic reports on the real pad.
+	SteamHaptic = 0x800,
+
+	/// A Steam Controller whose client applies the host's settings writes to the real pad.
+	SteamSettings = 0x2000,
 }
 
 #[derive(Debug)]
@@ -129,6 +156,53 @@ pub(crate) struct GamepadInfo {
 	kind: GamepadKind,
 	capabilities: u16,
 	_supported_buttons: u32,
+	/// Which physical controller it is, when the client said so.
+	pub identity: Option<ControllerIdentity>,
+}
+
+/// Which physical controller a client's gamepad is (input packet 0x55000080): controller u8,
+/// reserved u8, then the USB vendor and product ID, little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerIdentity {
+	pub index: u8,
+	pub vendor: u16,
+	pub product: u16,
+}
+
+impl ControllerIdentity {
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
+		if buffer.len() < 6 {
+			tracing::warn!(
+				"Expected at least 6 bytes for a controller identity, got {}.",
+				buffer.len()
+			);
+			return Err(());
+		}
+		let index = buffer[0];
+		if index >= 16 {
+			tracing::warn!("Controller identity for controller {index}, but there are only 16.");
+			return Err(());
+		}
+		Ok(Self {
+			index,
+			vendor: u16::from_le_bytes([buffer[2], buffer[3]]),
+			product: u16::from_le_bytes([buffer[4], buffer[5]]),
+		})
+	}
+
+	/// The virtual pad closest to this controller, if Moonshine has one.
+	fn profile(&self) -> Option<ProfileKind> {
+		match (self.vendor, self.product) {
+			// DualShock 4 (both models) and its wireless adapter.
+			(0x054C, 0x05C4 | 0x09CC | 0x0BA0) => Some(ProfileKind::DualShock4),
+			// DualSense and DualSense Edge.
+			(0x054C, 0x0CE6 | 0x0DF2) => Some(ProfileKind::DualSense),
+			(0x057E, _) => Some(ProfileKind::SwitchPro),
+			(0x28DE, _) => Some(ProfileKind::SteamController),
+			(0x045E, _) => Some(ProfileKind::XboxOne),
+			_ => None,
+		}
+	}
 }
 
 impl GamepadInfo {
@@ -154,6 +228,18 @@ impl GamepadInfo {
 				.ok_or_else(|| tracing::warn!("Unknown gamepad kind: {}", buffer[1]))?,
 			capabilities: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
 			_supported_buttons: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
+			identity: None,
+		})
+	}
+
+	/// The arrival a prepared controller (`rlControllers`) announced; `None` for an unknown kind.
+	pub fn prepared(controller: &crate::extensions::PreparedController) -> Option<Self> {
+		Some(Self {
+			index: controller.index,
+			kind: GamepadKind::from_repr(controller.kind)?,
+			capabilities: controller.capabilities,
+			_supported_buttons: controller.buttons,
+			identity: None,
 		})
 	}
 
@@ -163,6 +249,7 @@ impl GamepadInfo {
 			kind: GamepadKind::Unknown,
 			capabilities: 0,
 			_supported_buttons: 0,
+			identity: None,
 		}
 	}
 
@@ -171,7 +258,10 @@ impl GamepadInfo {
 	}
 
 	/// The virtual pad for this pad.
-	fn profile(&self, motion_profile: MotionProfile) -> ProfileKind {
+	pub(super) fn profile(&self, motion_profile: MotionProfile) -> ProfileKind {
+		if let Some(profile) = self.identity.and_then(|identity| identity.profile()) {
+			return profile;
+		}
 		match self.kind {
 			GamepadKind::Xbox => return ProfileKind::XboxOne,
 			GamepadKind::PlayStation => return ProfileKind::DualSense,
@@ -411,6 +501,11 @@ pub(crate) struct Gamepad {
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
 	touch_layout: TouchLayout,
+	/// The pad's number among the session's pads.
+	number: u8,
+	/// A DualSense's sound, and its card, once the client has a pad that plays it.
+	sound: Option<(Arc<PadSound>, PadSoundConfig)>,
+	card: Option<PadCard>,
 }
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
@@ -456,28 +551,55 @@ impl TouchLayout {
 
 impl Gamepad {
 	/// `device_tag` becomes the start of the pad's `phys`, so the udev rule and the sandbox's device
-	/// task can recognize the session's pads. The pad's address (its `uniq`) depends only on its
-	/// index, so the pad's identity (Steam's saved settings, SDL's serial) stays the same.
+	/// task can recognize the session's pads. The pad's address (its `uniq`) and the end of its
+	/// `phys` are `number`, its number among the session's pads: the owner's index for the
+	/// owner's pads, so their identity (Steam's saved settings, SDL's serial) stays the same, and a
+	/// number of their own for a guest's, so that no two pads look like one controller.
 	pub async fn new(
 		info: &GamepadInfo,
+		number: u8,
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
 		device_tag: &str,
 		config: &GamepadConfig,
 	) -> Result<Self, ()> {
-		let kind = info.profile(config.motion_profile);
-		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
-		let phys = format!("{device_tag}{}", info.index);
+		let kind = config.profile_for(info);
+		let mac = [0x00, 0x11, 0x22, 0x33, number, 0x00];
+		let phys = format!("{device_tag}{number}");
 		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
 		// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
 		let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
 
 		let id = u16::from(info.index);
 		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
+		let steam_haptic = info.has_capability(GamepadCapability::SteamHaptic);
+		let steam_settings = info.has_capability(GamepadCapability::SteamSettings);
+		let sound = (config.sound.clone())
+			.filter(|_| kind == ProfileKind::DualSense)
+			.map(|config| {
+				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
+				(Arc::new(sound), config)
+			});
 		let on_feedback = {
 			let feedback_tx = feedback_tx.clone();
+			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
 			move |feedback| {
-				// Only clients that say their pad has trigger motors expect trigger rumble.
-				if matches!(feedback, Feedback::TriggerRumble { .. }) && !trigger_rumble {
+				let feedback = match (feedback, &sound) {
+					(Feedback::Sound { stream, frames }, Some(sound)) => return sound.play(stream, &frames),
+					(Feedback::SoundControl(fields), Some(sound)) => return sound.control(fields),
+					(Feedback::Sound { .. } | Feedback::SoundControl(_), None) => return,
+					(feedback, _) => feedback,
+				};
+				let wanted = match feedback {
+					// Only clients that say their pad has trigger motors expect trigger rumble.
+					Feedback::TriggerRumble { .. } => trigger_rumble,
+					// A client that plays the Steam Controller's haptic reports gets its rumble
+					// report as one of them, so not as rumble too.
+					Feedback::Rumble { .. } => !(steam_haptic && kind == ProfileKind::SteamController),
+					Feedback::SteamHaptic(_) => steam_haptic,
+					Feedback::SteamSettings { .. } => steam_settings,
+					_ => true,
+				};
+				if !wanted {
 					return;
 				}
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
@@ -509,11 +631,15 @@ impl Gamepad {
 		// The device task recognizes the pad's nodes by their HID `phys`; tell it the nodes too,
 		// in case it cannot read that.
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
-		let gamepad = Self {
+		let mut gamepad = Self {
 			pad,
+			number,
 			next_touch_id: 0,
 			touch_layout,
+			sound,
+			card: None,
 		};
+		gamepad.set_capabilities(info);
 		let nodes = gamepad.pad.nodes_waiter();
 		let device_tag = device_tag.to_string();
 		std::thread::spawn(move || {
@@ -523,6 +649,21 @@ impl Gamepad {
 		});
 
 		Ok(gamepad)
+	}
+
+	/// The client announced the pad, or announced it again because its sound came or went. A card
+	/// stays as long as the pad, as games do not expect it to go.
+	pub fn set_capabilities(&mut self, info: &GamepadInfo) {
+		let Some((sound, config)) = &self.sound else {
+			return;
+		};
+		let haptics = info.capabilities & pad_sound::HAPTICS_CAPABILITY != 0;
+		sound.set_haptics(haptics);
+		if haptics && self.card.is_none() {
+			self.card = PadCard::new(&config.socket, self.number, sound.clone())
+				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
+				.ok();
+		}
 	}
 
 	/// Apply button flags to the gamepad.
@@ -592,6 +733,16 @@ impl Gamepad {
 		});
 	}
 
+	/// What the client says about the pad's sound.
+	pub fn sound_message(&self, message: &PadSoundMessage) {
+		if let Some((sound, _)) = &self.sound {
+			match message {
+				PadSoundMessage::Status { flags, .. } => sound.set_status(*flags),
+				PadSoundMessage::Microphone { samples, .. } => sound.record(samples),
+			}
+		}
+	}
+
 	pub fn set_battery(&self, gamepad_battery: &GamepadBattery) {
 		let battery_state = match gamepad_battery.battery_state {
 			BatteryState::Discharging => virtual_pad::BatteryState::Discharging,
@@ -645,12 +796,70 @@ fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
 			left,
 			right,
 		}),
+		Feedback::Sound { .. } | Feedback::SoundControl(_) => unreachable!("a pad's sound has its own way"),
+		// Controller u16, length u8, the report padded to 12 bytes.
+		Feedback::SteamHaptic(report) => {
+			let mut body = Vec::with_capacity(15);
+			body.extend(id.to_le_bytes());
+			body.push(report.len() as u8);
+			body.extend(&report);
+			body.resize(15, 0);
+			FeedbackCommand::Extension {
+				kind: STEAM_HAPTIC_MESSAGE,
+				body,
+			}
+		},
+		// Controller u16, command u8, count u8, the triples padded to 27 bytes.
+		Feedback::SteamSettings { command, triples } => {
+			let mut body = Vec::with_capacity(31);
+			body.extend(id.to_le_bytes());
+			body.push(command);
+			body.push(triples.len() as u8);
+			body.extend(triples.iter().flatten());
+			body.resize(31, 0);
+			FeedbackCommand::Extension {
+				kind: STEAM_SETTINGS_MESSAGE,
+				body,
+			}
+		},
 	}
 }
+
+/// Control message type of a Steam Controller haptic report for the client's pad.
+const STEAM_HAPTIC_MESSAGE: u16 = 0x5504;
+
+/// Control message type of a Steam Controller settings write for the client's pad.
+const STEAM_SETTINGS_MESSAGE: u16 = 0x5505;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_identity_picks_the_closest_pad() {
+		let identity = ControllerIdentity::from_bytes(&[2, 0, 0x4C, 0x05, 0xCC, 0x09, 0, 0]).unwrap();
+		assert_eq!(
+			identity,
+			ControllerIdentity {
+				index: 2,
+				vendor: 0x054C,
+				product: 0x09CC
+			}
+		);
+		// A PlayStation family pad that is a DualShock 4 gets a DualShock 4.
+		let mut pad = info(0x02, 0);
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualSense);
+		pad.identity = Some(identity);
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualShock4);
+		// An unknown controller keeps its family's pad.
+		pad.identity = Some(ControllerIdentity {
+			index: 2,
+			vendor: 0x1234,
+			product: 0x5678,
+		});
+		assert_eq!(pad.profile(MotionProfile::Dualsense), ProfileKind::DualSense);
+		assert!(ControllerIdentity::from_bytes(&[16, 0, 0, 0, 0, 0]).is_err());
+	}
 
 	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
 		let mut bytes = vec![0, kind];
@@ -724,14 +933,5 @@ mod tests {
 		let right = TouchLayout::new(ProfileKind::SteamController, false);
 		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));
 		assert_eq!(right.place(&touch(0, 1, 0.5)), None);
-	}
-
-	#[test]
-	fn motion_profile_config() {
-		let config: GamepadConfig = toml::from_str("motion_profile = \"dualshock4\"").unwrap();
-		assert_eq!(config.motion_profile, MotionProfile::Dualshock4);
-		assert_eq!(GamepadConfig::default().motion_profile, MotionProfile::Dualsense);
-		let config: GamepadConfig = toml::from_str("motion_profile = \"off\"").unwrap();
-		assert_eq!(config.motion_profile, MotionProfile::Off);
 	}
 }

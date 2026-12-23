@@ -26,43 +26,43 @@ required-features = ["cli"]
 [dependencies]
 aes = "0.9.1"
 aes-gcm = "0.10.3"
-arrayvec = "0.7.8"
 async-shutdown = "0.2.2"
 ash = { package = "pixelforge-ash", version = "0.38.1" }
 aws-lc-rs = "1.17.0"
-byteorder = "1.5.0"
 bytes = "1.11.1"
 cbc = "0.2.1"
+chacha20poly1305 = "0.10.1"
 clap = { version = "4.6.1", features = ["derive"], optional = true }
 crossbeam-channel = "0.5.15"
-dasp_sample = "0.11.0"
 dirs = "6.0.0"
 fec-rs = { version = "0.1.0", features = ["parallel"] }
-ferriscope = { version = "0.5.1", default-features = false }
+reed-solomon-simd = "3.1"
+dolby_vision = { version = "3.4.0", default-features = false }
+ferriscope = { version = "0.6.0", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gethostname = "1.1.0"
 hex = "0.4.3"
+hkdf = "0.13"
 http-body-util = "0.1.3"
 hyper = { version = "1.10.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 image = "0.25.10"
 inout = "0.2.2"
+keyvalues-parser = "0.2.4"
 libc = "0.2.186"
 mdns-sd = "0.20.0"
-mio = { version = "1.2.1", features = ["net", "os-ext", "os-poll"] }
-mio-timerfd = "0.2.0"
 moonshine-ui = { path = "ui", optional = true }
+mp4-atom = "0.18.0"
 network-interface = "2.0.5"
 notify-rust = "4.17.0"
+nvml-wrapper = "0.13.0"
 open = "5.3.5"
 opus = "0.3.1"
-pixelforge = { version = "0.15.0", features = ["dmabuf", "pyrowave"] }
-pulseaudio = "0.3.1"
+pixelforge = { version = "0.17.0", features = ["dmabuf", "pyrowave"] }
 rcgen = "0.14.8"
 rsa = "0.9.10"
 rtsp-types = "0.1.3"
 rustix = { version = "1.1", features = ["event", "fs", "pipe", "process"] }
-rubato = "5.0.1"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 rustls = "0.23.40"
 rustls-pemfile = "2.2.0"
@@ -86,11 +86,12 @@ smithay = { package = "ferriscope-smithay", version = "0.7.3", default-features 
 ] }
 quinn-udp = "0.6.1"
 socket2 = "0.6.4"
+spake2 = "0.4.0"
 steamlocate = "2.1.0"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "tracing"] }
-tokio-enet = "0.1.0"
+tokio-enet = "0.2.1"
 tokio-rustls = "0.26.4"
 toml = "1.1.2"
 toml_edit = { version = "0.25.13", optional = true }
@@ -103,7 +104,10 @@ which = "8.0.3"
 x509-parser = "0.18.1"
 yaml_serde = "0.10"
 zbus = { version = "5.18.0", features = ["blocking"] }
+zeroize = "1.8"
 if-addrs = "0.15"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+pipewire = { version = "0.10", features = ["v1_0_0"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

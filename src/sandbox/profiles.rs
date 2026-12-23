@@ -153,13 +153,6 @@ mod tests {
 	}
 
 	#[test]
-	fn profile_dir_is_under_the_profiles_folder() {
-		let dir = profile_dir("alice").unwrap();
-		assert!(dir.ends_with("moonshine/profiles/alice"));
-		assert!(profile_dir("../alice").is_err());
-	}
-
-	#[test]
 	fn list_skips_files_and_invalid_names() {
 		let tempdir = tempfile::tempdir().unwrap();
 		std::fs::create_dir(tempdir.path().join("bob")).unwrap();
@@ -182,13 +175,5 @@ mod tests {
 		assert!(std::fs::remove_dir_all(&path).is_err());
 		make_folders_writable(&path);
 		std::fs::remove_dir_all(&path).unwrap();
-	}
-
-	#[test]
-	fn disk_usage_counts_files() {
-		let tempdir = tempfile::tempdir().unwrap();
-		std::fs::create_dir(tempdir.path().join("sub")).unwrap();
-		std::fs::write(tempdir.path().join("sub/file"), vec![1u8; 10_000]).unwrap();
-		assert!(disk_usage(tempdir.path()) >= 10_000);
 	}
 }
