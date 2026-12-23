@@ -208,14 +208,14 @@ fn init(cuse: &OwnedFd, name: &str) -> Result<(), String> {
 fn wait_for_node(node: &Path) -> Result<(), String> {
 	let start = Instant::now();
 	while start.elapsed() < NODE_TIMEOUT {
-		if node.exists() && super::devices::processed_by_udev(&node.to_string_lossy()) {
+		if super::devices::is_ready(&node.to_string_lossy()) {
 			return Ok(());
 		}
 		std::thread::sleep(Duration::from_millis(20));
 	}
 	if node.exists() {
 		tracing::warn!(
-			"udevd did not process {}: its group and mode may be wrong (is 60-moonshine.rules installed?).",
+			"Moonshine may not open {}: its group and mode are wrong (is 60-moonshine.rules installed?).",
 			node.display()
 		);
 		return Ok(());

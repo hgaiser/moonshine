@@ -406,12 +406,10 @@ impl VirtualPad {
 		}
 	}
 
-	/// A function that waits until the driver made the pad's nodes, and returns them: the
-	/// `hidraw` node and the event and joystick nodes. It blocks for up to a few seconds.
-	pub fn nodes_waiter(&self) -> impl FnOnce() -> Vec<String> + Send + 'static {
-		let phys = self.phys.clone();
-		let input_nodes = self.input_nodes;
-		move || wait_for_nodes(&phys, input_nodes)
+	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
+	/// event and joystick nodes. It blocks for up to a few seconds.
+	pub fn nodes(&self) -> Vec<String> {
+		wait_for_nodes(&self.phys, self.input_nodes)
 	}
 }
 

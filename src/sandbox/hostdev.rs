@@ -128,23 +128,6 @@ pub(super) fn is_host_gamepad(sysfs_node: &Path) -> bool {
 	has_gamepad_buttons(&device)
 }
 
-/// The computer's own controllers' input nodes, for `host_gamepads`.
-pub(super) fn host_gamepad_nodes() -> Vec<String> {
-	let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
-		return Vec::new();
-	};
-	let mut nodes: Vec<String> = entries
-		.filter_map(Result::ok)
-		.filter_map(|entry| {
-			let name = entry.file_name().to_str()?.to_string();
-			((name.starts_with("event") || name.starts_with("js")) && is_host_gamepad(&entry.path()))
-				.then(|| format!("/dev/input/{name}"))
-		})
-		.collect();
-	nodes.sort();
-	nodes
-}
-
 /// `HID_PHYS` of a HID device (its `uevent`).
 fn hid_phys(hid_device: &Path) -> Option<String> {
 	let uevent = std::fs::read_to_string(hid_device.join("uevent")).ok()?;
