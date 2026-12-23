@@ -119,6 +119,27 @@ const MAX_BODY: usize = 64 * 1024;
 /// The running control panel. Dropping it stops the control panel.
 pub struct UiServer {
 	tasks: Vec<JoinHandle<()>>,
+	/// Dropped with the server: the connections' tasks ([`spawn_scoped`]) see it and stop.
+	_alive: watch::Sender<()>,
+}
+
+/// Spawns a connection's `task`, which stops when the control panel stops (its [`UiServer`] dropped).
+///
+/// These tasks hold the backend, and through it Moonshine's session manager, which holds the
+/// application's shutdown open until it is dropped. Left running, the connections of an open browser tab (its
+/// WebSocket, a keep-alive connection, a browser stream) kept Moonshine from ever exiting: after SIGTERM, and on every
+/// "Restart" from the control panel.
+pub(crate) fn spawn_scoped<F>(alive: &watch::Receiver<()>, task: F)
+where
+	F: Future<Output = ()> + Send + 'static,
+{
+	let mut alive = alive.clone();
+	tokio::spawn(async move {
+		tokio::select! {
+			() = task => {},
+			() = async { while alive.changed().await.is_ok() {} } => {},
+		}
+	});
 }
 
 impl Drop for UiServer {
@@ -138,6 +159,8 @@ struct State<B> {
 	poke: Arc<Notify>,
 	stats: StatsHistory,
 	logs: LogBuffer,
+	/// The control panel's lifetime, for [`spawn_scoped`].
+	alive: watch::Receiver<()>,
 }
 
 /// Start the control panel. Fails when it cannot listen on any address.
@@ -161,6 +184,7 @@ pub async fn serve<B: Backend>(backend: Arc<B>, mut options: Options, logs: LogB
 	}
 
 	let mut tasks = Vec::new();
+	let (alive_tx, alive) = watch::channel(());
 	let poke = Arc::new(Notify::new());
 	let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(snapshot_json(&backend.snapshot().await)));
 	tasks.push(tokio::spawn({
@@ -218,7 +242,16 @@ pub async fn serve<B: Backend>(backend: Arc<B>, mut options: Options, logs: LogB
 		tracing::info!("Streaming to the browser is off ([ui] streaming = false).");
 		None
 	} else {
-		match stream::serve(backend.clone(), &stream_addresses, port, certificate, stream_access).await {
+		match stream::serve(
+			backend.clone(),
+			&stream_addresses,
+			port,
+			certificate,
+			stream_access,
+			alive.clone(),
+		)
+		.await
+		{
 			Ok((webtransport, stream_tasks)) => {
 				tasks.extend(stream_tasks);
 				Some(webtransport)
@@ -238,6 +271,7 @@ pub async fn serve<B: Backend>(backend: Arc<B>, mut options: Options, logs: LogB
 		poke,
 		stats,
 		logs,
+		alive,
 	});
 
 	let scheme = if state.options.tls.is_some() { "https" } else { "http" };
@@ -248,7 +282,10 @@ pub async fn serve<B: Backend>(backend: Arc<B>, mut options: Options, logs: LogB
 		tasks.push(tokio::spawn(accept(listener, state.clone())));
 	}
 
-	Ok(UiServer { tasks })
+	Ok(UiServer {
+		tasks,
+		_alive: alive_tx,
+	})
 }
 
 fn snapshot_json(snapshot: &Snapshot) -> String {
@@ -282,7 +319,8 @@ async fn accept<B: Backend>(listener: TcpListener, state: Arc<State<B>>) {
 		};
 		let peer = Peer { remote: peer, local };
 		let state = state.clone();
-		tokio::spawn(async move {
+		let alive = state.alive.clone();
+		spawn_scoped(&alive, async move {
 			let Some(tls) = state.options.tls.clone() else {
 				serve_connection(connection, state, allowed, peer, Scheme::Http).await;
 				return;
@@ -397,7 +435,7 @@ async fn handle<B: Backend>(
 			}
 			match hyper_tungstenite::upgrade(&mut request, None) {
 				Ok((response, websocket)) => {
-					tokio::spawn(websocket_session(state.clone(), websocket));
+					spawn_scoped(&state.alive, websocket_session(state.clone(), websocket));
 					return response;
 				},
 				Err(e) => return text(StatusCode::BAD_REQUEST, &format!("Failed to open the WebSocket: {e}")),
@@ -782,6 +820,38 @@ fn secure(response: &mut Response<Full<Bytes>>, host: &str, stream_source: Optio
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A connection's task that would never end by itself (an open tab's WebSocket) lets go of what it holds when the
+	/// control panel stops: before, it kept the backend, and Moonshine's shutdown, forever.
+	#[tokio::test]
+	async fn connections_stop_with_the_control_panel() {
+		let (alive_tx, alive) = watch::channel(());
+		let held = Arc::new(());
+		let task_held = held.clone();
+		spawn_scoped(&alive, async move {
+			let _held = task_held;
+			std::future::pending::<()>().await;
+		});
+		tokio::task::yield_now().await;
+		assert_eq!(
+			Arc::strong_count(&held),
+			2,
+			"the connection holds it while the panel runs"
+		);
+
+		drop(alive_tx);
+		for _ in 0..100 {
+			if Arc::strong_count(&held) == 1 {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(
+			Arc::strong_count(&held),
+			1,
+			"the connection let go when the panel stopped"
+		);
+	}
 
 	fn options(stream_host: Option<&str>, trusted: bool) -> Options {
 		Options {
