@@ -16,6 +16,13 @@ pub struct DeviceRecord {
 
 	/// When the device last made a request, in seconds since the Unix epoch. Zero when unknown.
 	pub last_seen: u64,
+
+	/// What the device may do. A device paired before permissions existed may do everything.
+	pub permissions: crate::clients::Permissions,
+
+	/// The sandbox profile that Steam uses for this device, with a Steam account of its own.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub steam_profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,7 +68,11 @@ impl PersistentState {
 			.ok_or_else(|| tracing::error!("Failed to get data directory."))?
 			.join("moonshine")
 			.join("state.toml");
+		Self::load(path)
+	}
 
+	/// The state in the file at `path`, or a new state when it does not exist.
+	pub(crate) fn load(path: PathBuf) -> Result<Self, ()> {
 		let data = if path.exists() {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|e| tracing::error!("Failed to read state file: {e}"))?;

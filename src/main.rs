@@ -171,7 +171,8 @@ async fn run() -> Result<(), ()> {
 	#[cfg_attr(not(feature = "ui"), allow(unused_mut))]
 	let mut moonshine = Moonshine::new(
 		config.clone(),
-		supported_codecs,
+		// Nightjar clients find PyroWave in the serverinfo codecs.
+		supported_codecs | moonshine::healthcheck::pyrowave_codecs(pyrowave_supported, hdr_supported),
 		hdr_supported,
 		gpu.clone(),
 		shutdown.clone(),
@@ -277,6 +278,7 @@ impl Moonshine {
 	) -> Result<Self, ()> {
 		let (cert, pkey) = moonshine::tls::load_or_create_certificate(&config)?;
 
+		let rtsp_gpu = gpu.clone();
 		let session_manager = SessionManager::new(
 			config.compositor.clone(),
 			config.stream.video.clone(),
@@ -290,6 +292,8 @@ impl Moonshine {
 			gpu,
 			shutdown.clone(),
 		)?;
+		session_manager.set_dvr(moonshine::dvr::Dvr::new(config.dvr.clone()));
+		session_manager.set_usb(moonshine::usb::UsbHost::new(config.usb.clone()));
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
 		if let Some(path) = &config.stats.socket {
 			moonshine::stats_socket::spawn(path.clone(), &session_manager, shutdown.clone())?;
@@ -311,6 +315,9 @@ impl Moonshine {
 			cert,
 			client_manager.clone(),
 			session_manager.clone(),
+			config.allow_sleep,
+			config.allow_restart_shutdown,
+			config.files.clone(),
 			shutdown.clone(),
 		)?;
 
@@ -322,6 +329,8 @@ impl Moonshine {
 				config.stream.audio.clone(),
 				config.stream.control.clone(),
 				session_manager.clone(),
+				supported_codecs,
+				rtsp_gpu,
 				shutdown.clone(),
 			),
 			_session_manager: session_manager,

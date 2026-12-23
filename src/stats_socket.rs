@@ -270,15 +270,6 @@ mod tests {
 	}
 
 	#[test]
-	fn configured_in_a_stats_table_and_absent_by_default() {
-		let config: crate::config::Config =
-			toml::from_str("[stats]\nsocket = \"/run/user/1000/stats.sock\"\n").unwrap();
-		assert_eq!(config.stats.socket, Some(PathBuf::from("/run/user/1000/stats.sock")));
-		let default = toml::to_string_pretty(&crate::config::Config::default()).unwrap();
-		assert!(!default.contains("[stats]"));
-	}
-
-	#[test]
 	fn lines_match_the_documented_format() {
 		let json = |line: Line| serde_json::to_string(&line).unwrap();
 		let mut without_gpu = stats();

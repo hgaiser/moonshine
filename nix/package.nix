@@ -8,7 +8,7 @@
   ferriscopeSrc,
   pkg-config,
   libdrm,
-  libpulseaudio,
+  pipewire,
   libxkbcommon,
   libgbm,
   libopus,
@@ -125,6 +125,7 @@ rustPlatform.buildRustPackage {
     addDriverRunpath # see postFixup
     cmake # opus and aws-lc build their C code via cmake
     pkg-config
+    rustPlatform.bindgenHook # pipewire-sys generates its bindings with bindgen
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over
@@ -134,7 +135,7 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     aws-lc
     libdrm
-    libpulseaudio
+    pipewire # the session's audio server: Moonshine is a libpipewire client
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)
     libopus

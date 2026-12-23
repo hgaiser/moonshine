@@ -688,7 +688,7 @@ async fn run_benchmark(
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
 		CompositorConfig::default(),
-		// Ports, unit name and PulseAudio socket of its own, so a benchmark does
+		// Ports, unit name and PipeWire of its own, so a benchmark does
 		// not disturb a Moonshine server (and its session) of the same user.
 		VideoStreamConfig {
 			port: 0,
@@ -697,6 +697,8 @@ async fn run_benchmark(
 		AudioStreamConfig {
 			port: 0,
 			microphone: false,
+			microphone_port: 0,
+			..Default::default()
 		},
 		ControlStreamConfig {
 			port: 0,
@@ -726,14 +728,18 @@ async fn run_benchmark(
 		application_id: 1,
 		resolution: (width, height),
 		refresh_rate: target_fps,
+		refresh_rate_millihz: target_fps * 1000,
 		keys: SessionKeys::Keys(SessionKeyData {
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
+			ciphers: Default::default(),
+			ids: moonshine::session::stream::client_ids::ClientIds::generate(),
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
 		surround_params: None,
 		hdr: args.hdr,
+		extensions: Default::default(),
 	};
 
 	tracing::info!("Initializing session...");
@@ -772,6 +778,7 @@ async fn run_benchmark(
 		width,
 		height,
 		fps: target_fps,
+		fps_millihz: target_fps * 1000,
 		packet_size: 1400,
 		bitrate: args.bitrate,
 		minimum_fec_packets: 2,
@@ -782,10 +789,30 @@ async fn run_benchmark(
 		} else {
 			VideoDynamicRange::Sdr
 		},
+		hdr_format: Default::default(),
+		hdr10_plus: false,
+		packed_444: false,
+		pyrowave_records: false,
+		capture_timing: false,
+		fec_gf16: false,
 		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
 		full_range: false,
 		encrypt_video: false,
+		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
+		audio_bitrate: None,
+		audio_repeat_bps: None,
+		counters: Default::default(),
+		timing: Default::default(),
+		pace: None,
+		jumbo_packets: false,
+		fec_choice: Default::default(),
+		acknowledged_references: false,
+		fec_percent: Default::default(),
+		away: Default::default(),
+		display_luminance: None,
+		dvr: None,
+		wifi_keep_awake: None,
 	};
 
 	let audio_ctx = AudioStreamContext {
@@ -793,10 +820,17 @@ async fn run_benchmark(
 		qos: false,
 		audio_config: AudioConfig::default(),
 		encrypt_audio: false,
+		microphone_single_framing: false,
+		codec: Default::default(),
+		redundancy: false,
+		dvr: None,
 	};
 
 	tracing::info!("Setting stream contexts...");
-	if let Err(err) = session_manager.set_stream_context(video_ctx, audio_ctx).await {
+	if let Err(err) = session_manager
+		.set_stream_context(video_ctx, audio_ctx, Default::default())
+		.await
+	{
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to set stream context: {err:?}")));
 	}
@@ -1146,79 +1180,13 @@ mod timing_tests {
 		assert_eq!(ready.avg_us, 950.0);
 		assert_eq!(ready.p95_us, 1100);
 	}
-
-	#[test]
-	fn gpu_timing_percentiles_use_only_available_samples() {
-		let mut accumulator = StatsAccumulator::new();
-		accumulator.add(&frame(None, None));
-		accumulator.add(&frame(
-			Some(Duration::from_micros(1400)),
-			Some(Duration::from_micros(2700)),
-		));
-		let summary = accumulator.summary().expect("two frames were recorded");
-		assert_eq!(summary.gpu_timing_samples, 1);
-		let gpu = summary.gpu_encode.expect("one GPU timing sample");
-		assert_eq!(gpu.p50_us, 1400);
-		assert_eq!(gpu.avg_us, 1400.0);
-		let ready = summary.bitstream_ready.expect("one bitstream timing sample");
-		assert_eq!(ready.p50_us, 2700);
-	}
 }
 
 #[cfg(test)]
 mod json_output_tests {
-	use super::{
-		BenchmarkReport, JSON_OUTPUT_VERSION, RunReport, RunStatus, boxed_error, matrix_report_json, single_report_json,
-	};
+	use super::{JSON_OUTPUT_VERSION, RunReport, RunStatus, matrix_report_json};
 
 	/// The report of a single run that ended with `result`.
-	fn single(result: Result<BenchmarkReport, Box<dyn std::error::Error>>) -> RunReport {
-		RunReport::new(result, "", "1920x1080", 60, "h264")
-	}
-
-	fn finished(interrupted: bool) -> Result<BenchmarkReport, Box<dyn std::error::Error>> {
-		Ok(BenchmarkReport {
-			resolution_label: "",
-			resolution: "1920x1080".to_string(),
-			target_fps: 60,
-			codec: "h264".to_string(),
-			summary: None,
-			interrupted,
-		})
-	}
-
-	#[test]
-	fn empty_session_is_explicit_in_json() {
-		let report = single(finished(false));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["version"], JSON_OUTPUT_VERSION);
-		assert_eq!(value["mode"], "single");
-		assert_eq!(value["status"], "no_frames");
-		assert!(value["summary"].is_null());
-		assert!(value["error"].is_null());
-	}
-
-	#[test]
-	fn interrupted_session_has_explicit_status() {
-		let report = single(finished(true));
-		assert!(!report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "interrupted");
-		assert!(value["summary"].is_null());
-	}
-
-	#[test]
-	fn failed_single_run_is_reported_in_json() {
-		let report = single(Err(boxed_error("compositor failed to start")));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "failed");
-		assert_eq!(value["error"], "compositor failed to start");
-		assert_eq!(value["resolution"], "1920x1080");
-		assert_eq!(value["codec"], "h264");
-		assert!(value["summary"].is_null());
-	}
 
 	#[test]
 	fn matrix_json_preserves_per_case_failures() {

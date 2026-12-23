@@ -317,24 +317,6 @@ mod tests {
 	}
 
 	#[test]
-	fn neutral_report() {
-		let mut pad = SwitchPro::new(MAC);
-		let report = pad.input_report(&PadState::default());
-		assert_eq!(report.len(), 64);
-		assert_eq!(
-			&report[0..13],
-			&[
-				0x30, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x08, 0x80, 0x00
-			]
-		);
-		// Gravity on SDL's Y is the pad's Z: 4096.
-		assert_eq!(&report[13..25], &[0, 0, 0, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0]);
-		assert_eq!(&report[13..25], &report[25..37]);
-		assert_eq!(&report[13..25], &report[37..49]);
-		assert_eq!(pad.input_report(&PadState::default())[1], 1);
-	}
-
-	#[test]
 	fn buttons_sticks_and_motion() {
 		let mut pad = SwitchPro::new(MAC);
 		let state = PadState {

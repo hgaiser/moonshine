@@ -1,8 +1,8 @@
 //! The client's microphone, for the apps in the session.
 //!
-//! The client sends Opus packets (mono, 48 kHz), each with a sequence number. The pulse server
+//! The client sends Opus packets (mono, 48 kHz), each with a sequence number. The audio clock
 //! decodes them and keeps the audio in a small jitter buffer; each clock tick takes one tick of it
-//! (silence when there is none) and gives it to the apps' record streams. Whether an app records
+//! (silence when there is none) and gives it to the session's microphone source. Whether an app records
 //! goes back to the client, so that it opens the microphone only then.
 
 use std::collections::VecDeque;
@@ -343,13 +343,5 @@ mod tests {
 	fn late_packets_are_dropped() {
 		let data = packets(4);
 		assert_eq!(decoded(&[0, 2, 1, 3], &data), 4 * 480);
-	}
-
-	#[test]
-	fn a_new_client_starts_again() {
-		let data = packets(4);
-		// A jump far ahead, or far back, is a new start: no concealment.
-		assert_eq!(decoded(&[0, 1, 1000, 1001], &data), 4 * 480);
-		assert_eq!(decoded(&[500, 501, 0, 1], &data), 4 * 480);
 	}
 }

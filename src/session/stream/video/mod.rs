@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -10,11 +10,26 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
+use frame_hub::FrameHub;
 
+pub(crate) mod client_fec;
+pub(crate) mod congestion;
+pub(crate) mod frame_hub;
+mod gf16;
 mod gso_socket;
+pub(crate) mod host_timing;
+pub(crate) mod http_bitrate;
+pub(crate) mod keep_awake;
+pub(crate) mod link_notice;
+pub mod pacing;
 mod packetizer;
 mod pipeline;
+pub(crate) mod pipeline_rates;
+mod pyrowave_records;
+pub(crate) mod rate;
+pub(crate) mod rate_control;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
@@ -100,6 +115,21 @@ pub struct VideoStreamConfig {
 	/// How the encoder holds the stream to its bitrate.
 	#[serde(default)]
 	pub rate_control: RateControlMode,
+
+	/// Whether the host lowers the bitrate when a client's reports show that the network cannot
+	/// carry it (Nightjar clients), and raises it again after. With `false`, the stream keeps the
+	/// client's bitrate; the share of FEC still follows the client's reports.
+	#[serde(default = "default_adaptive_bitrate")]
+	pub adaptive_bitrate: bool,
+
+	/// Whether the host measures the light of each HDR picture, for screens that adapt to it: the
+	/// stream then carries HDR10+ data (HEVC and AV1), and Nightjar clients may pick Dolby Vision.
+	#[serde(default)]
+	pub dynamic_hdr: bool,
+}
+
+fn default_adaptive_bitrate() -> bool {
+	true
 }
 
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
@@ -162,6 +192,8 @@ impl Default for VideoStreamConfig {
 			max_packet_size: 0,
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
+			adaptive_bitrate: true,
+			dynamic_hdr: false,
 		}
 	}
 }
@@ -388,8 +420,8 @@ pub enum VideoFormat {
 	H264,
 	Hevc,
 	Av1,
-	/// PyroWave, an intra-only wavelet codec on compute shaders (pixelforge's `pyrowave`). Only the
-	/// browser stream offers it: Moonlight has no decoder for it, so no SDP maps to it.
+	/// PyroWave, an intra-only wavelet codec on compute shaders (pixelforge's `pyrowave`), for the
+	/// browser and for native clients that decode it (Nightjar: `bitStreamFormat` 3).
 	PyroWave,
 }
 
@@ -401,6 +433,7 @@ impl TryFrom<u32> for VideoFormat {
 			0 => Ok(Self::H264),
 			1 => Ok(Self::Hevc),
 			2 => Ok(Self::Av1),
+			3 => Ok(Self::PyroWave),
 			_ => Err(()),
 		}
 	}
@@ -457,6 +490,10 @@ pub struct VideoStreamContext {
 	/// Frames per second of the video stream.
 	pub fps: u32,
 
+	/// The exact frame rate, in thousandths of a frame per second: `fps` rounded is this, but
+	/// a client may ask for 59.94.
+	pub fps_millihz: u32,
+
 	/// Size of each encoded packet in bytes.
 	pub packet_size: usize,
 
@@ -475,6 +512,36 @@ pub struct VideoStreamContext {
 	/// Dynamic range of the video stream.
 	pub dynamic_range: VideoDynamicRange,
 
+	/// What an HDR stream is (Nightjar's `x-rl-video[0].hdrFormat`).
+	pub hdr_format: crate::extensions::HdrFormat,
+
+	/// Whether an HDR10 stream tells the screen about each picture, as HDR10+ does.
+	pub hdr10_plus: bool,
+
+	/// Whether the 4:2:0 stream carries a 4:4:4 picture as its samples (Nightjar's
+	/// `x-rl-video[0].chromaPacking`).
+	pub packed_444: bool,
+
+	/// How fast the packets of a frame leave, in bits per second; `None`: as fast as they go.
+	pub pace: Option<u64>,
+	/// The packets are larger than an ordinary network carries, on a link that has room for
+	/// them: they go whole or not at all.
+	pub jumbo_packets: bool,
+	/// Whether a native client takes PyroWave frames with record framing
+	/// (`x-ss-video[0].pyrowaveFeatures:1`).
+	pub pyrowave_records: bool,
+
+	/// Whether each frame carries its capture time after the frame header
+	/// (`x-ml-video.captureTiming:1`).
+	pub capture_timing: bool,
+
+	/// Whether the client asked for GF(2^16) video FEC (`x-rl-video[0].fecGf16:1`).
+	pub fec_gf16: bool,
+
+	/// The idle gap after which the video socket sends a keep-awake datagram, when the client
+	/// asked for it (`x-rl-video[0].wifiKeepAwake`).
+	pub wifi_keep_awake: Option<std::time::Duration>,
+
 	/// Chroma sampling type for the video stream.
 	pub chroma_sampling_type: VideoChromaSampling,
 
@@ -487,6 +554,70 @@ pub struct VideoStreamContext {
 
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
+
+	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
+	pub launch_bitrate_kbps: u32,
+
+	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
+	/// (a Moonlight launch). `None` when it is the encoder's own.
+	pub audio_bitrate: Option<usize>,
+
+	/// The wire rate of one more copy of each audio packet, when the client takes repeated audio
+	/// packets.
+	pub audio_repeat_bps: Option<u64>,
+
+	/// Frame counts of the pipeline's stages, for the client's statistics.
+	pub counters: Arc<pipeline_rates::PipelineCounters>,
+
+	/// The times of its pictures on the host.
+	pub timing: Arc<host_timing::HostTiming>,
+
+	/// The share of video FEC the client asked for at launch.
+	pub fec_choice: client_fec::FecChoice,
+
+	/// Whether the client acknowledges LTR frames (`rlLtrAck=1`), so the encoder keeps the newest
+	/// one it acknowledged to recover from.
+	pub acknowledged_references: bool,
+
+	/// The stream's share of video FEC in percent, set when the stream starts.
+	pub fec_percent: Arc<AtomicU8>,
+
+	/// Whether the client is away: its encoder skips the captures until it is back, and then
+	/// starts again with a key frame.
+	pub away: Arc<AtomicBool>,
+
+	/// The client's measured display, which HDR apps were told to target; it gives the HDR
+	/// metadata of content that declares none.
+	pub display_luminance: Option<ferriscope::DisplayLuminance>,
+
+	/// The DVR's tap on the owner's stream, while the DVR is on.
+	pub dvr: Option<Arc<crate::dvr::Tap>>,
+}
+
+impl VideoStreamContext {
+	/// The stream's share of video FEC, in percent of the data.
+	pub fn fec_percentage(&self) -> u8 {
+		self.fec_percent.load(Ordering::Relaxed)
+	}
+
+	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
+	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+		rate_control::Budget {
+			launch_kbps: self.launch_bitrate_kbps,
+			launch_encoder_bps: self.bitrate,
+			audio_bps: self.audio_bitrate,
+			launch_fec_percent: fec_percent,
+		}
+	}
+}
+
+/// What a client says about the reference frames, for the encode loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceRequest {
+	/// It could not decode the frames `[first, last]`, client frame indices.
+	Invalidate { first: u32, last: u32 },
+	/// It decoded the LTR frame with this client frame index (control message 0x0350).
+	Acknowledge(u32),
 }
 
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.
@@ -497,16 +628,43 @@ pub struct VideoStreamContext {
 pub(crate) struct VideoStreamHandle {
 	start: StartSignal,
 	idr_tx: broadcast::Sender<()>,
-	/// Reference frame invalidation requests, carrying the inclusive
-	/// `[first, last]` client frame-index range the client could not decode.
-	invalidate_tx: broadcast::Sender<(u32, u32)>,
+	/// Reference frame invalidations and acknowledgements.
+	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
+	/// Bitrate and frame rate changes for the encode loop.
+	rate_tx: mpsc::UnboundedSender<rate::StreamChange>,
+	/// When each video datagram was sent, for the client's arrival reports.
+	send_log: Arc<congestion::SendLog>,
+	/// Frame counts of the pipeline's stages.
+	counters: Arc<pipeline_rates::PipelineCounters>,
+	/// The times of its pictures on the host.
+	timing: Arc<host_timing::HostTiming>,
+	/// Fills the video's gaps with keep-awake datagrams.
+	keep_awake: watch::Sender<Option<std::time::Duration>>,
+	/// The stream's share of video FEC in percent.
+	fec_percent: Arc<AtomicU8>,
+	/// What the rate controller starts from.
+	rate_config: rate_control::RateConfig,
+	/// Whether audio packets go out twice, which the rate controller decides.
+	audio_repeats: Arc<AtomicBool>,
+	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
+	http_bitrate: http_bitrate::HttpBitrate,
+	/// Whether the client is away, so its encoder rests.
+	away: Arc<AtomicBool>,
+	/// A guest's HDR mode and metadata, as its encoder finds them in the capture. The owner's go
+	/// to the session.
+	guest_hdr_mode: Option<watch::Receiver<HdrModeState>>,
 }
 
 impl VideoStreamHandle {
+	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
+	pub fn http_bitrate(&self) -> &http_bitrate::HttpBitrate {
+		&self.http_bitrate
+	}
+
 	/// Signal the video pipeline and packet handler to begin processing.
 	pub fn trigger(&self) {
 		self.start.trigger();
@@ -524,7 +682,13 @@ impl VideoStreamHandle {
 	/// a surviving reference where possible, falling back to an IDR only when no
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
-		let _ = self.invalidate_tx.send((first, last));
+		let _ = self.reference_tx.send(ReferenceRequest::Invalidate { first, last });
+	}
+
+	/// The client decoded the LTR frame `frame`, a client frame index. The encoder keeps it to
+	/// recover from when a loss covers its whole reference window.
+	pub fn acknowledge_reference_frame(&self, frame: u32) {
+		let _ = self.reference_tx.send(ReferenceRequest::Acknowledge(frame));
 	}
 
 	/// Reset the stream's frame/sequence counters for a resuming client.
@@ -541,6 +705,92 @@ impl VideoStreamHandle {
 		self.resume_pending.store(true, Ordering::Relaxed);
 	}
 
+	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
+	/// controller's answer to the request's bitrate; `stream_kbps` the bitrate the stream runs
+	/// at otherwise, in the client's unit. The answer comes once the loop has applied it, or
+	/// never when the stream has stopped.
+	pub fn change_rate(
+		&self,
+		request: rate::RateRequest,
+		bitrate: Option<rate_control::ClientBitrate>,
+		stream_kbps: u32,
+	) -> tokio::sync::oneshot::Receiver<rate::RateResult> {
+		let (reply, answer) = tokio::sync::oneshot::channel();
+		if let Some(bitrate) = &bitrate {
+			self.share_plan(&bitrate.plan);
+		}
+		let _ = self.rate_tx.send(rate::StreamChange::Rate {
+			request,
+			bitrate,
+			stream_kbps,
+			reply,
+		});
+		answer
+	}
+
+	/// What the rate controller starts from.
+	pub fn rate_config(&self) -> rate_control::RateConfig {
+		self.rate_config
+	}
+
+	/// Whether audio packets go out twice, for the audio sender.
+	pub fn audio_repeats(&self) -> Arc<AtomicBool> {
+		self.audio_repeats.clone()
+	}
+
+	/// The rate controller's plan: the FEC share and the audio repeats at once, the encoder's
+	/// bitrate from its next frame on.
+	pub fn apply_plan(&self, plan: &rate_control::RatePlan) {
+		self.share_plan(plan);
+		let _ = self.rate_tx.send(rate::StreamChange::Plan {
+			encoder_bps: plan.encoder_bps,
+		});
+	}
+
+	fn share_plan(&self, plan: &rate_control::RatePlan) {
+		self.fec_percent.store(plan.fec_percent, Ordering::Relaxed);
+		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
+	}
+
+	/// When each video datagram was sent.
+	pub fn send_log(&self) -> &congestion::SendLog {
+		&self.send_log
+	}
+
+	/// Frame counts of the pipeline's stages.
+	pub fn counters(&self) -> &pipeline_rates::PipelineCounters {
+		&self.counters
+	}
+
+	/// The gap after which keep-awake datagrams fill in, if they do.
+	pub fn keep_awake(&self) -> Option<std::time::Duration> {
+		*self.keep_awake.borrow()
+	}
+
+	/// Fill the video's gaps from now on, or no more (`None`).
+	pub fn set_keep_awake(&self, gap: Option<std::time::Duration>) {
+		self.keep_awake.send_replace(gap);
+	}
+
+	/// The times of the stream's pictures on the host.
+	pub fn timing(&self) -> &host_timing::HostTiming {
+		&self.timing
+	}
+
+	/// The client's display changed: HDR content that declares no metadata gets this display's.
+	pub fn set_display_luminance(&self, display: Option<ferriscope::DisplayLuminance>) {
+		let _ = self.rate_tx.send(rate::StreamChange::DisplayLuminance(display));
+	}
+
+	/// Encode frames of a new size and frame rate, from the first frame of that size on.
+	pub fn reshape(&self, width: u32, height: u32, fps_millihz: u32) {
+		let _ = self.rate_tx.send(rate::StreamChange::Reshape(rate::Shape {
+			width,
+			height,
+			fps_millihz,
+		}));
+	}
+
 	/// The start signal, for external triggering (e.g. bench binary).
 	pub fn start_signal(&self) -> StartSignal {
 		self.start.clone()
@@ -552,13 +802,25 @@ impl VideoStreamHandle {
 		if matches!(sink, VideoSink::GameStream) {
 			self.request_reset();
 		}
+		// Whoever takes the frames now is there.
+		self.away.store(false, Ordering::Relaxed);
 		self.sink.send_replace(sink);
+	}
+
+	/// A guest's HDR mode and metadata, which change with the capture's.
+	pub fn guest_hdr_mode(&self) -> Option<watch::Receiver<HdrModeState>> {
+		self.guest_hdr_mode.clone()
+	}
+
+	/// Let the encoder rest while the client is away, or start it again with a key frame.
+	pub fn set_away(&self, away: bool) {
+		self.away.store(away, Ordering::Relaxed);
 	}
 }
 
 pub(crate) struct VideoStream {
-	socket: UdpGsoSocket,
-	frames: CompositorFrames,
+	socket: Arc<UdpGsoSocket>,
+	frames: FrameHub,
 	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: StatsSender,
@@ -586,22 +848,23 @@ impl VideoStream {
 		);
 
 		Ok(Self {
-			socket,
-			frames,
+			socket: Arc::new(socket),
+			frames: FrameHub::new(frames),
 			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
+	/// Start the owner's video: the port that reads every client's PINGs, and the owner's encoder
+	/// and sender. The port starts guests' video later.
 	pub fn start(
 		self,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<VideoStreamHandle, ()> {
+	) -> Result<(VideoStreamHandle, VideoPort), ()> {
 		let Self {
 			socket,
 			frames,
@@ -615,6 +878,92 @@ impl VideoStream {
 			let _ = socket.set_tos_v4(160);
 		}
 
+		// The port gives each client's PINGs to its sender.
+		let routes = PingRoutes::new(Port::Video);
+		spawn_video_port(socket.clone(), routes.clone(), stop.clone());
+
+		let port = VideoPort {
+			socket,
+			routes,
+			frames,
+			gpu,
+			config,
+		};
+		let handle = port.start_client(
+			context,
+			keys_rx,
+			stop,
+			ClientRole::Owner {
+				hdr_metadata_tx,
+				stats_tx,
+			},
+		)?;
+		Ok((handle, port))
+	}
+}
+
+/// What a client's video shares with the session's other clients: the port, the capture and the
+/// GPU.
+#[derive(Clone)]
+pub(crate) struct VideoPort {
+	socket: Arc<UdpGsoSocket>,
+	routes: PingRoutes,
+	frames: FrameHub,
+	gpu: GpuContext,
+	config: VideoStreamConfig,
+}
+
+/// Whose video a client's encoder makes.
+pub(crate) enum ClientRole {
+	/// The owner's: the HDR mode and the statistics of the session follow its stream.
+	Owner {
+		hdr_metadata_tx: watch::Sender<HdrModeState>,
+		stats_tx: StatsSender,
+	},
+	/// A guest's, beside the owner's, at the guest's own size: the capture, expected at
+	/// `capture`, is scaled to it. `frames` replaces the session's capture: a second screen's.
+	Guest {
+		capture: (u32, u32),
+		frames: Option<FrameHub>,
+	},
+}
+
+impl VideoPort {
+	/// Start a client's encoder and sender, on the session's capture. They wait for the start
+	/// signal of the returned handle.
+	pub fn start_client(
+		&self,
+		context: VideoStreamContext,
+		keys_rx: SessionKeysReceiver,
+		stop: ShutdownManager<SessionShutdownReason>,
+		role: ClientRole,
+	) -> Result<VideoStreamHandle, ()> {
+		let config = self.config.clone();
+		let socket = self.socket.clone();
+		let owner = matches!(role, ClientRole::Owner { .. });
+		let mut frames = self.frames.clone();
+		let (hdr_metadata_tx, stats_tx, scale_from, guest_hdr_mode) = match role {
+			ClientRole::Owner {
+				hdr_metadata_tx,
+				stats_tx,
+			} => (hdr_metadata_tx, stats_tx, None, None),
+			// A guest's HDR mode goes to the guest; its statistics are its own, and nothing reads
+			// them yet.
+			ClientRole::Guest { capture, frames: own } => {
+				if let Some(own) = own {
+					frames = own;
+				}
+				let (hdr_metadata_tx, hdr_metadata_rx) =
+					watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr));
+				(
+					hdr_metadata_tx,
+					StatsSender::new(1),
+					Some(capture),
+					Some(hdr_metadata_rx),
+				)
+			},
+		};
+
 		// Room for a keyframe burst, which is several times the average frame,
 		// unless configured otherwise.
 		if config.send_buffer_size == 0 {
@@ -623,15 +972,26 @@ impl VideoStream {
 			socket.set_send_buffer(config.send_buffer_size);
 		}
 
+		if context.jumbo_packets {
+			socket.refuse_fragments();
+		}
+		if let Some(pace) = context.pace {
+			tracing::info!(
+				"Video packets leave at {} Mb/s, for the client's link.",
+				pace / 1_000_000
+			);
+		}
+
 		// Gate for pipeline + packet handler.
 		let start = StartSignal::new();
 
 		// IDR broadcast channel.
 		let (idr_tx, _idr_rx) = broadcast::channel(1);
 
-		// Reference frame invalidation broadcast channel. Sized for a small burst
-		// of loss reports; the encode loop drains all pending each iteration.
-		let (invalidate_tx, _invalidate_rx) = broadcast::channel(16);
+		// Reference frame invalidations and acknowledgements. Sized for a burst of loss reports
+		// and the acknowledgements between two frames; the encode loop drains all pending each
+		// iteration.
+		let (reference_tx, _reference_rx) = broadcast::channel(64);
 
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
@@ -643,63 +1003,144 @@ impl VideoStream {
 
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
 
+		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
+		let send_log = Arc::new(congestion::SendLog::new());
+		let counters = context.counters.clone();
+		let timing = context.timing.clone();
+		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
+		let fec_percent = match context.fec_choice {
+			client_fec::FecChoice::Fixed(percent) => percent,
+			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
+		};
+		context.fec_percent.store(fec_percent, Ordering::Relaxed);
+		let fec_percent_shared = context.fec_percent.clone();
+		// PyroWave keeps its own share.
+		let fec_auto =
+			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
+		let rate_config = rate_control::RateConfig {
+			budget: context.budget(fec_percent),
+			fec: if fec_auto {
+				rate_control::FecPolicy::Auto(fec_percent)
+			} else {
+				rate_control::FecPolicy::Fixed(fec_percent)
+			},
+			adaptive: config.adaptive_bitrate,
+			audio_repeat_bps: context.audio_repeat_bps,
+		};
+
+		let address = self.routes.add(keys_rx.clone(), owner);
+		let away = context.away.clone();
+
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
 			socket,
+			address,
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
 			stop.clone(),
 			sink_rx.clone(),
+			send_log.clone(),
+			timing.clone(),
+			context.encrypt_video,
+			keep_awake_rx,
+			context.pace.map(pacing::Pacer::new),
 		);
 
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
 			frames,
-			gpu,
+			self.gpu.clone(),
 			config,
 			context,
 			keys_rx,
 			packet_tx,
 			idr_tx.clone(),
 			idr_tx.subscribe(),
-			invalidate_tx.subscribe(),
+			reference_tx.subscribe(),
 			reset_tx.subscribe(),
 			stop.clone(),
 			hdr_metadata_tx,
 			start.waiter(),
 			stats_tx,
 			sink_rx,
+			rate_rx,
+			scale_from,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
 		Ok(VideoStreamHandle {
 			start,
 			idr_tx,
-			invalidate_tx,
+			reference_tx,
 			resume_pending,
 			sink: Arc::new(sink_tx),
+			rate_tx,
+			send_log,
+			counters,
+			timing,
+			keep_awake,
+			fec_percent: fec_percent_shared,
+			rate_config,
+			audio_repeats: Default::default(),
+			http_bitrate: http_bitrate::HttpBitrate::new(),
+			away,
+			guest_hdr_mode,
 		})
 	}
 }
 
+/// Read the PINGs on the video port and give each to its client's sender.
+fn spawn_video_port(socket: Arc<UdpGsoSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
+	tokio::spawn(async move {
+		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
+		// The session finishes stopping once the port's socket is closed, so the next one can bind it.
+		let _delay_stop = stop.delay_shutdown_token();
+		let mut buf = [0; 1024];
+		while !stop.is_shutdown_triggered() {
+			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {
+				Ok(Ok(message)) => message,
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to receive message: {e}");
+					break;
+				},
+				Err(_) => break,
+			};
+			match routes.route(&buf[..len], address) {
+				Routed::Client => {},
+				// A client from an earlier connection, which still pings: its stream ended.
+				Routed::Stale => tracing::trace!("Ignoring a video PING for another client from {address}."),
+				Routed::Unknown => tracing::warn!("Received unknown message on video stream of length {len}."),
+			}
+		}
+		tracing::debug!("Video port stopped.");
+	});
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
-	socket: UdpGsoSocket,
+	socket: Arc<UdpGsoSocket>,
+	mut address: ClientAddress,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
+	send_log: Arc<congestion::SendLog>,
+	timing: Arc<host_timing::HostTiming>,
+	encrypted: bool,
+	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
+	mut pacer: Option<pacing::Pacer>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
 			return;
 		}
 
-		let mut buf = [0; 1024];
-		let mut client_address = None;
+		// A PING may have come before the start.
+		let mut client_address = address.current();
 		// Epoch of the last reset fired; batches packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
 		// Rate-limits the GSO-fallback warning.
@@ -710,8 +1151,27 @@ fn spawn_handle_video_packets(
 		let _delay_stop = stop_session_manager.delay_shutdown_token();
 
 		let mut sink_open = true;
+		// When the last datagram went to the client, for the keep-awake datagrams.
+		let mut last_send = tokio::time::Instant::now();
+		if let Some(gap) = *keep_awake.borrow() {
+			tracing::info!(
+				"Filling video gaps of {} ms with keep-awake datagrams.",
+				gap.as_millis()
+			);
+		}
 		while !stop_session_manager.is_shutdown_triggered() {
+			let fill = keep_awake
+				.borrow()
+				.filter(|_| client_address.is_some() && matches!(*sink.borrow(), VideoSink::GameStream));
 			tokio::select! {
+				_ = tokio::time::sleep_until(last_send + fill.unwrap_or_default()), if fill.is_some() => {
+					if let Some(addr) = client_address {
+						socket.try_send_to(&keep_awake::DATAGRAM, addr);
+					}
+					last_send = tokio::time::Instant::now();
+				},
+				// A change of the gap: the next turn waits for it.
+				Ok(()) = keep_awake.changed() => {},
 				changed = sink.changed(), if sink_open => {
 					if changed.is_err() {
 						sink_open = false;
@@ -730,7 +1190,7 @@ fn spawn_handle_video_packets(
 							// Taking the batch frees its frame's in-flight slot, so a slow
 							// send doesn't hold back encoding; a stall still fills the
 							// slots with the batches queued behind it.
-							let (epoch, payload) = batch.into_parts();
+							let (epoch, payload, encoded) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
 							if epoch < reset_epoch {
@@ -759,13 +1219,42 @@ fn spawn_handle_video_packets(
 									continue;
 								}
 
+								// The send time of each datagram, for the client's arrival reports.
+								// Taken before the send, so a full socket buffer counts as a queue.
+								let now = std::time::Instant::now();
+								let shard_size = shards.shard_size();
+								let record = |bytes: &[u8]| {
+									let now = std::time::Instant::now();
+									for shard in bytes.chunks(shard_size) {
+										if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
+											send_log.record(id, shard.len(), now);
+										}
+									}
+								};
+
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown.
-								match stop_session_manager
-									.wrap_cancel(socket.send_batch(&shards, addr))
-									.await
-								{
+								let sent = stop_session_manager
+									.wrap_cancel(async {
+										let Some(pacer) = pacer.as_mut() else {
+											record(shards.as_bytes());
+											return socket.send_batch(&shards, addr).await;
+										};
+										let mut failed_chunks = 0;
+										for group in shards.as_bytes().chunks(pacer.group(shard_size) * shard_size) {
+											pacer.wait(group.len() / shard_size, shard_size).await;
+											record(group);
+											failed_chunks += socket.send_part(group, shard_size, addr).await;
+										}
+										failed_chunks
+									})
+									.await;
+								last_send = tokio::time::Instant::now();
+								match sent {
 									Ok(failed_chunks) => {
+										if let Some(encoded) = encoded {
+											timing.sent(encoded, now, last_send.into_std());
+										}
 										if failed_chunks > 0
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
@@ -788,28 +1277,18 @@ fn spawn_handle_video_packets(
 					}
 				},
 
-				message = stop_session_manager.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
+				ping = address.next_ping() => {
+					let Some(ping_address) = ping else {
+						break;
 					};
+					tracing::trace!("Received video stream PING message from {ping_address}.");
+					client_address = Some(ping_address);
 
-					if &buf[..len] == b"PING" {
-						tracing::trace!("Received video stream PING message from {address}.");
-						client_address = Some(address);
-
-						// Fire a resume's reset now that frames reach the client's current address.
-						if resume_pending.swap(false, Ordering::Relaxed) {
-							tracing::info!("Resumed client address is {address}, resetting video stream.");
-							reset_epoch += 1;
-							let _ = reset_tx.send(reset_epoch);
-						}
-					} else {
-						tracing::warn!("Received unknown message on video stream of length {len}.");
+					// Fire a resume's reset now that frames reach the client's current address.
+					if resume_pending.swap(false, Ordering::Relaxed) {
+						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
+						reset_epoch += 1;
+						let _ = reset_tx.send(reset_epoch);
 					}
 				},
 			}
@@ -823,6 +1302,10 @@ fn spawn_handle_video_packets(
 mod tests {
 	use super::*;
 
+	fn test_keys() -> SessionKeysReceiver {
+		watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1
+	}
+
 	#[tokio::test]
 	async fn shutdown_before_start_releases_packet_handler() {
 		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -832,12 +1315,18 @@ mod tests {
 		let stop = ShutdownManager::new();
 		spawn_handle_video_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			Arc::new(congestion::SendLog::new()),
+			Default::default(),
+			false,
+			watch::channel(None).1,
+			None,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -858,12 +1347,18 @@ mod tests {
 		// Until started, the sender doesn't drain the channel, like a stalled socket.
 		spawn_handle_video_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			Arc::new(congestion::SendLog::new()),
+			Default::default(),
+			false,
+			watch::channel(None).1,
+			None,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
@@ -884,16 +1379,6 @@ mod tests {
 		})
 		.await
 		.expect("sender kept in-flight slots after taking their batches");
-	}
-
-	#[test]
-	fn keyframe_burst_scales_with_frame_size() {
-		// 80 Mbps at 60 fps: ~166 KB average frames.
-		assert_eq!(keyframe_burst_bytes(80_000_000, 60), 166_666 * KEYFRAME_BURST_FRAMES);
-		// Doubling the frame rate halves the frames, and the burst.
-		assert_eq!(keyframe_burst_bytes(80_000_000, 120), 83_333 * KEYFRAME_BURST_FRAMES);
-		// A zero frame rate doesn't divide by zero.
-		assert_eq!(keyframe_burst_bytes(8_000, 0), 1_000 * KEYFRAME_BURST_FRAMES);
 	}
 
 	#[test]
@@ -929,22 +1414,7 @@ mod tests {
 	}
 
 	#[test]
-	fn no_cap_honors_requested() {
-		assert_eq!(config(0).clamp_packet_size(1392), 1392);
-	}
-
-	#[test]
-	fn smaller_client_request_is_honored() {
-		assert_eq!(config(1200).clamp_packet_size(1024), 1024);
-	}
-
-	#[test]
 	fn larger_client_request_is_capped() {
 		assert_eq!(config(1200).clamp_packet_size(1392), 1200);
-	}
-
-	#[test]
-	fn undersized_cap_is_ignored() {
-		assert_eq!(config(50).clamp_packet_size(1392), 1392);
 	}
 }

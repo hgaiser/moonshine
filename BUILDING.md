@@ -7,7 +7,7 @@ These commands are for Arch Linux. Other distributions have the same packages un
 sudo pacman -S clang cmake jq rust
 
 # Runtime dependencies
-sudo pacman -S gcc-libs glibc libxkbcommon mesa opus wayland xorg-xwayland bubblewrap
+sudo pacman -S gcc-libs glibc libxkbcommon mesa opus wayland xorg-xwayland bubblewrap pipewire wireplumber
 ```
 
 Build:
@@ -23,11 +23,13 @@ Set up the environment:
 sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
 sudo modprobe -a uinput uhid cuse
 
-# The moonshine group: it gets the stream's gamepads and /dev/cuse, and it may
-# keep the computer awake while streaming (run Moonshine with this group, or add
-# your user to it)
+# The moonshine group: it gets the stream's gamepads and /dev/cuse, it may keep
+# the computer awake while streaming, and it may suspend, restart or shut it down
+# for a paired device
+# (run Moonshine with this group, or add your user to it)
 sudo groupadd --system moonshine
 sudo install -Dm644 dist/50-moonshine-inhibit-sleep.rules /etc/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+sudo install -Dm644 dist/51-moonshine-power.rules /etc/polkit-1/rules.d/51-moonshine-power.rules
 
 # Install udev rules for input device access and Moonshine's uinput proxy, and the
 # rule that keeps the stream's gamepads away from the desktop's user (see TIPS.md).

@@ -24,6 +24,10 @@ SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/*"
 SUBSYSTEM=="input", ATTRS{phys}=="moonshine/*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{phys}=="moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
 
+# The input devices of a client's USB devices (`[usb]`): they belong to the stream too.
+SUBSYSTEM=="input", DEVPATH=="/devices/platform/vhci_hcd.*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*|js*", DEVPATH=="/devices/platform/vhci_hcd.*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+
 # The pads' hidraw nodes, which SDL and Steam use. Their HID parent has the `phys` in its uevent.
 SUBSYSTEM=="hidraw", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
 

@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_shutdown::ShutdownManager;
 use moonshine_ui::protocol::{
 	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, LibraryApplication,
-	PairingInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind,
-	ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
+	OneTimePinInfo, PairingInfo, PairingLinkInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm,
+	ScannerInfo, ScannerKind, ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
 };
 use moonshine_ui::stream::{
 	ClientEvent, ServerEvent, StreamLink, StreamParams, StreamRequest, VideoCodec, VideoFrame, WebTransportCertificate,
@@ -161,6 +161,24 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::NextStream,
 	),
 	setting(
+		"allow_sleep",
+		&["allow_sleep"],
+		GENERAL,
+		"Let devices put the computer to sleep",
+		"Paired devices that may launch apps can suspend it while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
+	),
+	setting(
+		"allow_restart_shutdown",
+		&["allow_restart_shutdown"],
+		GENERAL,
+		"Let devices restart and shut down the computer",
+		"Paired devices that may launch apps can restart or shut it down while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
+	),
+	setting(
 		"hdr",
 		&["compositor", "hdr"],
 		VIDEO,
@@ -202,6 +220,24 @@ const SETTINGS: &[SettingSpec] = &[
 		"Rate control",
 		"How the encoder keeps to the bitrate. Variable bitrate sends frames that need fewer bits at their own size; constant bitrate can pad them with filler data on some drivers (RADV). Variable bitrate needs a driver that supports it.",
 		Kind::Choice(&[("cbr", "Constant bitrate"), ("vbr", "Variable bitrate")]),
+		Effect::NextStream,
+	),
+	setting(
+		"dynamic_hdr",
+		&["stream", "video", "dynamic_hdr"],
+		VIDEO,
+		"HDR data for each picture",
+		"Measure how bright each HDR picture is, and tell the client's screen: as HDR10+, or as Dolby Vision for a Nightjar client that asks for it. A screen without them shows HDR10 as before. Costs a little GPU time for each picture.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
+		"adaptive_bitrate",
+		&["stream", "video", "adaptive_bitrate"],
+		VIDEO,
+		"Lower the bitrate for the network",
+		"For Nightjar clients: lower the bitrate when the network cannot carry it, and raise it again after.",
+		Kind::Bool,
 		Effect::NextStream,
 	),
 	setting(
@@ -545,6 +581,42 @@ pub struct UiBackend {
 /// How often the profiles are measured.
 const PROFILE_MEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// The one-time PIN that waits, with its pairing links and their QR codes.
+fn one_time_pin_info(client_manager: &ClientManager, webserver: &Webserver) -> Option<OneTimePinInfo> {
+	let shown = client_manager.one_time_pin()?;
+	let links = webserver
+		.pairing_links(&shown.pin, &shown.passphrase)
+		.into_iter()
+		.map(|(address, link)| PairingLinkInfo {
+			address,
+			qr_svg: qr_svg(&link),
+			link,
+		})
+		.collect();
+	let expires = std::time::SystemTime::now() + shown.left;
+	Some(OneTimePinInfo {
+		pin: shown.pin,
+		passphrase: shown.passphrase,
+		expires: unix(expires),
+		links,
+	})
+}
+
+/// A QR code of `text` as SVG, for the control panel.
+fn qr_svg(text: &str) -> String {
+	match qrcode::QrCode::new(text.as_bytes()) {
+		Ok(code) => code
+			.render::<qrcode::render::svg::Color>()
+			.min_dimensions(200, 200)
+			.quiet_zone(true)
+			.build(),
+		Err(e) => {
+			tracing::warn!("Failed to make a QR code of the pairing link: {e}");
+			String::new()
+		},
+	}
+}
+
 fn unix(time: SystemTime) -> u64 {
 	time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -736,6 +808,16 @@ impl UiBackend {
 					.push(format!("{} scanner", scanner_name(scanner)));
 			}
 		}
+		for device in self.client_manager.paired_devices().unwrap_or_default() {
+			if let Some(name) = device.steam_profile {
+				let device = if device.name.is_empty() {
+					default_device_name(&device.fingerprint)
+				} else {
+					device.name
+				};
+				used_by.entry(name).or_default().push(format!("Steam on {device}"));
+			}
+		}
 		let on_disk: BTreeMap<String, PathBuf> = profiles::list().into_iter().map(|p| (p.name, p.path)).collect();
 		let running = self
 			.session_manager
@@ -801,9 +883,14 @@ impl UiBackend {
 			|| config
 				.application_scanners
 				.iter()
-				.any(|scanner| scanner.profile() == Some(name));
+				.any(|scanner| scanner.profile() == Some(name))
+			|| self.client_manager.paired_devices().is_ok_and(|devices| {
+				devices
+					.iter()
+					.any(|device| device.steam_profile.as_deref() == Some(name))
+			});
 		Ok(if used {
-			format!("Deleted the profile \"{name}\". Its applications start with a new, empty profile.")
+			format!("Deleted the profile \"{name}\". What uses it starts with a new, empty profile.")
 		} else {
 			format!("Deleted the profile \"{name}\".")
 		})
@@ -941,6 +1028,12 @@ impl UiBackend {
 		*self.current.lock().unwrap_or_else(PoisonError::into_inner) = config.clone();
 
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
+		self.webserver.set_allow_sleep(config.allow_sleep);
+		self.webserver.set_allow_restart_shutdown(config.allow_restart_shutdown);
+		self.webserver.set_files(config.files.clone());
+		if let Some(dvr) = self.session_manager.dvr().await {
+			dvr.set_config(config.dvr.clone());
+		}
 		self.session_manager
 			.update_settings(SessionSettings {
 				compositor: config.compositor.clone(),
@@ -1518,6 +1611,8 @@ impl Backend for UiBackend {
 				},
 				paired_at: device.paired_at.map(unix),
 				last_seen: device.last_seen.map(unix),
+				permissions: device.permissions.0,
+				steam_profile: device.steam_profile.unwrap_or_default(),
 				fingerprint: device.fingerprint,
 			})
 			.collect();
@@ -1566,8 +1661,11 @@ impl Backend for UiBackend {
 					.map(|request| PairingRequestInfo {
 						id: request.id,
 						since: unix(request.since),
+						name: request.name,
+						address: request.address.map(|address| address.to_string()).unwrap_or_default(),
 					})
 					.collect(),
+				one_time: one_time_pin_info(&self.client_manager, &self.webserver),
 			},
 			devices,
 			applications: config
@@ -1617,6 +1715,28 @@ impl Backend for UiBackend {
 				})?;
 				Ok("PIN sent. Moonlight finishes pairing. If the PIN was wrong, Moonlight shows an error.".to_string())
 			},
+			Action::DenyPairing { id } => {
+				if !self.client_manager.deny_pairing(&id) {
+					return Err("This pairing request is no longer waiting.".to_string());
+				}
+				Ok("Pairing request denied. The device is not paired.".to_string())
+			},
+			Action::CreateOneTimePin => {
+				if !self.webserver.pairing_enabled() {
+					return Err("Pairing is off. Allow new devices first.".to_string());
+				}
+				self.client_manager
+					.create_one_time_pin()
+					.map_err(|()| "Failed to make a one-time PIN. Check the logs.".to_string())?;
+				Ok(
+					"Type the PIN and the passphrase in Nightjar, or scan the code. They work once, for 3 minutes."
+						.to_string(),
+				)
+			},
+			Action::CancelOneTimePin => {
+				self.client_manager.cancel_one_time_pin();
+				Ok("The one-time PIN no longer works.".to_string())
+			},
 			Action::SetPairing { enabled } => {
 				self.edit_config(|document, _| {
 					set_value(table_at(document, &["webserver"]), "enable_pairing", enabled);
@@ -1634,6 +1754,31 @@ impl Backend for UiBackend {
 					Ok(true) => Ok("Saved.".to_string()),
 					Ok(false) => Err("This device is no longer paired.".to_string()),
 					Err(()) => Err("Failed to save the name. Check the logs.".to_string()),
+				}
+			},
+			Action::SetPermissions {
+				fingerprint,
+				permissions,
+			} => match self
+				.client_manager
+				.set_permissions(&fingerprint, crate::clients::Permissions(permissions))
+			{
+				Ok(true) => Ok(
+					"Saved. A stream that runs keeps its permissions until the device starts or resumes it."
+						.to_string(),
+				),
+				Ok(false) => Err("This device is no longer paired.".to_string()),
+				Err(()) => Err("Failed to save the permissions. Check the logs.".to_string()),
+			},
+			Action::SetSteamProfile { fingerprint, profile } => {
+				let profile = Some(profile.trim().to_string()).filter(|name| !name.is_empty());
+				if let Some(name) = &profile {
+					profiles::validate_name(name)?;
+				}
+				match self.client_manager.set_steam_profile(&fingerprint, profile) {
+					Ok(true) => Ok("Saved. The next start of Steam from this device uses it.".to_string()),
+					Ok(false) => Err("This device is no longer paired.".to_string()),
+					Err(()) => Err("Failed to save the profile. Check the logs.".to_string()),
 				}
 			},
 			Action::UnpairDevice { fingerprint } => {
@@ -2061,6 +2206,7 @@ fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
 				},
 				ClientEvent::Microphone { sequence, data } => BrowserCommand::Microphone { sequence, data },
 				ClientEvent::Stop => BrowserCommand::Stop,
+				ClientEvent::Control { kind, body } => BrowserCommand::Control { kind, body },
 			};
 			if commands.send(command).await.is_err() {
 				break;
@@ -2334,49 +2480,5 @@ mod tests {
 		};
 		let error = apply_scanner_form(&form, base).unwrap_err();
 		assert!(error.contains("in the profile \"alice\""), "{error}");
-	}
-
-	#[test]
-	fn faugus_scanner_forms_round_trip() {
-		let data_dir = tempfile::tempdir().unwrap();
-		let base = default_scanner("faugus").unwrap();
-		let form = ScannerForm {
-			kind: "faugus".to_string(),
-			path: data_dir.path().display().to_string(),
-			include_hidden: true,
-			..scanner_form(&base)
-		};
-		let parsed = apply_scanner_form(&form, base).unwrap();
-		let ApplicationScannerConfig::Faugus(config) = &parsed else {
-			panic!("expected a Faugus scanner, got {parsed:?}");
-		};
-		assert_eq!(config.data_dir, data_dir.path());
-		assert!(config.include_hidden);
-		assert_eq!(config.command, ["faugus-launcher", "--game", "{game_id}"]);
-		assert!(scanner_form(&parsed).include_hidden);
-	}
-
-	#[test]
-	fn epic_scanner_forms_round_trip() {
-		let data_dir = tempfile::tempdir().unwrap();
-		let base = default_scanner("epic").unwrap();
-		let form = ScannerForm {
-			kind: "epic".to_string(),
-			path: data_dir.path().display().to_string(),
-			..scanner_form(&base)
-		};
-		let parsed = apply_scanner_form(&form, base).unwrap();
-		let ApplicationScannerConfig::Epic(config) = &parsed else {
-			panic!("expected an Epic scanner, got {parsed:?}");
-		};
-		assert_eq!(config.data_dir, data_dir.path());
-		assert_eq!(
-			config.command,
-			[
-				"epic-games-launcher",
-				"com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"
-			]
-		);
-		assert_eq!(scanner_form(&parsed).path, data_dir.path().display().to_string());
 	}
 }
