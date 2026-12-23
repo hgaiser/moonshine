@@ -182,7 +182,7 @@ impl SandboxedApplication {
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
 
-		let devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
+		let mut devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
 		// The nodes directly in /dev, so the device task can remove them when they go away.
 		let bound_nodes: Vec<String> = devices
 			.iter()
@@ -200,13 +200,26 @@ impl SandboxedApplication {
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)
-				.map_err(|e| {
-					tracing::warn!(
-						"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-					)
-				})
+				.map_err(|e| tracing::warn!("The uinput proxy failed: {e}."))
 				.ok()
 		};
+		// Without CUSE, the sandbox gets the real /dev/uinput, and the device task adds the virtual
+		// controllers that appear from now on. With CUSE, a proxy that fails can be repaired, so the
+		// sandbox stays isolated.
+		let mut others_virtual = None;
+		if uinput_proxy.is_none() {
+			if !Path::new("/dev/cuse").exists() && super::devices::is_ready(HOST_UINPUT) {
+				tracing::warn!(
+					"Applications in the sandbox get the real /dev/uinput: other sessions and the desktop can also get the input devices that they create (such as Steam Input's controllers)."
+				);
+				others_virtual = Some(super::hostdev::virtual_gamepads());
+				devices.push(Entry::Bind(HOST_UINPUT.into()));
+			} else {
+				tracing::warn!(
+					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers). This needs access to /dev/cuse, or to /dev/uinput when there is no /dev/cuse."
+				);
+			}
+		}
 		let plan = MountPlan {
 			devices,
 			uinput: uinput_proxy.as_ref().map(|proxy| proxy.node().to_path_buf()),
@@ -338,6 +351,7 @@ impl SandboxedApplication {
 			super::device_tag(spec.device_name),
 			helper_socket,
 			spec.host_gamepads,
+			others_virtual,
 			bound_nodes,
 		)
 		.ok();
@@ -747,6 +761,9 @@ fn steam_path(envs: &[String]) -> String {
 	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
 	format!("{STEAM_HELPERS}:{path}")
 }
+
+/// The real uinput device.
+const HOST_UINPUT: &str = "/dev/uinput";
 
 /// The host's devices for the sandbox, and the configured extra devices that exist.
 fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
