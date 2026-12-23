@@ -5,7 +5,10 @@
 //! The host waits for an app window to take the focus in the compositor. Until then it sends
 //! "waiting for the window" every [`REPEAT`], so a client that hears nothing for long knows that
 //! the host is gone. A window gives "ready", and no window within [`TIMEOUT`] gives "timed out";
-//! both lift the curtain, and nothing more is sent.
+//! both lift the curtain, and nothing more is sent to this client.
+//!
+//! A client also asks when it resumes the game or joins it as a guest, and covers its stream
+//! again. The start is over then, so it gets "ready" at once.
 //!
 //! The message, little-endian: version u8 (1), phase u8, flags u8, prompt kind u8, sequence u32
 //! (one more for each message), milliseconds since the start u32, launcher length u8, title
@@ -65,6 +68,8 @@ struct State {
 	lifted: Option<Phase>,
 	/// The player lifted it, and the client was not told yet.
 	dismissed: bool,
+	/// The curtain was lifted for an earlier connection, and the client's new one was not told yet.
+	reconnected: bool,
 }
 
 /// The curtain as the native API shows it.
@@ -88,14 +93,36 @@ impl LaunchCurtain {
 		}
 	}
 
+	/// The owner's client connected, for the first time or again.
+	pub fn connected(&self) {
+		let mut state = self.lock();
+		state.last_sent = None;
+		state.reconnected = state.lifted.is_some();
+	}
+
+	/// The message for a guest that joins, which lifts its curtain at once. `None` when the stream
+	/// has no curtain.
+	pub fn for_guest(&self) -> Option<Vec<u8>> {
+		let elapsed = self.started.elapsed();
+		(self.asked).then(|| encode(Phase::Ready, flags::WINDOW_SEEN, 0, elapsed, ""))
+	}
+
 	/// The message to send now, if any, while the client is connected. `focused` tells whether
 	/// an app window has the focus.
 	pub fn poll(&self, focused: bool, now: Instant) -> Option<Vec<u8>> {
 		let mut state = self.lock();
-		if !self.asked || state.lifted.is_some() {
+		if !self.asked {
 			return None;
 		}
 		let elapsed = now.saturating_duration_since(self.started);
+		if state.lifted.is_some() {
+			if !std::mem::take(&mut state.reconnected) {
+				return None;
+			}
+			let message = encode(Phase::Ready, flags::WINDOW_SEEN, state.sequence, elapsed, "");
+			state.sequence = state.sequence.wrapping_add(1);
+			return Some(message);
+		}
 		let (phase, flags, reason) = if state.dismissed {
 			(Phase::Dismissed, 0, "")
 		} else if focused {
@@ -197,6 +224,20 @@ mod tests {
 		let ready = curtain.poll(true, start + 3 * SECOND).expect("ready");
 		assert_eq!(phase(&ready), (5, flags::WINDOW_SEEN, 2));
 		assert_eq!(curtain.poll(true, start + 10 * SECOND), None);
+	}
+
+	#[test]
+	fn a_client_that_resumes_gets_ready_once() {
+		let start = Instant::now();
+		let curtain = LaunchCurtain::new(true, start);
+		curtain.connected();
+		curtain.poll(true, start).expect("ready");
+		assert_eq!(curtain.poll(true, start + SECOND), None);
+		// Whatever has the focus now, the start is over.
+		curtain.connected();
+		let again = curtain.poll(false, start + 200 * SECOND).expect("ready again");
+		assert_eq!(phase(&again), (5, flags::WINDOW_SEEN, 1));
+		assert_eq!(curtain.poll(false, start + 201 * SECOND), None);
 	}
 
 	#[test]

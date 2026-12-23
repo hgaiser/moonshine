@@ -826,6 +826,12 @@ async fn run_control_loop(
 						Some(link) => {
 							tracing::info!("Guest {} connected to the control stream.", link.name);
 							let client = Client::guest(&link, peer_id, context.hdr);
+							if let Some(body) = context.launch_curtain.for_guest() {
+								let _ = client.feedback_tx.try_send(FeedbackCommand::Extension {
+									kind: launch_curtain::LAUNCH_CURTAIN_MESSAGE,
+									body,
+								});
+							}
 							guests.insert(
 								peer_id,
 								ConnectedGuest {
