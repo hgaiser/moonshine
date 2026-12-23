@@ -23,6 +23,7 @@ use crate::session::stream::control::keyboard_layout::KEYBOARD_LAYOUT_MESSAGE;
 use crate::session::stream::control::launch_curtain::LAUNCH_CURTAIN_MESSAGE;
 use crate::session::stream::control::phase_lock::PHASE_REPORT_MESSAGE;
 use crate::session::stream::control::repeat_input::{INPUT_REPEAT_MESSAGE, INPUT_REPEAT_VERSION};
+use crate::session::stream::control::screen_change::{self, SCREEN_CHANGE_MESSAGE};
 use crate::session::stream::control::text_field::TEXT_FIELD_MESSAGE;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecChoice};
 use crate::session::stream::video::congestion::TRANSPORT_FEEDBACK_MESSAGE;
@@ -57,6 +58,9 @@ pub struct LaunchExtensions {
 	/// encoder keeps the newest one it acknowledged, to recover from a loss longer than its
 	/// reference window without a key frame.
 	pub ltr_ack: bool,
+	/// A foldable tells which of its screens it plays on (`rlScreenChange=1`, control message
+	/// 0x555E).
+	pub screen_change: bool,
 	/// Input that the client repeats until the host confirms it (`rlInputRepeat=1`, control
 	/// message 0x5554), over direct datagrams beside ENet.
 	pub input_repeat: bool,
@@ -132,6 +136,8 @@ impl LaunchExtensions {
 				.and_then(|value| FecChoice::parse(&value))
 				.unwrap_or_default(),
 			ltr_ack: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
+			screen_change: params.remove("rlScreenChange").is_some_and(|value| value == "1")
+				&& params.remove("rlOtherScreen").is_some(),
 			input_repeat: params.remove("rlInputRepeat").is_some_and(|value| value.trim() == "1"),
 			hdr_calibration: HdrCalibration::from_params(params),
 			controllers: params
@@ -324,6 +330,9 @@ pub fn control_ids(launch: &LaunchExtensions, offers: &HostOffers) -> Vec<u16> {
 	if launch.launch_curtain {
 		ids.push(LAUNCH_CURTAIN_MESSAGE);
 	}
+	if launch.screen_change {
+		ids.push(SCREEN_CHANGE_MESSAGE);
+	}
 	if launch.input_repeat {
 		ids.push(INPUT_REPEAT_MESSAGE);
 	}
@@ -409,6 +418,7 @@ pub fn serverinfo_fields() -> String {
 		 <PipelineRatesVersion>1</PipelineRatesVersion>\
 		 <FecControlVersion>1</FecControlVersion>\
 		 <LtrAckVersion>1</LtrAckVersion>\
+		 <ScreenChangeVersion>{}</ScreenChangeVersion>\
 		 <InputRepeatVersion>{INPUT_REPEAT_VERSION}</InputRepeatVersion>\
 		 <HdrCalibrationVersion>1</HdrCalibrationVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
@@ -420,6 +430,7 @@ pub fn serverinfo_fields() -> String {
 		 <ControllerPreparation>1</ControllerPreparation>",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_PCM_VERSION,
+		screen_change::VERSION,
 		cipher::OFFERED,
 		crate::pake::PAKE_VERSION,
 		crate::session::stream::video::keep_awake::VERSION,

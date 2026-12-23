@@ -17,6 +17,7 @@ use super::text_field::{self, TEXT_FIELD_MESSAGE, TextFieldNotices};
 use crate::clients::Permissions;
 use crate::session::compositor::frame::HdrMetadata;
 use crate::session::compositor::input::CompositorInput;
+use crate::session::stream::control::screen_change::{self, SCREEN_CHANGE_MESSAGE};
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
@@ -415,6 +416,15 @@ impl Extensions {
 			LINK_NOTICE_MESSAGE => self.link_notice_request(body),
 			TEXT_FIELD_MESSAGE => self.text_field_request(body),
 			DISPLAY_CAPS_MESSAGE => self.display_caps(body),
+			SCREEN_CHANGE_MESSAGE => {
+				if let Some(answer) = screen_change::answer(body, Some(self.compositor.size())) {
+					tracing::debug!("The client changed its screen: {body:?} -> {answer:?}");
+					let _ = self.feedback_tx.try_send(FeedbackCommand::Extension {
+						kind: SCREEN_CHANGE_MESSAGE,
+						body: answer.to_vec(),
+					});
+				}
+			},
 			CURSOR_REQUEST_MESSAGE => match self.cursor.requested(body) {
 				Some(separate) => {
 					tracing::debug!("Client asks for the cursor apart from the video: {separate}.");

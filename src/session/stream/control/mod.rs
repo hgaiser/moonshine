@@ -43,6 +43,7 @@ pub(crate) mod launch_curtain;
 pub(crate) mod phase_lock;
 pub(crate) mod repeat_input;
 mod roaming;
+pub(crate) mod screen_change;
 pub(crate) mod text_field;
 
 /// When a client was last heard from. The session stops after `stream_timeout` without a client:
@@ -639,6 +640,17 @@ fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) -> GuestEvent {
 			kind: repeat_input::INPUT_REPEAT_MESSAGE,
 			body,
 		} => return GuestEvent::Input(guest.repeat_input.message(body)),
+		ControlMessage::Extension {
+			kind: screen_change::SCREEN_CHANGE_MESSAGE,
+			body,
+		} => {
+			if let Some(answer) = screen_change::answer(body, None) {
+				let _ = guest.feedback_tx.try_send(FeedbackCommand::Extension {
+					kind: screen_change::SCREEN_CHANGE_MESSAGE,
+					body: answer.to_vec(),
+				});
+			}
+		},
 		ControlMessage::Extension {
 			kind: PIPELINE_RATES_MESSAGE,
 			body,
