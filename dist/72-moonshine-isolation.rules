@@ -15,8 +15,8 @@ ACTION=="remove", GOTO="moonshine_isolation_end"
 # `phys` of their HID device: the HID drivers leave `phys` empty on the input devices they make,
 # and some kernels' Switch Pro Controller driver names them itself. Older udev (255 and 259, on
 # Ubuntu) does not import the parent's HID_PHYS with IMPORT{parent}, so match its uevent file.
-SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{name}=="Moonshine * (sandbox)*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
-SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{name}=="Moonshine * (sandbox)*", TAG-="uaccess", GROUP="moonshine", MODE="0660", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 
 # Devices that an application in the sandbox creates through Moonshine's uinput proxy, such as
 # Steam Input's virtual controllers, keyboard and mouse. The proxy sets their phys. libinput (the
