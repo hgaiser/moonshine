@@ -8,14 +8,15 @@
 //! - in the output reports that Bluetooth pads take ([`super::virtual_pad`]), as GE-Proton does
 //!   for a pad without a sound card.
 //!
-//! The client gets blocks of 5 ms: message [`HAPTICS_MESSAGE`] for the actuators,
-//! [`SPEAKER_MESSAGE`] for the speaker, each with a 12-byte header and 16-bit stereo samples at
-//! 48 kHz. Its microphone comes in the same form ([`MICROPHONE_MESSAGE`]). A silent stream sends
-//! nothing, so that the pad goes back to its ordinary rumble.
+//! The client gets message [`HAPTICS_MESSAGE`] for the actuators, in blocks of 1 ms so that an
+//! effect does not wait for its block to fill, and [`SPEAKER_MESSAGE`] for the speaker, each with a
+//! 12-byte header and 16-bit stereo samples at 48 kHz. Its microphone comes in the same form
+//! ([`MICROPHONE_MESSAGE`]), in blocks of 5 ms. A silent stream sends nothing, so that the pad goes
+//! back to its ordinary rumble.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -37,13 +38,39 @@ pub(crate) const AUDIO_CONTROL_MESSAGE: u16 = 0x5535;
 const PLAYS: u8 = 1;
 const RECORDS: u8 = 2;
 
-/// Stereo frames in a block.
+/// Stereo frames in a block of the microphone.
 pub(crate) const BLOCK: usize = 240;
+
+/// Stereo frames in a block for the actuators: 1 ms.
+pub(crate) const HAPTICS_BLOCK: usize = 48;
+
+/// Stereo frames in a block for the speaker: 2.5 ms. ENet does not split these messages, and
+/// Moonlight's packets have at most 900 bytes: 5 ms do not fit.
+const SPEAKER_BLOCK: usize = 120;
 
 const HEADER_BYTES: usize = 12;
 
-/// The blocks of silence that end a stream, before it stops sending.
-const SILENT_BLOCKS: u32 = 4;
+/// The frames of silence that end a stream, before it stops sending: 20 ms.
+const SILENT_FRAMES: usize = 960;
+
+/// How long after its last sound a pad's stream counts as open.
+const PLAYING_HOLDS: Duration = Duration::from_millis(200);
+
+/// When a game last played on a pad that its client plays, silence too: milliseconds from
+/// [`START`], and 0 for never.
+static PLAYED_AT: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+	START.elapsed().as_millis() as u64 + 1
+}
+
+/// Whether a game has the sound of a client's pad open. The control stream then sends more often, so
+/// that also the first block after silence goes out at once.
+pub(crate) fn is_playing() -> bool {
+	let at = PLAYED_AT.load(Ordering::Relaxed);
+	at != 0 && now_ms().saturating_sub(at) < PLAYING_HOLDS.as_millis() as u64
+}
 
 /// How long the client's report of its pad holds. It sends one each second.
 const STATUS_HOLDS: Duration = Duration::from_secs(4);
@@ -70,29 +97,30 @@ pub(crate) enum Stream {
 struct Blocks {
 	sequence: u32,
 	pending: Vec<Frame>,
-	silent: u32,
+	/// Frames of silence since the last sound.
+	silent: usize,
 }
 
 impl Blocks {
-	/// Adds frames, and gives the bodies of the messages that are full.
-	fn push(&mut self, pad: u16, frames: &[Frame]) -> Vec<Vec<u8>> {
+	/// Adds frames, and gives the bodies of the messages that are full, of `size` frames each.
+	fn push(&mut self, pad: u16, size: usize, frames: &[Frame]) -> Vec<Vec<u8>> {
 		self.pending.extend_from_slice(frames);
 		let mut bodies = Vec::new();
-		let whole = self.pending.len() / BLOCK * BLOCK;
-		for block in self.pending[..whole].as_chunks::<BLOCK>().0 {
+		let whole = self.pending.len() / size * size;
+		for block in self.pending[..whole].chunks_exact(size) {
 			self.silent = match block.iter().all(|frame| *frame == [0, 0]) {
-				true => self.silent.saturating_add(1),
+				true => self.silent.saturating_add(size),
 				false => 0,
 			};
-			if self.silent > SILENT_BLOCKS {
+			if self.silent > SILENT_FRAMES {
 				continue;
 			}
-			let mut body = Vec::with_capacity(HEADER_BYTES + BLOCK * 4);
+			let mut body = Vec::with_capacity(HEADER_BYTES + size * 4);
 			// Version 1, and format 1: 48 kHz, 16-bit, stereo.
 			body.extend([1, 1]);
 			body.extend(pad.to_le_bytes());
 			body.extend(self.sequence.to_le_bytes());
-			body.extend((BLOCK as u16).to_le_bytes());
+			body.extend((size as u16).to_le_bytes());
 			body.extend([0, 0]);
 			body.extend(block.as_flattened().iter().flat_map(|sample| sample.to_le_bytes()));
 			self.sequence = self.sequence.wrapping_add(1);
@@ -143,14 +171,15 @@ impl PadSound {
 
 	/// The game plays `frames` on `stream`.
 	pub fn play(&self, stream: Stream, frames: &[Frame]) {
-		let (kind, wanted) = match stream {
-			Stream::Haptics => (HAPTICS_MESSAGE, self.haptics.load(Ordering::Relaxed)),
-			Stream::Speaker => (SPEAKER_MESSAGE, self.has_open(PLAYS)),
+		let (kind, size, wanted) = match stream {
+			Stream::Haptics => (HAPTICS_MESSAGE, HAPTICS_BLOCK, self.haptics.load(Ordering::Relaxed)),
+			Stream::Speaker => (SPEAKER_MESSAGE, SPEAKER_BLOCK, self.has_open(PLAYS)),
 		};
 		if !wanted {
 			return;
 		}
-		for body in lock(&self.streams[stream as usize]).push(self.pad, frames) {
+		PLAYED_AT.store(now_ms(), Ordering::Relaxed);
+		for body in lock(&self.streams[stream as usize]).push(self.pad, size, frames) {
 			// Late sound is worth nothing: it is dropped when the messages wait.
 			let _ = self.feedback.try_send(FeedbackCommand::Extension { kind, body });
 		}
@@ -266,15 +295,17 @@ mod tests {
 		sound.play(Stream::Haptics, &[[258, -1]; 240]);
 		assert!(next(&mut receiver).is_none());
 		sound.set_haptics(true);
-		sound.play(Stream::Haptics, &[[258, -1]; 300]);
+		sound.play(Stream::Haptics, &[[258, -1]; 60]);
 		let (kind, body) = next(&mut receiver).unwrap();
-		assert_eq!((kind, body.len()), (0x5601, 972));
-		assert_eq!(body[..16], [1, 1, 3, 0, 0, 0, 0, 0, 240, 0, 0, 0, 2, 1, 0xff, 0xff]);
+		assert_eq!((kind, body.len()), (0x5601, 204));
+		assert_eq!(body[..16], [1, 1, 3, 0, 0, 0, 0, 0, 48, 0, 0, 0, 2, 1, 0xff, 0xff]);
 		assert!(next(&mut receiver).is_none());
-		sound.play(Stream::Haptics, &[[0, 0]; 180]);
+		sound.play(Stream::Haptics, &[[0, 0]; 36]);
 		assert_eq!(next(&mut receiver).unwrap().1[4], 1);
-		sound.play(Stream::Haptics, &[[0, 0]; 240 * 10]);
-		assert_eq!(std::iter::from_fn(|| next(&mut receiver)).count(), 4);
+		// 20 ms of silence end the stream.
+		sound.play(Stream::Haptics, &[[0, 0]; 48 * 50]);
+		assert_eq!(std::iter::from_fn(|| next(&mut receiver)).count(), 20);
+		assert!(is_playing());
 	}
 
 	#[test]
@@ -287,7 +318,10 @@ mod tests {
 		sound.set_status(3);
 		assert_eq!(next(&mut receiver), Some((0x5535, vec![1, 3, 1, 0, 3, 0, 0, 0])));
 		sound.play(Stream::Speaker, &[[1, 1]; 240]);
-		assert_eq!(next(&mut receiver).unwrap().0, 0x5533);
+		for _ in 0..2 {
+			let (kind, body) = next(&mut receiver).unwrap();
+			assert_eq!((kind, body.len()), (0x5533, 492));
+		}
 		sound.control([0x20, 0, 0, 100, 0, 0, 0, 0]);
 		assert_eq!(
 			next(&mut receiver),

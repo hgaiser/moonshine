@@ -49,6 +49,8 @@ pub(crate) struct Client {
 	pub repeat_input: RepeatInput,
 	/// What it asks of its own stream.
 	pub stream: StreamRequests,
+	/// The peer that ENet is set up for a pad's sound with.
+	sound_peer: Option<PeerId>,
 }
 
 impl Client {
@@ -77,6 +79,7 @@ impl Client {
 			feedback_rx,
 			input,
 			repeat_input: RepeatInput::default(),
+			sound_peer: None,
 			stream,
 		}
 	}
@@ -100,6 +103,7 @@ impl Client {
 			feedback_rx,
 			input: link.input.clone(),
 			repeat_input: RepeatInput::default(),
+			sound_peer: None,
 		}
 	}
 
@@ -184,20 +188,26 @@ impl Client {
 		self.sequence_number += 1;
 	}
 
-	/// Send the messages that wait. Without a connection they are dropped. True when sound for a
-	/// pad was among them.
-	pub(crate) fn send_feedback(&mut self, host: &mut Host) -> bool {
+	/// Send the messages that wait. Without a connection they are dropped.
+	pub(crate) fn send_feedback(&mut self, host: &mut Host) {
 		self.stream.poll_http();
 		if self.peer.is_some() {
 			self.stream.poll(Instant::now());
+		} else {
+			self.sound_peer = None;
 		}
-		let mut sound = false;
 		while let Ok(command) = self.feedback_rx.try_recv() {
-			sound |= command.is_sound();
+			if command.is_sound() && self.sound_peer != self.peer {
+				self.sound_peer = self.peer;
+				if let Some(peer) = self.peer.and_then(|id| host.peer_mut(id)) {
+					// ENet drops these messages when the round trip varies, and more of them each time:
+					// do not let it drop more.
+					peer.configure_throttle(5000, 2, 0);
+				}
+			}
 			tracing::trace!("Control feedback for {}: {command:?}", self.name);
 			self.send(host, &command.as_packet(), command.mode());
 		}
-		sound
 	}
 
 	/// When a confirmation of repeated input is due.
