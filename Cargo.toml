@@ -89,7 +89,7 @@ steamlocate = "2.1.0"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "tracing"] }
-tokio-enet = "0.2.0"
+tokio-enet = "0.2.1"
 tokio-rustls = "0.26.4"
 toml = "1.1.2"
 toml_edit = { version = "0.25.13", optional = true }
