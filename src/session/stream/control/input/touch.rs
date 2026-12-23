@@ -76,9 +76,36 @@ pub(crate) struct Pen {
 	pub pressure_or_distance: f32,
 	pub rotation: u16,
 	pub tilt: u8,
+	/// The pen's rotation about its own axis, in degrees clockwise (`0..360`), from a
+	/// 0x5500000B packet that reports it.
+	pub barrel_roll: Option<u16>,
 }
 
+/// The input packet of a pen with its barrel roll: the pen's payload, then the roll (u16, degrees
+/// clockwise, or [`BARREL_ROLL_UNKNOWN`]) and a reserved u16 (`PenBarrelRollVersion` 1).
+pub(crate) const PEN_BARREL_ROLL_MAGIC: u32 = 0x5500_000B;
+/// A barrel roll the pen does not report.
+const BARREL_ROLL_UNKNOWN: u16 = 0xFFFF;
+
 impl Pen {
+	/// A pen packet with its barrel roll after the pen's payload.
+	pub fn with_barrel_roll(buffer: &[u8]) -> Result<Self, ()> {
+		let pen = Self::from_bytes(buffer)?;
+		let Some(roll) = buffer.get(POINTER_PAYLOAD_SIZE..POINTER_PAYLOAD_SIZE + 2) else {
+			tracing::warn!("Expected a barrel roll after the pen, got {} bytes.", buffer.len());
+			return Err(());
+		};
+		let roll = u16::from_le_bytes([roll[0], roll[1]]);
+		if roll >= 360 && roll != BARREL_ROLL_UNKNOWN {
+			tracing::warn!(roll, "Ignoring a pen with an invalid barrel roll");
+			return Err(());
+		}
+		Ok(Self {
+			barrel_roll: (roll < 360).then_some(roll),
+			..pen
+		})
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
 		if buffer.len() < POINTER_PAYLOAD_SIZE {
 			tracing::warn!(
@@ -115,6 +142,7 @@ impl Pen {
 			pressure_or_distance,
 			rotation: u16::from_le_bytes(buffer[16..18].try_into().unwrap()),
 			tilt: buffer[18],
+			barrel_roll: None,
 		})
 	}
 }
@@ -159,6 +187,18 @@ mod tests {
 		assert_eq!(pen.pressure_or_distance, 0.6);
 		assert_eq!(pen.rotation, 270);
 		assert_eq!(pen.tilt, 35);
+		assert_eq!(pen.barrel_roll, None);
+
+		let mut rolled = [0_u8; 32];
+		rolled[..28].copy_from_slice(&payload);
+		rolled[28..30].copy_from_slice(&359_u16.to_le_bytes());
+		let pen = Pen::with_barrel_roll(&rolled).unwrap();
+		assert_eq!((pen.x, pen.tilt, pen.barrel_roll), (0.25, 35, Some(359)));
+		rolled[28..30].copy_from_slice(&0xFFFF_u16.to_le_bytes());
+		assert_eq!(Pen::with_barrel_roll(&rolled).unwrap().barrel_roll, None);
+		rolled[28..30].copy_from_slice(&360_u16.to_le_bytes());
+		assert!(Pen::with_barrel_roll(&rolled).is_err());
+		assert!(Pen::with_barrel_roll(&rolled[..29]).is_err());
 	}
 
 	#[test]

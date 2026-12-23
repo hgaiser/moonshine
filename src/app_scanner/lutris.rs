@@ -1,9 +1,13 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+	collections::{HashMap, HashSet},
+	path::PathBuf,
+};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
+use crate::app_scanner::store::{Played, StoreGame};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +70,33 @@ pub(crate) fn source_fingerprint(config: &LutrisApplicationScannerConfig) -> Sou
 	fingerprint(&[db_path], usize::MAX, |_| true)
 }
 
+/// What the database says about the store and the play time of its games, by slug. Empty for a
+/// database without these columns, which an old Lutris made.
+fn store_games(conn: &Connection) -> HashMap<String, StoreGame> {
+	let query = "SELECT slug, service, service_id, lastplayed, playtime FROM games WHERE installed = 1";
+	let read = |row: &rusqlite::Row<'_>| {
+		let slug: String = row.get(0)?;
+		let service: Option<String> = row.get(1)?;
+		let service_id: Option<String> = row.get(2)?;
+		let last: Option<i64> = row.get(3)?;
+		let hours: Option<f64> = row.get(4)?;
+		let mut game = match (service.as_deref(), service_id) {
+			(Some("steam"), Some(id)) => StoreGame::new("steam", id),
+			(Some("gog"), Some(id)) => StoreGame::new("gog", id),
+			_ => StoreGame::new("lutris", slug.as_str()),
+		};
+		game.played = Played {
+			last: Some(last.and_then(|last| u64::try_from(last).ok()).unwrap_or(0)),
+			minutes: Some((hours.unwrap_or(0.0).max(0.0) * 60.0).round() as u64),
+		};
+		Ok((slug, game))
+	};
+	conn.prepare(query)
+		.and_then(|mut stmt| Ok(stmt.query_map([], read)?.filter_map(Result::ok).collect()))
+		.inspect_err(|e| tracing::debug!("No play times in the Lutris database: {e}"))
+		.unwrap_or_default()
+}
+
 pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
 	let db_path = super::resolve_path(&config.pga_db, config.profile.as_deref())?;
 
@@ -97,6 +128,8 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 		tracing::debug!("No installed games found in Lutris database.");
 		return Ok(Vec::new());
 	}
+
+	let mut stores = store_games(&conn);
 
 	let coverart_dir = dirs::data_dir()
 		.unwrap_or_else(|| PathBuf::from("."))
@@ -136,9 +169,14 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 			}
 		}
 
+		let store = stores
+			.remove(&slug)
+			.unwrap_or_else(|| StoreGame::new("lutris", slug.as_str()));
 		let application = ApplicationConfig {
 			profile: config.profile.clone(),
 			host_gamepads: false,
+			stream_limits: Default::default(),
+			store: Some(store),
 			title: name,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
@@ -158,4 +196,41 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 	tracing::debug!("Scanned {} Lutris games ({} skipped).", applications.len(), skipped);
 
 	Ok(applications)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn games_come_with_their_store_and_play_time() {
+		let conn = Connection::open_in_memory().unwrap();
+		conn.execute_batch("CREATE TABLE games (slug TEXT, installed INTEGER)")
+			.unwrap();
+		assert!(store_games(&conn).is_empty());
+		conn.execute_batch(
+			"DROP TABLE games;
+			 CREATE TABLE games (slug TEXT, installed INTEGER, service TEXT, service_id TEXT, lastplayed INTEGER, playtime REAL);
+			 INSERT INTO games VALUES ('a', 1, 'gog', '12', 1700000000, 1.51), ('b', 1, NULL, NULL, NULL, NULL), ('c', 0, 'steam', '3', 1, 1);",
+		)
+		.unwrap();
+		let games = store_games(&conn);
+		assert_eq!(games.len(), 2);
+		assert_eq!((games["a"].source, games["a"].id.as_str()), ("gog", "12"));
+		assert_eq!(
+			games["a"].played,
+			Played {
+				last: Some(1_700_000_000),
+				minutes: Some(91)
+			}
+		);
+		assert_eq!((games["b"].source, games["b"].id.as_str()), ("lutris", "b"));
+		assert_eq!(
+			games["b"].played,
+			Played {
+				last: Some(0),
+				minutes: Some(0)
+			}
+		);
+	}
 }

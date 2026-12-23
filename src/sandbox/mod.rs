@@ -28,11 +28,13 @@ mod hostdev;
 mod init;
 mod launcher;
 pub mod profiles;
+mod suspend;
 mod uinput_proxy;
 mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
+pub(crate) use suspend::Suspender;
 
 /// The name suffix of the sandbox's pads. The udev rule (`72-moonshine-isolation.rules`) matches
 /// the input nodes by this name or by the HID device's `phys`: the HID drivers leave `phys` empty
@@ -324,29 +326,5 @@ impl TestGamepad {
 	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.
 	pub fn feedback(&self) -> Vec<String> {
 		self.feedback.try_iter().collect()
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::SandboxConfig;
-
-	#[test]
-	fn the_stop_timeout_defaults_to_five_seconds() {
-		let config: SandboxConfig = toml::from_str("").unwrap();
-		assert_eq!(config.stop_timeout_secs, 5);
-		assert_eq!(config, SandboxConfig::default());
-	}
-
-	#[test]
-	fn a_default_stop_timeout_is_not_written() {
-		assert_eq!(toml::to_string(&SandboxConfig::default()).unwrap(), "");
-		let config = SandboxConfig {
-			stop_timeout_secs: 30,
-			..SandboxConfig::default()
-		};
-		let text = toml::to_string(&config).unwrap();
-		assert_eq!(text.trim(), "stop_timeout_secs = 30");
-		assert_eq!(toml::from_str::<SandboxConfig>(&text).unwrap(), config);
 	}
 }

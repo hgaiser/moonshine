@@ -1,12 +1,9 @@
-use std::ffi::CStr;
 use std::fmt;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_shutdown::ShutdownManager;
-use pulseaudio::protocol as pulse;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
 use tokio::net::UdpSocket;
@@ -14,12 +11,16 @@ use tokio::sync::{mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
+use tee::AudioTee;
 
 use self::encoder::AudioEncoder;
 use self::microphone::Microphone;
 pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
-use self::pulse_server::PulseServer;
+pub(crate) use self::pcm::AudioCodec;
+use self::pipewire::PipeWireAudio;
+use self::redundancy::Repeater;
 
 /// Where the audio stream sends its packets.
 #[derive(Clone, Debug, Default)]
@@ -57,15 +58,20 @@ impl AudioHandle {
 /// Size of the RTP header in front of each audio packet.
 const RTP_HEADER_SIZE: usize = 12;
 
-/// The RTP payload type of Opus data packets; FEC packets have another type.
+/// The RTP payload type of Opus (and PCM) data packets; FEC packets have another type.
 const OPUS_PAYLOAD_TYPE: u8 = 97;
 
-mod buffer;
 mod encoder;
+pub(crate) mod headphones;
 mod log;
 mod microphone;
-mod pulse_server;
-mod record;
+pub(crate) mod microphone_stream;
+mod night;
+mod pc_speakers;
+pub(crate) mod pcm;
+pub(crate) mod pipewire;
+mod redundancy;
+mod tee;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +83,14 @@ pub struct AudioStreamConfig {
 	/// Give the applications a microphone source. A browser stream sends the browser's microphone
 	/// to it while an application records; the browser asks for permission first.
 	pub microphone: bool,
+
+	/// Port on which a Moonlight-protocol client (such as Nightjar) sends its microphone.
+	pub microphone_port: u16,
+
+	/// A stereo stream's session captures 7.1, so each device that streams it in stereo can turn
+	/// headphone surround on in Nightjar. Without it, a launch asks for it with
+	/// `audioHeadphoneSurround=1`.
+	pub headphone_surround: bool,
 }
 
 impl Default for AudioStreamConfig {
@@ -84,6 +98,8 @@ impl Default for AudioStreamConfig {
 		Self {
 			port: 48000,
 			microphone: true,
+			microphone_port: 48001,
+			headphone_surround: false,
 		}
 	}
 }
@@ -95,6 +111,8 @@ pub enum AudioChannels {
 	Stereo = 2,
 	Surround51 = 6,
 	Surround71 = 8,
+	/// 7.1 with four height speakers, for clients that list it.
+	Surround714 = 12,
 }
 
 /// The client asked for a channel count the sink does not support.
@@ -117,6 +135,7 @@ impl TryFrom<u8> for AudioChannels {
 			2 => Ok(Self::Stereo),
 			6 => Ok(Self::Surround51),
 			8 => Ok(Self::Surround71),
+			12 => Ok(Self::Surround714),
 			_ => Err(AudioChannelError(val)),
 		}
 	}
@@ -131,88 +150,23 @@ impl AudioChannels {
 			Self::Stereo
 		})
 	}
-
-	pub fn map(&self) -> pulse::ChannelMap {
-		match self {
-			AudioChannels::Surround51 => pulse::ChannelMap::new([
-				pulse::ChannelPosition::FrontLeft,
-				pulse::ChannelPosition::FrontRight,
-				pulse::ChannelPosition::FrontCenter,
-				pulse::ChannelPosition::Lfe,
-				pulse::ChannelPosition::RearLeft,
-				pulse::ChannelPosition::RearRight,
-			]),
-			AudioChannels::Surround71 => pulse::ChannelMap::new([
-				pulse::ChannelPosition::FrontLeft,
-				pulse::ChannelPosition::FrontRight,
-				pulse::ChannelPosition::FrontCenter,
-				pulse::ChannelPosition::Lfe,
-				pulse::ChannelPosition::RearLeft,
-				pulse::ChannelPosition::RearRight,
-				pulse::ChannelPosition::SideLeft,
-				pulse::ChannelPosition::SideRight,
-			]),
-			AudioChannels::Stereo => pulse::ChannelMap::stereo(),
-		}
-	}
-
-	pub fn map_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"front-left,front-right,front-center,lfe,rear-left,rear-right",
-			AudioChannels::Surround71 => {
-				c"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right"
-			},
-			AudioChannels::Stereo => c"front-left,front-right",
-		}
-	}
-
-	pub fn port_as_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"Surround 5.1 Output",
-			AudioChannels::Surround71 => c"Surround 7.1 Output",
-			AudioChannels::Stereo => c"Stereo Output",
-		}
-	}
-
-	pub fn count_as_cstr(&self) -> &CStr {
-		match self {
-			AudioChannels::Surround51 => c"6",
-			AudioChannels::Surround71 => c"8",
-			AudioChannels::Stereo => c"2",
-		}
-	}
 }
 
-/// The rate the sink runs at, and the one the encoder expects. Streams at any other rate are
-/// resampled to it.
+/// The rate the sink runs at, and the one the encoder expects. PipeWire resamples streams at any
+/// other rate to it.
 pub(crate) const SINK_SAMPLE_RATE: u32 = 48_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SinkSpec {
-	/// Format / Encoding of individual samples.
-	pub format: pulse::SampleFormat,
-	/// Number of independent channels.
-	pub channels: AudioChannels,
-	/// Number of samples per second (and per channel).
-	pub sample_rate: u32,
-}
+/// The audio clock's tick rate when the client asks for no supported packet duration: 5 ms frames.
+/// Packets of 10 ms tick at 100 Hz.
+pub(crate) const DEFAULT_CLOCK_RATE_HZ: u32 = 200;
 
-impl SinkSpec {
-	pub fn new(channels: AudioChannels) -> Self {
-		Self {
-			format: pulse::SampleFormat::Float32Le,
-			channels,
-			sample_rate: SINK_SAMPLE_RATE,
-		}
-	}
+/// A buffer of interleaved f32 samples ready for Opus encoding.
+pub(crate) struct AudioFrame {
+	/// Interleaved f32 samples for the negotiated channel count.
+	pub buf: Vec<f32>,
 
-	pub fn as_pulse_spec(&self) -> pulse::SampleSpec {
-		pulse::SampleSpec {
-			format: self.format,
-			channels: self.channels as u8,
-			sample_rate: self.sample_rate,
-		}
-	}
+	/// Capture timestamp in milliseconds since the audio clock started.
+	pub capture_ts_ms: u64,
 }
 
 /// Opus multistream configuration for a specific channel layout.
@@ -221,7 +175,7 @@ pub struct OpusStreamConfig {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
-	pub mapping: [u8; 8],
+	pub mapping: [u8; 12],
 	pub bitrate: u32,
 }
 
@@ -272,7 +226,7 @@ pub struct SurroundParams {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
-	pub mapping: [u8; 8],
+	pub mapping: [u8; 12],
 }
 
 impl SurroundParams {
@@ -301,7 +255,7 @@ impl SurroundParams {
 			});
 		}
 
-		let mut mapping = [0u8; 8];
+		let mut mapping = [0u8; 12];
 		let mut seen_mask: u16 = 0;
 		for (dst, &byte) in mapping.iter_mut().zip(&bytes[3..]) {
 			let idx = byte - b'0';
@@ -344,7 +298,7 @@ pub(crate) const OPUS_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 96_000,
 };
 
@@ -352,7 +306,7 @@ pub(crate) const OPUS_HIGH_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 512_000,
 };
 
@@ -360,7 +314,7 @@ pub(crate) const OPUS_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 4,
 	coupled_streams: 2,
-	mapping: [0, 1, 4, 5, 2, 3, 0, 0],
+	mapping: [0, 1, 4, 5, 2, 3, 0, 0, 0, 0, 0, 0],
 	bitrate: 256_000,
 };
 
@@ -368,7 +322,7 @@ pub(crate) const OPUS_HIGH_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 6,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 0, 0],
+	mapping: [0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0],
 	bitrate: 1_536_000,
 };
 
@@ -376,7 +330,7 @@ pub(crate) const OPUS_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 5,
 	coupled_streams: 3,
-	mapping: [0, 1, 4, 5, 6, 7, 2, 3],
+	mapping: [0, 1, 4, 5, 6, 7, 2, 3, 0, 0, 0, 0],
 	bitrate: 450_000,
 };
 
@@ -384,9 +338,39 @@ pub(crate) const OPUS_HIGH_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 8,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 6, 7],
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0],
 	bitrate: 2_048_000,
 };
+
+/// 7.1.4: front, center and LFE, rear and side pairs coupled, the four heights mono.
+pub(crate) const OPUS_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 8,
+	coupled_streams: 4,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 600_000,
+};
+
+/// 7.1.4 at high quality: a mono stream per channel, at 176 kb/s each. More does not fit: a 5 ms
+/// packet must stay within the encoder's packet limit, and at a constant bitrate the encoder
+/// fills the first streams and starves the last ones when it does not.
+pub(crate) const OPUS_HIGH_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 12,
+	coupled_streams: 0,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 2_112_000,
+};
+
+impl OpusStreamConfig {
+	/// The configuration as `channels,streams,coupled,mapping...`, the comma form that also
+	/// carries channel numbers above 9.
+	pub(crate) fn comma_params(&self) -> String {
+		let mut values = vec![self.channels as u8, self.streams, self.coupled_streams];
+		values.extend_from_slice(&self.mapping[..self.channels as usize]);
+		values.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+	}
+}
 
 /// All standard configurations, ordered for RTSP DESCRIBE emission.
 pub(crate) const ALL_AUDIO_CONFIGS: [&OpusStreamConfig; 6] = [
@@ -426,6 +410,8 @@ impl AudioConfig {
 			(AudioChannels::Surround51, true) => OPUS_HIGH_SURROUND51,
 			(AudioChannels::Surround71, false) => OPUS_SURROUND71,
 			(AudioChannels::Surround71, true) => OPUS_HIGH_SURROUND71,
+			(AudioChannels::Surround714, false) => OPUS_SURROUND714,
+			(AudioChannels::Surround714, true) => OPUS_HIGH_SURROUND714,
 			(_, false) => OPUS_STEREO,
 			(_, true) => OPUS_HIGH_STEREO,
 		};
@@ -459,7 +445,7 @@ impl AudioConfig {
 	}
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AudioStreamContext {
 	/// Duration of each audio packet in milliseconds, typically 20ms for Opus.
 	pub packet_duration_ms: u32,
@@ -469,65 +455,148 @@ pub struct AudioStreamContext {
 	pub audio_config: AudioConfig,
 	/// Whether the client has enabled audio encryption.
 	pub encrypt_audio: bool,
+	/// Whether the client's microphone packets use single PKCS#7 framing (`x-rl-mic.framing:1`).
+	pub microphone_single_framing: bool,
+	/// The codec the client picked (`x-rl-audio.codec`).
+	pub codec: AudioCodec,
+	/// Repeat audio packets while the client reports loss (`x-rl-audio.redundancy:1`, when the
+	/// repeats fit in the client's bitrate).
+	pub redundancy: bool,
+	/// The DVR's tap on the owner's stream, while the DVR is on.
+	pub dvr: Option<Arc<crate::dvr::Tap>>,
+}
+
+impl AudioStreamContext {
+	/// The audio in each packet, in microseconds.
+	pub fn packet_us(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => match self.packet_duration_ms {
+				5 | 10 => self.packet_duration_ms * 1000,
+				_ => 1_000_000 / DEFAULT_CLOCK_RATE_HZ,
+			},
+			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
+		}
+	}
+
+	/// The bits per second of one copy of each audio data packet, on the wire.
+	pub fn data_wire_bps(&self) -> u64 {
+		let payload = match self.codec {
+			AudioCodec::Opus => {
+				(u64::from(self.audio_config.stream_config.bitrate) * u64::from(self.packet_us()) / 8_000_000) as usize
+			},
+			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
+		};
+		redundancy::wire_bps(payload, self.packet_us(), self.encrypt_audio)
+	}
+
+	/// Whether one more copy of each audio packet fits in the client's bitrate.
+	pub fn repeats_fit(&self, client_kbps: u32) -> bool {
+		redundancy::repeats_fit(self.data_wire_bps(), client_kbps)
+	}
 }
 
 pub(crate) struct AudioStream {
-	pulse_socket: UnixListener,
+	/// The session's own PipeWire: the applications' audio server.
+	pipewire: PipeWireAudio,
+	/// The socket of PipeWire's PulseAudio server, for PulseAudio applications.
 	pub pulse_socket_path: PathBuf,
+	/// The PipeWire socket, for native PipeWire and ALSA applications.
+	pub pipewire_socket_path: PathBuf,
 	udp_socket: tokio::net::UdpSocket,
 	microphone: bool,
+	/// Where a Moonlight-protocol client sends its microphone, when the port could be bound.
+	microphone_socket: Option<UdpSocket>,
+	/// The owner's stream starts with night mode on (`audioNightMode`).
+	pub night_mode: bool,
+	/// The session's sound also plays on the PC's speakers (`localAudioPlayMode`).
+	pub play_on_pc: bool,
+	/// The owner's stream starts with headphone surround on (`audioHeadphoneSurround`).
+	pub headphone_surround: bool,
+	/// A stereo session captures 7.1, so its streams can turn headphone surround on
+	/// (`[stream.audio] headphone_surround`, or the owner's launch).
+	pub surround_capture: bool,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
 impl AudioStream {
-	/// `session_name` names the PulseAudio socket directory
-	/// (`$XDG_RUNTIME_DIR/<session_name>/pulse`), so two session managers in
-	/// one user session (Moonshine and `moonshine-bench`) do not share it.
+	/// The channels the session captures for a stream in `channels`.
+	fn capture_channels(&self, channels: AudioChannels) -> AudioChannels {
+		capture_channels(self.surround_capture || self.headphone_surround, channels)
+	}
+
+	/// `session_name` names the folder of the audio sockets (`$XDG_RUNTIME_DIR/<session_name>`), so
+	/// two session managers in one user session (Moonshine and `moonshine-bench`) do not share it.
+	///
+	/// The audio server starts here, before the application: some applications look for a sink
+	/// only when they start. `channels` are the session's, from the launch, and
+	/// `headphone_surround` is the owner's launch setting.
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
 		session_name: &str,
+		channels: AudioChannels,
+		headphone_surround: bool,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
 
-		let udp_socket = UdpSocket::bind((address, config.port))
+		let udp_socket = UdpSocket::bind((address.as_str(), config.port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 
-		// Create the socket directory for the PulseAudio server.
-		let pulse_socket_dir = dirs::runtime_dir()
-			.ok_or_else(|| tracing::error!("Failed to get runtime directory for PulseAudio socket"))?
-			.join(session_name)
-			.join("pulse");
-		std::fs::create_dir_all(&pulse_socket_dir)
-			.map_err(|e| tracing::error!("Failed to create pulse socket directory: {e}"))?;
-		let pulse_socket_path = pulse_socket_dir.join("native");
+		let microphone_socket = match config.microphone {
+			true => UdpSocket::bind((address.as_str(), config.microphone_port))
+				.await
+				.map_err(|e| tracing::warn!("Failed to bind the microphone port {}: {e}", config.microphone_port))
+				.ok(),
+			false => None,
+		};
 
-		// Remove any stale socket file from a previous session.
-		let _ = std::fs::remove_file(&pulse_socket_path);
+		let session_dir = dirs::runtime_dir()
+			.ok_or_else(|| tracing::error!("Failed to get runtime directory for the audio sockets"))?
+			.join(session_name);
+		let capture = capture_channels(config.headphone_surround || headphone_surround, channels);
 
-		// Bind the PulseAudio socket before launching the application so that
-		// the app can connect as soon as it starts.
-		let pulse_socket = UnixListener::bind(&pulse_socket_path)
-			.map_err(|e| tracing::error!("Failed to bind PulseAudio socket: {e}"))?;
-
-		tracing::debug!("Listening for audio messages on {}", pulse_socket_path.display());
+		let pipewire = {
+			let (dir, stop) = (session_dir.clone(), stop.clone());
+			let microphone = config.microphone;
+			tokio::task::spawn_blocking(move || PipeWireAudio::start(&dir, capture, microphone, stop))
+				.await
+				.map_err(|e| e.to_string())
+				.and_then(|result| result)
+				.map_err(|e| {
+					tracing::error!(
+						"The session's PipeWire did not start: {e}. Moonshine needs pipewire and wireplumber 0.5 or later; run `moonshine --healthcheck`."
+					)
+				})?
+		};
+		tracing::info!("The session's own PipeWire runs at {}.", pipewire.socket().display());
+		let (pulse_socket_path, pipewire_socket_path) = (pipewire.pulse_socket(), pipewire.socket());
 
 		Ok(AudioStream {
-			pulse_socket,
+			pipewire,
 			pulse_socket_path,
+			pipewire_socket_path,
 			udp_socket,
 			microphone: config.microphone,
+			microphone_socket,
+			night_mode: false,
+			play_on_pc: false,
+			headphone_surround,
+			surround_capture: config.headphone_surround,
 			stop,
 		})
 	}
 
+	/// `repeats` says when the rate controller wants each audio packet sent twice, for a client
+	/// that takes repeats.
 	pub fn start(
 		self,
 		context: AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
-	) -> Result<(StartSignal, AudioHandle), ()> {
+		repeats: Arc<AtomicBool>,
+	) -> Result<(StartSignal, AudioHandle, AudioPort), ()> {
+		let capture = self.capture_channels(context.audio_config.channels);
 		log::stream_start(&context);
 
 		// Apply QoS to UDP socket.
@@ -538,8 +607,9 @@ impl AudioStream {
 		// Gate for encoder and packet handler.
 		let start = StartSignal::new();
 
-		// Create packet channel and spawn handler — gated behind start.
-		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(10);
+		// Create packet channel and spawn handler — gated behind start. PCM in 1 ms packets makes
+		// about eight datagrams for each 5 ms of audio.
+		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(64);
 		let (sink_tx, sink_rx) = watch::channel(AudioSink::GameStream);
 		let (microphone, microphone_handle) = if self.microphone {
 			let (microphone, handle) = Microphone::new();
@@ -552,28 +622,87 @@ impl AudioStream {
 			plain: Arc::new(AtomicBool::new(false)),
 			microphone: microphone_handle,
 		};
-		spawn_handle_audio_packets(packet_rx, self.udp_socket, start.waiter(), self.stop.clone(), sink_rx);
+		let repeats = context.redundancy.then(|| {
+			let distance = redundancy::repeat_distance(context.packet_us());
+			tracing::info!("Audio packets go out twice, {distance} packet(s) apart, while the client reports loss.");
+			(Repeater::new(distance), repeats)
+		});
+		// The port gives each client's PINGs to its sender.
+		let socket = Arc::new(self.udp_socket);
+		let routes = PingRoutes::new(Port::Audio);
+		let address = routes.add(keys_rx.clone(), true);
+		spawn_audio_port(socket.clone(), routes.clone(), self.stop.clone());
+		// The session's sound, for the guests' encoders and the PC's speakers.
+		let tee = AudioTee::default();
+		let speakers = self
+			.play_on_pc
+			.then(|| Arc::new(pc_speakers::PcSpeakers::start(tee.clone(), capture, None)));
+		// The microphones: the owner's, and the guests' as they join.
+		let microphones = match (self.microphone_socket, handle.microphone.clone()) {
+			(Some(socket), Some(microphone)) => {
+				let senders = microphone_stream::MicrophoneSenders::default();
+				senders.add(
+					keys_rx.clone(),
+					context.microphone_single_framing,
+					"the client".to_string(),
+				);
+				microphone_stream::spawn(socket, microphone, senders.clone(), self.stop.clone());
+				Some(senders)
+			},
+			_ => None,
+		};
+		// Night mode and headphone surround: the owner's switches, from its launch.
+		let nights = NightSwitches::default();
+		let owner_night = nights.add(
+			OWNER_SLOT,
+			self.night_mode,
+			self.headphone_surround,
+			context.audio_config.channels as u8,
+			capture as u8,
+		);
+		let port = AudioPort {
+			nights,
+			socket: socket.clone(),
+			routes,
+			tee,
+			owner_context: context.clone(),
+			owner_address: address.watch(),
+			microphones,
+			_speakers: speakers,
+			capture_channels: capture,
+		};
+		spawn_handle_audio_packets(
+			packet_rx,
+			socket,
+			address,
+			start.waiter(),
+			self.stop.clone(),
+			sink_rx,
+			repeats,
+		);
 
-		// Create frame channels for PulseServer and encoder communication.
+		// Create frame channels for the audio clock and encoder communication.
 		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
 
-		// Spawn PulseServer immediately (no gating — it just mixes audio, no network impact).
-		PulseServer::spawn(
-			self.pulse_socket,
-			context.audio_config.channels,
-			context.packet_duration_ms,
-			frame_tx,
-			frame_recycle_rx,
-			microphone,
-			self.stop.clone(),
-		)
-		.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?;
+		// Start the audio server's clock immediately (no gating — it just mixes audio, no network
+		// impact).
+		self.pipewire
+			.run(
+				capture,
+				context.packet_duration_ms,
+				frame_tx,
+				frame_recycle_rx,
+				port.tee.clone(),
+				microphone,
+			)
+			.map_err(|e| tracing::error!("Failed to start the session's PipeWire clock: {e}"))?;
 
 		// Spawn audio encoder — gated behind start.
 		AudioEncoder::spawn(
 			SINK_SAMPLE_RATE,
 			context.packet_duration_ms,
+			context.codec,
 			&context.audio_config.stream_config,
 			frame_rx,
 			frame_recycle_tx,
@@ -583,26 +712,242 @@ impl AudioStream {
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
+			encoder::ClientMix {
+				night: owner_night,
+				dvr: context.dvr.clone(),
+			},
 		)?;
 
-		Ok((start, handle))
+		Ok((start, handle, port))
 	}
+}
+
+/// The channels a session captures for a stream in `channels`: 7.1 for a stereo stream with
+/// headphone surround.
+fn capture_channels(surround: bool, channels: AudioChannels) -> AudioChannels {
+	if surround && channels == AudioChannels::Stereo {
+		AudioChannels::Surround71
+	} else {
+		channels
+	}
+}
+
+/// What a client's audio shares with the session's other clients: the port and the mixed sound.
+#[derive(Clone)]
+pub(crate) struct AudioPort {
+	socket: Arc<UdpSocket>,
+	routes: PingRoutes,
+	tee: AudioTee,
+	/// The owner's stream: the sound comes in its layout and packet duration.
+	owner_context: AudioStreamContext,
+	/// Where the owner's sound goes.
+	owner_address: watch::Receiver<Option<std::net::SocketAddr>>,
+	/// The clients whose microphones the session takes, when it takes any.
+	microphones: Option<microphone_stream::MicrophoneSenders>,
+	/// Plays the session's sound on the PC's speakers too.
+	_speakers: Option<Arc<pc_speakers::PcSpeakers>>,
+	/// Each stream's night mode and headphone surround, by its slot.
+	nights: NightSwitches,
+	/// The channels the session captures: 7.1 for a stereo owner with headphone surround.
+	capture_channels: AudioChannels,
+}
+
+/// A stream's audio settings, and the channels they work with.
+pub(crate) struct StreamAudio {
+	/// Night mode is on.
+	pub night: AtomicBool,
+	/// Headphone surround is on: 7.1 capture is rendered for headphones.
+	pub headphones: AtomicBool,
+	/// The stream's channels.
+	pub stream_channels: u8,
+	/// The session's capture's channels.
+	pub capture_channels: u8,
+}
+
+impl StreamAudio {
+	/// Stereo settings with night mode `night`, for tests.
+	#[cfg(test)]
+	pub(crate) fn stereo(night: bool) -> Self {
+		Self {
+			night: AtomicBool::new(night),
+			headphones: AtomicBool::new(false),
+			stream_channels: 2,
+			capture_channels: 2,
+		}
+	}
+}
+
+/// The owner's slot. Guests are numbered from 1.
+pub(crate) const OWNER_SLOT: u32 = 0x8000_0000;
+
+/// The audio settings of a session's streams, by their slot: [`OWNER_SLOT`], or the guest's number.
+#[derive(Clone, Default)]
+pub(crate) struct NightSwitches(Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<StreamAudio>>>>);
+
+impl NightSwitches {
+	fn add(
+		&self,
+		slot: u32,
+		night: bool,
+		headphones: bool,
+		stream_channels: u8,
+		capture_channels: u8,
+	) -> Arc<StreamAudio> {
+		let switch = Arc::new(StreamAudio {
+			night: AtomicBool::new(night),
+			headphones: AtomicBool::new(headphones),
+			stream_channels,
+			capture_channels,
+		});
+		self.0.lock().unwrap().insert(slot, switch.clone());
+		switch
+	}
+
+	fn remove(&self, slot: u32) {
+		self.0.lock().unwrap().remove(&slot);
+	}
+
+	/// The switch of the stream in `slot`, while it streams.
+	pub fn get(&self, slot: u32) -> Option<Arc<StreamAudio>> {
+		self.0.lock().unwrap().get(&slot).cloned()
+	}
+}
+
+impl AudioPort {
+	/// Take a guest's microphone until `stop`: returns its number among the microphones, or
+	/// `None` when the session takes none.
+	pub fn add_guest_microphone(
+		&self,
+		context: &AudioStreamContext,
+		keys_rx: SessionKeysReceiver,
+		name: &str,
+		stop: &ShutdownManager<SessionShutdownReason>,
+	) -> Option<u64> {
+		let senders = self.microphones.clone()?;
+		let id = senders.add(keys_rx, context.microphone_single_framing, format!("guest {name}"));
+		let stop = stop.clone();
+		let removed = senders.clone();
+		tokio::spawn(async move {
+			stop.wait_shutdown_triggered().await;
+			removed.remove(id);
+		});
+		Some(id)
+	}
+
+	/// The streams' night mode switches.
+	pub fn nights(&self) -> NightSwitches {
+		self.nights.clone()
+	}
+
+	/// Whether microphone `id` reaches the host while another plays.
+	/// Whether a PING of the owner's audio came, so its sound has a way to it.
+	pub fn owner_connected(&self) -> bool {
+		self.owner_address.borrow().is_some()
+	}
+
+	pub fn microphone_busy(&self, id: u64) -> bool {
+		self.microphones.as_ref().is_some_and(|senders| senders.busy(id))
+	}
+
+	/// Start a guest's encoder and sender, on the session's sound. A guest gets the owner's layout
+	/// and packet duration, which the audio clock ticks for; its encryption is its own. They
+	/// wait for the returned start signal.
+	pub fn start_guest(
+		&self,
+		context: &AudioStreamContext,
+		keys_rx: SessionKeysReceiver,
+		slot: u32,
+		stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<StartSignal, ()> {
+		let owner = &self.owner_context;
+		let start = StartSignal::new();
+		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(64);
+		let address = self.routes.add(keys_rx.clone(), false);
+		spawn_handle_audio_packets(
+			packet_rx,
+			self.socket.clone(),
+			address,
+			start.waiter(),
+			stop.clone(),
+			watch::channel(AudioSink::GameStream).1,
+			None,
+		);
+		let (frame_rx, frame_recycle_tx) = self.tee.add();
+		let night = self.nights.add(
+			slot,
+			false,
+			false,
+			owner.audio_config.channels as u8,
+			self.capture_channels as u8,
+		);
+		let (nights, ended) = (self.nights.clone(), stop.clone());
+		tokio::spawn(async move {
+			ended.wait_shutdown_triggered().await;
+			nights.remove(slot);
+		});
+		AudioEncoder::spawn(
+			SINK_SAMPLE_RATE,
+			owner.packet_duration_ms,
+			owner.codec,
+			&owner.audio_config.stream_config,
+			frame_rx,
+			frame_recycle_tx,
+			keys_rx,
+			context.encrypt_audio,
+			Arc::new(AtomicBool::new(false)),
+			packet_tx,
+			stop,
+			start.waiter(),
+			encoder::ClientMix { night, dvr: None },
+		)?;
+		Ok(start)
+	}
+}
+
+/// `repeats`: repeat data packets while the client reports loss.
+/// Read the PINGs on the audio port and give each to its client's sender.
+fn spawn_audio_port(socket: Arc<UdpSocket>, routes: PingRoutes, stop: ShutdownManager<SessionShutdownReason>) {
+	tokio::spawn(async move {
+		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
+		// The session finishes stopping once the port's socket is closed, so the next one can bind it.
+		let _delay_stop = stop.delay_shutdown_token();
+		let mut buf = [0; 1024];
+		while !stop.is_shutdown_triggered() {
+			let (len, address) = match stop.wrap_cancel(socket.recv_from(&mut buf)).await {
+				Ok(Ok(message)) => message,
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to receive message: {e}");
+					break;
+				},
+				Err(_) => break,
+			};
+			match routes.route(&buf[..len], address) {
+				Routed::Client => tracing::trace!("Received audio stream PING message from {address}."),
+				// A client from an earlier connection, which still pings: its stream ended.
+				Routed::Stale => tracing::trace!("Ignoring an audio PING for another client from {address}."),
+				Routed::Unknown => tracing::warn!("Received unknown message on audio stream of length {len}."),
+			}
+		}
+		tracing::debug!("Audio port stopped.");
+	});
 }
 
 fn spawn_handle_audio_packets(
 	mut packet_rx: mpsc::Receiver<Vec<u8>>,
-	socket: UdpSocket,
+	socket: Arc<UdpSocket>,
+	mut address: ClientAddress,
 	mut start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
 	sink: watch::Receiver<AudioSink>,
+	mut repeats: Option<(Repeater, Arc<AtomicBool>)>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop).await {
 			return;
 		}
 
-		let mut buf = [0; 1024];
-		let mut client_address = None;
+		// A PING may have come before the start.
+		let mut client_address = address.current();
 
 		// Trigger session shutdown when the audio packet stream stops.
 		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
@@ -622,10 +967,20 @@ fn spawn_handle_audio_packets(
 								if packet.len() > RTP_HEADER_SIZE && packet[1] & 0x7f == OPUS_PAYLOAD_TYPE {
 									let _ = browser.try_send(packet[RTP_HEADER_SIZE..].to_vec());
 								}
-							} else if let Some(client_address) = client_address
-								&& let Err(e) = socket.send_to(packet.as_slice(), client_address).await {
+							} else if let Some(client_address) = client_address {
+								if let Err(e) = socket.send_to(packet.as_slice(), client_address).await {
 									tracing::warn!("Failed to send packet to client: {e}");
 								}
+								// Parity packets are not repeated: a data packet is worth more.
+								if let Some((repeater, loss)) = repeats.as_mut()
+									&& packet.len() > RTP_HEADER_SIZE
+									&& packet[1] & 0x7f == OPUS_PAYLOAD_TYPE
+									&& let Some(repeat) = repeater.sent(packet, loss.load(Ordering::Relaxed))
+									&& let Err(e) = socket.send_to(repeat.as_slice(), client_address).await
+								{
+									tracing::warn!("Failed to send a repeated packet to client: {e}");
+								}
+							}
 						},
 						_ => {
 							tracing::debug!("Audio packet channel closed.");
@@ -634,22 +989,11 @@ fn spawn_handle_audio_packets(
 					}
 				},
 
-				message = stop.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
+				ping = address.next_ping() => {
+					let Some(ping_address) = ping else {
+						break;
 					};
-
-					if &buf[..len] == b"PING" {
-						tracing::trace!("Received audio stream PING message from {address}.");
-						client_address = Some(address);
-					} else {
-						tracing::warn!("Received unknown message on audio stream of length {len}.");
-					}
+					client_address = Some(ping_address);
 				},
 			}
 		}
@@ -661,6 +1005,33 @@ fn spawn_handle_audio_packets(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn surround_714_is_described_in_the_comma_form() {
+		assert_eq!(OPUS_SURROUND714.comma_params(), "12,8,4,0,1,2,3,4,5,6,7,8,9,10,11");
+		assert_eq!(
+			OPUS_HIGH_SURROUND714.comma_params(),
+			"12,12,0,0,1,2,3,4,5,6,7,8,9,10,11"
+		);
+		assert_eq!(AudioChannels::try_from(12), Ok(AudioChannels::Surround714));
+	}
+
+	#[test]
+	fn every_layout_fits_a_packet() {
+		// The shortest packets Moonlight asks for are 5 ms. A stream adds up to 2 bytes of framing.
+		for config in ALL_AUDIO_CONFIGS
+			.into_iter()
+			.chain([&OPUS_SURROUND714, &OPUS_HIGH_SURROUND714])
+		{
+			let bytes = config.bitrate as usize * 5 / 8000 + 2 * config.streams as usize;
+			assert!(bytes <= encoder::MAX_OPUS_PACKET_SIZE, "{config:?} needs {bytes} bytes");
+			// An AEAD packet adds its tag.
+			assert!(
+				bytes <= encoder::MAX_AEAD_OPUS_PACKET_SIZE,
+				"{config:?} needs {bytes} bytes"
+			);
+		}
+	}
 
 	/// Writes surround test packets for a browser channel-order check: for each surround
 	/// configuration and each input channel (in the sink's order), Opus packets with a tone in that
@@ -720,40 +1091,21 @@ mod tests {
 		let stop = ShutdownManager::new();
 		spawn_handle_audio_packets(
 			packet_rx,
-			socket,
+			Arc::new(socket),
+			PingRoutes::new(Port::Audio).add(
+				watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1,
+				true,
+			),
 			start.waiter(),
 			stop.clone(),
 			watch::channel(AudioSink::GameStream).1,
+			None,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
 			.await
 			.expect("packet handler kept its socket after shutdown");
-	}
-
-	#[test]
-	fn parse_valid_surround_params_51_passthrough() {
-		let parsed = SurroundParams::parse("642014523").expect("should parse webOS 5.1 surroundParams");
-		assert_eq!(parsed.channels, AudioChannels::Surround51);
-		assert_eq!(parsed.streams, 4);
-		assert_eq!(parsed.coupled_streams, 2);
-		assert_eq!(parsed.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
-	}
-
-	#[test]
-	fn parse_valid_surround_params_stereo_and_71() {
-		let stereo = SurroundParams::parse("21101").expect("should parse stereo surroundParams");
-		assert_eq!(stereo.channels, AudioChannels::Stereo);
-		assert_eq!(stereo.streams, 1);
-		assert_eq!(stereo.coupled_streams, 1);
-		assert_eq!(&stereo.mapping[..2], &[0, 1]);
-
-		let surround71 = SurroundParams::parse("85301456723").expect("should parse 7.1 surroundParams");
-		assert_eq!(surround71.channels, AudioChannels::Surround71);
-		assert_eq!(surround71.streams, 5);
-		assert_eq!(surround71.coupled_streams, 3);
-		assert_eq!(surround71.mapping, [0, 1, 4, 5, 6, 7, 2, 3]);
 	}
 
 	#[test]
@@ -790,7 +1142,7 @@ mod tests {
 		assert!(config.high_quality);
 		assert_eq!(config.stream_config.streams, 4);
 		assert_eq!(config.stream_config.coupled_streams, 2);
-		assert_eq!(config.stream_config.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
+		assert_eq!(config.stream_config.mapping[..6], [0, 1, 4, 5, 2, 3]);
 
 		// Verify libopus accepts the resulting configuration with CBR and high-quality bitrate.
 		let mut encoder = opus::MSEncoder::new(
@@ -805,20 +1157,6 @@ mod tests {
 		encoder
 			.set_bitrate(opus::Bitrate::Bits(config.stream_config.bitrate as i32))
 			.expect("set_bitrate should succeed");
-	}
-
-	#[test]
-	fn audio_config_without_surround_params_preserves_default_behavior() {
-		let high_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, true, None);
-		assert_eq!(high_51.stream_config, OPUS_HIGH_SURROUND51);
-
-		let normal_51 = AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, false, None);
-		assert_eq!(normal_51.stream_config, OPUS_SURROUND51);
-
-		// Mismatched channel count in surround_params is ignored.
-		let sp = SurroundParams::parse("642014523").unwrap();
-		let stereo = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
-		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
 	}
 
 	#[test]

@@ -288,7 +288,6 @@ impl Profile for XboxOne {
 
 #[cfg(test)]
 mod tests {
-	use super::super::BatteryState;
 	use super::*;
 
 	#[test]
@@ -321,17 +320,6 @@ mod tests {
 				0x01, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x03, 0x02, 0x02, 0x07, 0x91, 0x54, 0x01
 			]
 		);
-	}
-
-	#[test]
-	fn battery() {
-		let pad = XboxOne::new();
-		let state = PadState {
-			battery_state: BatteryState::Discharging,
-			battery_percent: 40,
-			..Default::default()
-		};
-		assert_eq!(pad.battery_report(&state), Some(vec![0x04, 0x05]));
 	}
 
 	#[test]

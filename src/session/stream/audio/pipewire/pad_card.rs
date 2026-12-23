@@ -1,0 +1,217 @@
+//! The sound card of a virtual DualSense in the session's PipeWire.
+//!
+//! A real one is a USB sound card with four channels: the first two are its speaker or headset,
+//! the other two the actuators. Games and Proton look for it by the name that PipeWire gives it,
+//! so the virtual one has the same. It never becomes the session's default sink or source.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use pipewire as pw;
+use pw::properties::properties;
+use pw::spa;
+
+use super::client::{format_pod, init};
+use crate::session::stream::control::input::pad_sound::{BLOCK, Frame, PadSound, Stream};
+
+/// The name of a DualSense's card in PipeWire's node names, without its number.
+const CARD: &str = "usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-0";
+
+const DESCRIPTION: &str = "DualSense Wireless Controller";
+
+struct Quit;
+
+/// A pad's sound card. It goes when this drops.
+pub(crate) struct PadCard {
+	quit: pw::channel::Sender<Quit>,
+	thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PadCard {
+	/// Makes the card of the session's pad `number` in the PipeWire at `socket`.
+	pub fn new(socket: &Path, number: u8, sound: Arc<PadSound>) -> std::io::Result<Self> {
+		let (quit, quit_rx) = pw::channel::channel();
+		let socket = socket.display().to_string();
+		let thread = std::thread::Builder::new()
+			.name("pad-card".to_string())
+			.spawn(move || {
+				if let Err(e) = run(&socket, number, &sound, quit_rx) {
+					tracing::warn!("The sound card of pad {number} failed: {e}");
+				}
+			})?;
+		Ok(Self {
+			quit,
+			thread: Some(thread),
+		})
+	}
+}
+
+impl Drop for PadCard {
+	fn drop(&mut self) {
+		let _ = self.quit.send(Quit);
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
+fn run(socket: &str, number: u8, sound: &Arc<PadSound>, quit: pw::channel::Receiver<Quit>) -> Result<(), pw::Error> {
+	init();
+	let main_loop = pw::main_loop::MainLoopRc::new(None)?;
+	let context = pw::context::ContextRc::new(&main_loop, None)?;
+	let core = context.connect_rc(Some(properties! {
+		*pw::keys::REMOTE_NAME => socket,
+		*pw::keys::APP_NAME => "Moonshine",
+	}))?;
+	let _quit = quit.attach(main_loop.loop_(), {
+		let main_loop = main_loop.downgrade();
+		move |Quit| {
+			if let Some(main_loop) = main_loop.upgrade() {
+				main_loop.quit();
+			}
+		}
+	});
+	let _core_listener = core
+		.add_listener_local()
+		.error({
+			let main_loop = main_loop.downgrade();
+			move |id, _seq, _res, message| {
+				tracing::debug!("PipeWire error of a pad's sound card: {message}");
+				// The session's PipeWire stopped.
+				if id == pw::core::PW_ID_CORE
+					&& let Some(main_loop) = main_loop.upgrade()
+				{
+					main_loop.quit();
+				}
+			}
+		})
+		.register();
+	let _sink = sink(&core, number, sound)?;
+	let _source = match sound.has_microphone() {
+		true => Some(source(&core, number, sound)?),
+		false => None,
+	};
+	tracing::debug!("Pad {number} has a sound card.");
+	main_loop.run();
+	Ok(())
+}
+
+type StreamWith<T> = (pw::stream::StreamRc, pw::stream::StreamListener<T>);
+
+/// What a game played, taken apart.
+#[derive(Default)]
+struct Played {
+	speaker: Vec<Frame>,
+	haptics: Vec<Frame>,
+}
+
+/// What both nodes say about the device.
+fn device(class: &str, name: String, channels: usize, positions: &str) -> pw::properties::PropertiesBox {
+	properties! {
+		*pw::keys::MEDIA_TYPE => "Audio",
+		*pw::keys::MEDIA_CLASS => class,
+		*pw::keys::NODE_NAME => name,
+		*pw::keys::NODE_DESCRIPTION => DESCRIPTION,
+		*pw::keys::NODE_LATENCY => format!("{BLOCK}/48000"),
+		*pw::keys::AUDIO_CHANNELS => channels.to_string(),
+		"audio.position" => positions,
+		// Below the session's own sink and microphone.
+		"priority.session" => "1",
+		"device.class" => "sound",
+		"device.bus" => "usb",
+		"device.vendor.id" => "0x054c",
+		"device.product.id" => "0x0ce6",
+		"device.product.name" => DESCRIPTION,
+		"alsa.card_name" => DESCRIPTION,
+	}
+}
+
+fn sink(core: &pw::core::CoreRc, number: u8, sound: &Arc<PadSound>) -> Result<StreamWith<Played>, pw::Error> {
+	const CHANNELS: usize = 4;
+	let name = format!("alsa_output.{CARD}{number}.analog-surround-40");
+	let stream = pw::stream::StreamRc::new(
+		core.clone(),
+		DESCRIPTION,
+		device("Audio/Sink", name, CHANNELS, "FL,FR,RL,RR"),
+	)?;
+	let sound = sound.clone();
+	let listener = stream
+		.add_local_listener_with_user_data(Played::default())
+		.process(move |stream, Played { speaker, haptics }| {
+			let Some(mut buffer) = stream.dequeue_buffer() else {
+				return;
+			};
+			let Some(data) = buffer.datas_mut().first_mut() else {
+				return;
+			};
+			let (offset, size) = (data.chunk().offset() as usize, data.chunk().size() as usize);
+			let Some(bytes) = data.data().and_then(|bytes| bytes.get(offset..offset + size)) else {
+				return;
+			};
+			speaker.clear();
+			haptics.clear();
+			for frame in bytes.as_chunks::<4>().0.as_chunks::<CHANNELS>().0 {
+				let [left, right, left_actuator, right_actuator] =
+					frame.map(|sample| (f32::from_le_bytes(sample) * 32768.0).round() as i16);
+				speaker.push([left, right]);
+				haptics.push([left_actuator, right_actuator]);
+			}
+			sound.play(Stream::Speaker, speaker);
+			sound.play(Stream::Haptics, haptics);
+		})
+		.register()?;
+	let format = format_pod(&[
+		spa::sys::SPA_AUDIO_CHANNEL_FL,
+		spa::sys::SPA_AUDIO_CHANNEL_FR,
+		spa::sys::SPA_AUDIO_CHANNEL_RL,
+		spa::sys::SPA_AUDIO_CHANNEL_RR,
+	]);
+	connect(&stream, spa::utils::Direction::Input, &format)?;
+	Ok((stream, listener))
+}
+
+fn source(core: &pw::core::CoreRc, number: u8, sound: &Arc<PadSound>) -> Result<StreamWith<Vec<f32>>, pw::Error> {
+	const CHANNELS: usize = 2;
+	let name = format!("alsa_input.{CARD}{number}.analog-stereo");
+	let stream = pw::stream::StreamRc::new(
+		core.clone(),
+		DESCRIPTION,
+		device("Audio/Source", name, CHANNELS, "FL,FR"),
+	)?;
+	let sound = sound.clone();
+	let listener = stream
+		.add_local_listener_with_user_data(Vec::<f32>::new())
+		.process(move |stream, samples| {
+			let Some(mut buffer) = stream.dequeue_buffer() else {
+				return;
+			};
+			let requested = buffer.requested() as usize;
+			let Some(data) = buffer.datas_mut().first_mut() else {
+				return;
+			};
+			let Some(bytes) = data.data() else { return };
+			let capacity = bytes.len() / (CHANNELS * 4);
+			let frames = match requested {
+				0 => capacity.min(BLOCK),
+				requested => requested.min(capacity),
+			};
+			samples.resize(frames * CHANNELS, 0.0);
+			sound.read_microphone(samples);
+			for (out, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(samples.iter()) {
+				*out = sample.to_le_bytes();
+			}
+			let chunk = data.chunk_mut();
+			*chunk.offset_mut() = 0;
+			*chunk.stride_mut() = (CHANNELS * 4) as i32;
+			*chunk.size_mut() = (frames * CHANNELS * 4) as u32;
+		})
+		.register()?;
+	let format = format_pod(&[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]);
+	connect(&stream, spa::utils::Direction::Output, &format)?;
+	Ok((stream, listener))
+}
+
+fn connect(stream: &pw::stream::StreamRc, direction: spa::utils::Direction, format: &[u8]) -> Result<(), pw::Error> {
+	let mut params = [spa::pod::Pod::from_bytes(format).expect("the format is a pod")];
+	stream.connect(direction, None, pw::stream::StreamFlags::MAP_BUFFERS, &mut params)
+}
