@@ -19,9 +19,9 @@ cargo build --release --workspace
 Set up the environment:
 
 ```sh
-# Install the uinput, uhid and cuse kernel modules
+# Install the uinput, uhid, cuse and vhci-hcd kernel modules
 sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
-sudo modprobe -a uinput uhid cuse
+sudo modprobe -a uinput uhid cuse vhci-hcd
 
 # The moonshine group: it gets the stream's gamepads and /dev/cuse, it may keep
 # the computer awake while streaming, and it may suspend, restart or shut it down

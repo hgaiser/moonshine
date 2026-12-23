@@ -185,6 +185,8 @@ in
       "uhid"
       # Moonshine's uinput proxy for applications in the sandbox.
       "cuse"
+      # The virtual DualSense, a USB device, and USB forwarding.
+      "vhci-hcd"
     ];
 
     # Keep the user's systemd instance and its session D-Bus alive from boot,
