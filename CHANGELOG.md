@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.
 - Support clients with two touchpads, such as a Steam Deck with Moonlight 6.2 or later: a Steam Controller gets them as its left and right trackpads, a PlayStation pad as the halves of its touchpad.
-- Add a Steam Controller (2026 model) virtual pad for pads that the client reports as Steam pads (#300), such as a Steam Deck's own controller with Moonlight 6.2 or later. In Game Mode, Steam on the Deck gives Moonlight only its virtual Xbox pad, so Moonlight must run in desktop mode or with `--env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff`. Steam and SDL see it with its gyro, back buttons and trackpads; it has no kernel driver, so programs that read evdev do not see it.
+- Add a Steam Controller (2026 model) virtual pad for pads that the client reports as Steam pads (#300), such as a Steam Deck's own controller with Moonlight 6.2 or later. In Game Mode, Steam on the Deck gives Moonlight only its virtual Xbox pad, so Moonlight must run in desktop mode or with [two settings](TIPS.md#use-the-gyro-of-a-steam-deck). Steam and SDL see it with its gyro, back buttons and trackpads; it has no kernel driver, so programs that read evdev do not see it.
 
 ### Changed
 

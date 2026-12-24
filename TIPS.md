@@ -12,6 +12,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Run Flatpak Bottles inside Moonshine's compositor](#run-flatpak-bottles-inside-moonshines-compositor)
 - **Controllers and profiles**
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
+  - [Use the gyro of a Steam Deck](#use-the-gyro-of-a-steam-deck)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
@@ -166,6 +167,25 @@ Limits:
 - Without access to `/dev/cuse` (the `moonshine` group and the `cuse` kernel module), applications in the sandbox cannot create input devices, and Steam Input cannot make its virtual controllers. Moonshine logs a warning.
 - Some kernels have no CUSE, such as Unraid's. When there is no `/dev/cuse`, the sandbox gets the real `/dev/uinput`, if Moonshine can write to it, and the virtual controllers that appear while the application runs. They are not marked as the stream's: other sessions and the desktop can get them too. Moonshine logs a warning.
 - The sandbox is not a security boundary. The application still has your files and your session bus.
+
+### Use the gyro of a Steam Deck
+
+#### How to
+
+In Game Mode, Steam gives Moonlight only a virtual Xbox pad, which has no gyro. To give Moonlight the Deck's own controller, use Moonlight 6.2 or later, and run this on the Deck in desktop mode:
+
+```sh
+flatpak override --user \
+  --env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff \
+  --env=SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 \
+  com.moonlight_stream.Moonlight
+```
+
+#### Details
+
+Steam tells the programs it starts to ignore the Deck's own controller. The first variable replaces that list with Steam's virtual Xbox pad only. The second one makes Moonlight ignore the virtual pad: without it, the game sees two controllers.
+
+Steam's controller layout for Moonlight on the Deck then has no effect in the stream. To undo this, run `flatpak override --user --reset com.moonlight_stream.Moonlight`, which also removes your other overrides for Moonlight.
 
 ### Requirements of the sandbox
 
