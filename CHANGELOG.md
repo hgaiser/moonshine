@@ -7,53 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.23.0] - 24-12-2026
+
 ### Added
 
-- Add `hide` to the `[sandbox]` table: files and folders that the applications must not see, such as Moonshine's private key.
-- Add `stop_timeout_secs` to the `[sandbox]` table: how long applications get to exit when a stream stops, before Moonshine kills them (5 seconds by default).
-- The sandbox's gamepads work when Moonshine gets no udev events, such as in a container with its own network: Moonshine now watches `/dev` with inotify instead.
-- Several Moonshine instances on one computer, such as in containers, no longer get each other's gamepads.
-- The desktop no longer uses the stream's gamepads, such as a DualSense's touchpad as a mouse. Install the new `72-moonshine-isolation.rules`.
-- When a client loses several frames in a short time, Moonshine spreads the packets of each frame, so a slow network port or adapter in front of the client can take them (#284). It stops when no more frames are lost. If frames get lost again after that, it stays on.
-- Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
-- Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
-- Forward the Xbox pad's trigger rumble to the client.
-- Support clients with two touchpads, such as a Steam Deck with Moonlight 6.2 or later: a Steam Controller gets them as its left and right trackpads, a PlayStation pad as the halves of its touchpad.
-- Add a Steam Controller (2026 model) virtual pad for pads that the client reports as Steam pads (#300), such as a Steam Deck's own controller with Moonlight 6.2 or later. In Game Mode, Steam on the Deck gives Moonlight only its virtual Xbox pad, so Moonlight must run in desktop mode or with [two settings](TIPS.md#use-the-gyro-of-a-steam-deck). Steam and SDL see it with its gyro, back buttons and trackpads; it has no kernel driver, so programs that read evdev do not see it.
+Support for [Nightjar](https://github.com/RamazanKara/nightjar), now the recommended client (#327):
+
+- Stream PyroWave to Nightjar, for the least delay on a fast network.
+- Add HLG, HDR10+ and Dolby Vision. HDR10+ and Dolby Vision need `dynamic_hdr = true` in `[stream.video]`.
+- Show sharp coloured text on devices without a 4:4:4 decoder, by packing 4:4:4 into a normal stream.
+- Change the bitrate, resolution and frame rate during a stream, and adapt the bitrate to the network.
+- Add 7.1.4 and lossless audio, 7.1 surround on stereo headphones, and a night mode.
+- Let the client draw the cursor itself, so the pointer does not wait for the video.
+- Continue a running game on another device, or let up to four guests join it with their own size, bitrate and controllers. Set `guest_join` in `[stream.control]` to choose how guests get in.
+- Save clips and recordings of the stream: set `enabled = true` in `[dvr]`.
+- Share the clipboard, send files (`transfer = true` in `[files]`) and open shared folders (`[[files.shared_folder]]`).
+- Pause the game with `quick_suspend = true` in `[stream.control]`, put the PC to sleep, restart it or shut it down, and run your own commands on it.
+- Forward the client's USB devices to the PC: set `enabled = true` in `[usb]`. This needs the `vhci-hcd` kernel module.
+- Pair with a one-time PIN or a QR code from the control panel.
+- Give each device its own Steam account, stream settings and limits per application. See [TIPS.md](TIPS.md).
+
+For all clients:
+
+- Set what each paired device may do, on the Clients page of the control panel.
+- Receive the microphone of clients that send it.
+- Add virtual DualShock 4 and Steam Controller (2026) gamepads, motion sensors on Switch Pro Controllers, and trigger rumble on Xbox pads.
+- Support clients with two touchpads and a gyroscope, such as a [Steam Deck](TIPS.md#use-the-gyro-of-a-steam-deck). `motion_profile` selects the virtual gamepad for a pad of unknown type with a gyroscope. (#300)
+- Spread the packets of each frame when a client loses several frames in a short time, for slow network adapters. (#284)
+- Encode SDR in Rec.601 for clients that ask for it, such as Moonlight on Apple TV. (#346, @freender)
+- Add `hide` to `[sandbox]`: files and folders that the applications must not see. (#318, @skewballfox)
+- Add `stop_timeout_secs` to `[sandbox]`: how long applications get to exit when a stream stops. (#317, @skewballfox)
 
 ### Changed
 
-- Each session now runs its own PipeWire and WirePlumber (0.4 or later) instead of Moonshine's PulseAudio server. The packages install them.
-- A stream starts about two seconds sooner: Moonshine no longer waits to see if the application exits right away. If it does, the stream ends with an error.
-- The systemd service starts with `multi-user.target`, not `default.target`, so it does not start in special boots such as a system update. Existing installations keep the old target; to change it, run `sudo systemctl reenable moonshine@$USER` (#304)
-- The NixOS flake module now uses the packaged `moonshine@<user>.service` template. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`.
-- A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
-- Create the virtual gamepads with Moonshine's own uhid code. Moonshine no longer needs inputtino, libevdev or libc++.
+- Run a PipeWire and WirePlumber (0.4 or later) of its own for each session, instead of Moonshine's PulseAudio server. The packages install them.
+- Start a stream about two seconds sooner. If the application exits right away, the stream ends with an error.
+- Start the systemd service with `multi-user.target`. Existing installations keep the old target; to change it, run `sudo systemctl reenable moonshine@$USER`. (#304)
+- Use the packaged `moonshine@<user>.service` in the NixOS flake module. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`. (#343, @repparw)
+- Show a Steam pad as a Steam Controller, and a pad of unknown type with a gyroscope as a DualSense. Set `motion_profile = "off"` to keep the Xbox pad for the second.
+- Use less memory copying to send video. (#335, @repparw)
 
 ### Fixed
 
-- Start the application when the client's gamepads are ready, for games that only look for them at their start. It waits two seconds at most (#311)
-- No more black frames on AMD cards with Mesa 26.3 or later, about every two seconds with some applications (#314)
-- The EA app no longer closes when it shows a notification on an NVIDIA card. Other apps with more than one Vulkan instance could crash in the same way.
-- Show windows with their own shadow, such as Lutris, at the corner of the screen: they were moved, with a part cut off.
-- Scroll at a normal speed in a nested desktop, such as KDE Plasma: it was 15 times too slow (#307)
-- Wait five seconds before systemd restarts Moonshine, so it also starts when the GPU driver is slow at boot, @repparw (#341)
-- Applications that send a notification, such as Heroic, no longer wait for minutes in the sandbox when KDE Plasma is installed (#305).
-- Encode SDR in Rec.601 for clients that ask for it, such as Moonlight on Apple TV, instead of always Rec.709, @freender (#346)
-- Show AV1 above 720p in the browser client on Chrome, which refused it, @hypertxtc (#349)
-- Send the right transfer function in AV1 streams with HLG.
-- Send a DualSense's haptics in blocks of 1 ms, not 5 ms: the pad's sound card has a clock of its own, and the control stream does not wait before the first block. A block of 5 ms was also too large for Moonlight's packets (900 bytes), as was the speaker's, which now has 2.5 ms, @Gunnm92 (#336)
-- Let Steam Input make its virtual controllers on kernels without CUSE, such as Unraid's: the sandbox gets the real `/dev/uinput`, @Gunnm92
-- Do not check the sleep inhibitor when `inhibit_sleep` is off, @Gunnm92
-- Give the sandbox the session bus of `DBUS_SESSION_BUS_ADDRESS` when it is not `$XDG_RUNTIME_DIR/bus`, @Gunnm92
-- Let Moonshine stop, or restart from the control panel, while a browser has the control panel open, @Gunnm92
-- Moonshine no longer crashes now and then when it stops.
-- A normal stop (Ctrl+C or SIGTERM) has exit code 0, so systemd no longer shows it as a failure.
-- Let Wine and Proton open a gamepad that connects while a game runs: its device is ready when its name appears in the sandbox, @porkloin (#329)
-- Send the DualSense's accelerometer in the right units.
-- Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
-- Pass gamepads into nested containers, such as Steam's runtime, on kernels built without `CONFIG_PROC_CHILDREN`, such as Unraid's, @Gunnm92 (#325)
-- Open the ports of mDNS discovery, the control panel, the browser stream and the microphone with the Nix module's `openFirewall`, @SuperSandro2000 (#303)
+- Fix black frames about every two seconds in some applications, on AMD cards with Mesa 26.3 or later. (#314)
+- Fix the EA app closing when it shows a notification, on NVIDIA cards.
+- Start the application when the client's gamepads are ready, for games that only look for them at their start. (#311)
+- Keep the desktop from using the stream's gamepads, such as a DualSense's touchpad as a mouse, with the updated `72-moonshine-isolation.rules`.
+- Let Wine and Proton open a gamepad that connects while a game runs. (#329, @porkloin)
+- Keep the gamepads working in containers without udev events, and apart between several Moonshine instances. (#319, @skewballfox)
+- Pass gamepads into Steam's runtime, and let Steam Input make its controllers, on kernels such as Unraid's. (#325, #340, @Gunnm92)
+- Start the sandbox when it may not look up some entries in `/dev`. (#320, @skewballfox)
+- Send a DualSense's haptics and speaker sound in blocks that fit Moonlight's packets. (#342, @Gunnm92)
+- Send the DualSense's accelerometer in the right units, and follow light touches on its touchpad.
+- Show windows with their own shadow, such as Lutris, in the right place and complete.
+- Scroll at a normal speed in a nested desktop, such as KDE Plasma. (#307)
+- Share the clipboard between X11 and Wayland applications.
+- Show games under Wine's Wayland driver with correct colours and HDR. (@Gunnm92)
+- Free the video memory of a fullscreen game's old buffers. (@dylandhall)
+- Start applications that send a notification, such as Heroic, without a long wait when KDE Plasma is installed. (#305)
+- Show AV1 above 720p in the browser on Chrome. (#349, @hypertxtc)
+- Fix H.264 streams on NVIDIA that broke after many lost frames.
+- Use the surround layout that the client asks for. (#322, @repparw)
+- Keep a running stream when another client fails to take it over. (#312, @brongan)
+- Refuse control messages that are malformed or not encrypted, without ending the session.
+- Wait five seconds before systemd restarts Moonshine, for a GPU driver that is slow at boot. (#341, @repparw)
+- Use the session bus of `DBUS_SESSION_BUS_ADDRESS` in the sandbox. (#338, @Gunnm92)
+- Do not check the sleep inhibitor when `inhibit_sleep` is off. (#339, @Gunnm92)
+- Stop and restart while a browser has the control panel open. (#337, @Gunnm92)
+- Fix a crash that sometimes occurred when Moonshine stops, and exit with code 0 on a normal stop.
+- Open all ports with the Nix module's `openFirewall`. (#303, @SuperSandro2000)
+
+### Removed
+
+- Remove the dependencies on inputtino, libevdev and libc++: Moonshine creates the virtual gamepads itself.
 
 ## [v0.22.0] - 07-12-2026
 
