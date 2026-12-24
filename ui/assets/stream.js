@@ -22,8 +22,13 @@ const DATAGRAM = { video: 1, audio: 2, microphone: 3 };
 // a frame's datagrams before the next frame's, so only reordering on the way delays them. Short,
 // because the encoder must still hold a reference from before the loss.
 const LOSS_TIMEOUT_MS = 40;
-// How often to ask again for a key frame while the stream waits for one.
+// How often to ask again for a key frame while the stream waits for one (backs off up to max).
 const KEY_FRAME_RETRY_MS = 250;
+const KEY_FRAME_RETRY_MAX_MS = 2000;
+// Minimum interval between console warnings for incomplete frames.
+const LOSS_LOG_INTERVAL_MS = 2000;
+// Incoming WebTransport datagrams to buffer so a large key-frame burst does not drop head shards.
+const INCOMING_DATAGRAM_BUFFER = 4096;
 // How long to wait for the recovery frame after a loss (plus the round trip), before a key frame.
 const RECOVERY_TIMEOUT_MS = 250;
 // A decoder error this soon after a recovery frame means that the decoder cannot use them.
@@ -108,7 +113,8 @@ async function decodableCodecs(tenBit = false) {
   return found;
 }
 
-/// The codecs WebCodecs decodes here.
+/// The codecs WebCodecs decodes here, plus which ones support "prefer-hardware".
+const hardwareCodecs = new Set();
 async function videoDecoderCodecs(tenBit) {
   const found = [];
   for (const acceleration of ["prefer-hardware", "no-preference"]) {
@@ -116,7 +122,10 @@ async function videoDecoderCodecs(tenBit) {
       if (found.includes(name)) continue;
       try {
         const { supported } = await VideoDecoder.isConfigSupported({ codec, hardwareAcceleration: acceleration, optimizeForLatency: true });
-        if (supported) found.push(name);
+        if (supported) {
+          found.push(name);
+          if (acceleration === "prefer-hardware") hardwareCodecs.add(`${name}:${tenBit ? 10 : 8}`);
+        }
       } catch { /* Not supported. */ }
     }
   }
@@ -263,24 +272,40 @@ class VideoRenderer {
 
 /// Draws frames on a 2D canvas, for browsers without generated video tracks. The browser converts
 /// each frame from its color space (in the bitstream) to the canvas's sRGB: an HDR (PQ) frame is
-/// tone-mapped to SDR.
+/// tone-mapped to SDR. Coalesces to the latest frame per animation frame so slow synchronous
+/// `drawImage` calls (e.g. VA-API readback on Wayland) do not pile up and starve datagram reads.
 class CanvasRenderer {
   constructor(canvas, width, height) {
     canvas.width = width;
     canvas.height = height;
     this.view = canvas;
     this.context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+    this.pending = null;
+    this.raf = 0;
   }
 
-  /// Takes the frame and closes it.
+  /// Takes the frame and closes it once drawn, or replaces an older unrendered frame.
   draw(frame) {
-    this.context.drawImage(frame, 0, 0, this.view.width, this.view.height);
-    frame.close();
+    this.pending?.close();
+    this.pending = frame;
+    if (this.raf) return;
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0;
+      const next = this.pending;
+      this.pending = null;
+      if (!next) return;
+      this.context.drawImage(next, 0, 0, this.view.width, this.view.height);
+      next.close();
+    });
   }
 
   play() {}
 
-  close() {}
+  close() {
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
+    this.pending?.close();
+    this.pending = null;
+  }
 }
 
 /// Decodes PyroWave frames with WebGPU and draws them on a canvas. In HDR the canvas shows light
@@ -367,6 +392,10 @@ class Player {
     this.next = null;
     this.waitingKey = true;
     this.lastKeyRequest = 0;
+    this.keyRetryMs = KEY_FRAME_RETRY_MS;
+    this.lastLossLog = 0;
+    this.droppedIncoming = null;
+    this.preferHardware = false;
     // After a loss: { lost (the first lost frame), since }, until a recovery frame or key frame.
     this.recovering = null;
     // Reference frame invalidation; off when the decoder fails on a recovery frame.
@@ -590,8 +619,20 @@ class Player {
     this.writer = control.writable.getWriter();
     this.readControl(control.readable.getReader());
 
-    try { this.transport.datagrams.incomingHighWaterMark = 4096; } catch { /* Not in every browser. */ }
-    this.readDatagrams(this.transport.datagrams.readable.getReader());
+    // Modern WebTransport uses incomingMaxBufferedDatagrams (Firefox 160+ removed the deprecated
+    // incomingHighWaterMark, where assigning it silently becomes a no-op expando property).
+    const datagrams = this.transport.datagrams;
+    if ("incomingMaxBufferedDatagrams" in datagrams) {
+      try { datagrams.incomingMaxBufferedDatagrams = INCOMING_DATAGRAM_BUFFER; } catch { /* Not in every browser. */ }
+    } else if ("incomingHighWaterMark" in datagrams) {
+      try { datagrams.incomingHighWaterMark = INCOMING_DATAGRAM_BUFFER; } catch { /* Not in every browser. */ }
+    }
+    this.readDatagrams(datagrams.readable.getReader());
+
+    // Firefox before neqo 0.30 (including Firefox 153 ESR) has a hardcoded 10-datagram inbound
+    // QUIC queue (fixed in neqo PR #3761) that drops bursts regardless of incomingHighWaterMark.
+    const firefox = navigator.userAgent.match(/Firefox\/(\d+)/);
+    const maxDatagramBurst = firefox && Number(firefox[1]) < 158 && !("incomingMaxBufferedDatagrams" in datagrams) ? 6 : null;
 
     this.setStatus("Starting the application…");
     this.send(CLIENT.start, new TextEncoder().encode(JSON.stringify({
@@ -605,6 +646,7 @@ class Player {
       yuv444: Boolean(this.options.yuv444),
       codecs,
       codecs_10bit: codecs10,
+      ...(maxDatagramBurst ? { max_datagram_burst: maxDatagramBurst } : {}),
     })));
   }
 
@@ -612,6 +654,7 @@ class Player {
     this.params = params;
     this.streamWidth = params.width;
     this.streamHeight = params.height;
+    this.preferHardware = hardwareCodecs.has(`${params.codec}:${params.hdr ? 10 : 8}`);
     if (params.codec === "pyrowave") {
       if (this.useVideo) return this.fail("The session streams PyroWave. Select PyroWave in the advanced options to stream it here.");
       try {
@@ -749,6 +792,7 @@ class Player {
         for (const n of [...this.frames.keys()]) if (n < key.number) this.frames.delete(n);
         this.next = key.number;
         this.waitingKey = false;
+        this.keyRetryMs = KEY_FRAME_RETRY_MS;
         this.recovering = null;
       }
       if (this.recovering) {
@@ -777,13 +821,29 @@ class Player {
 
   /// Declare lost the frames that block decoding for too long.
   checkLoss() {
+    const now = performance.now();
     if (this.waitingKey) {
-      if (performance.now() - this.lastKeyRequest > KEY_FRAME_RETRY_MS) this.requestKeyFrame();
+      // Prune stale frames while waiting for a key frame so `this.frames` cannot grow without
+      // bound, and log incomplete key frames to diagnose datagram drops.
+      let newest = null;
+      for (const f of this.frames.values()) if (!newest || f.number > newest.number) newest = f;
+      if (newest) {
+        const staleMs = Math.max(LOSS_TIMEOUT_MS * 4, 200);
+        for (const [n, f] of [...this.frames]) {
+          if (now - f.first <= staleMs) continue;
+          if (f.key && !f.complete && !f.logged) {
+            f.logged = true;
+            this.logIncompleteFrame(f);
+          }
+          if (n < newest.number) this.frames.delete(n);
+        }
+      }
+      if (now - this.lastKeyRequest > this.keyRetryMs) this.requestKeyFrame(true);
       return;
     }
     if (this.recovering) {
       // The recovery frame did not come (or was lost too): ask for a key frame.
-      if (performance.now() - this.recovering.since > RECOVERY_TIMEOUT_MS + (this.stats.rtt ?? 0)) {
+      if (now - this.recovering.since > RECOVERY_TIMEOUT_MS + (this.stats.rtt ?? 0)) {
         this.recovering = null;
         this.waitingKey = true;
         this.requestKeyFrame();
@@ -796,12 +856,16 @@ class Player {
     for (const f of this.frames.values()) if (f.number > this.next && (!newer || f.first < newer.first)) newer = f;
     if (!newer) return;
     // A newer frame arrived, and the next one is still not complete.
-    if (performance.now() - newer.first > LOSS_TIMEOUT_MS && !(blocking && blocking.complete)) {
+    if (now - newer.first > LOSS_TIMEOUT_MS && !(blocking && blocking.complete)) {
+      if (blocking && !blocking.complete && !blocking.logged) {
+        blocking.logged = true;
+        this.logIncompleteFrame(blocking);
+      }
       this.stats.lost++;
       if (this.invalidation && this.decoder && this.decoder.state === "configured") {
         let last = this.next;
         for (const n of this.frames.keys()) last = Math.max(last, n);
-        this.recovering = { lost: this.next, since: performance.now() };
+        this.recovering = { lost: this.next, since: now };
         const payload = new DataView(new ArrayBuffer(8));
         payload.setUint32(0, this.next, true);
         payload.setUint32(4, last, true);
@@ -814,8 +878,33 @@ class Player {
     }
   }
 
-  requestKeyFrame() {
+  logIncompleteFrame(frame) {
+    const now = performance.now();
+    if (now - this.lastLossLog < LOSS_LOG_INTERVAL_MS) return;
+    this.lastLossLog = now;
+    const summary = frame.shards.summary();
+    const kind = frame.key ? "key frame" : frame.recovery ? "recovery frame" : "frame";
+    const report = dropped => {
+      const extra = dropped !== null ? `, browser droppedIncoming=${dropped}` : "";
+      console.warn(`Incomplete ${kind} #${frame.number}: ${summary}${extra}`);
+    };
+    if (typeof this.transport?.getStats === "function") {
+      this.transport.getStats().then(
+        s => {
+          const dropped = s?.datagrams?.droppedIncoming ?? null;
+          this.droppedIncoming = dropped;
+          report(dropped);
+        },
+        () => report(this.droppedIncoming),
+      );
+    } else {
+      report(this.droppedIncoming);
+    }
+  }
+
+  requestKeyFrame(retry = false) {
     this.lastKeyRequest = performance.now();
+    this.keyRetryMs = retry ? Math.min(this.keyRetryMs * 2, KEY_FRAME_RETRY_MAX_MS) : KEY_FRAME_RETRY_MS;
     this.stats.keyRequests++;
     this.send(CLIENT.keyFrame);
   }
@@ -848,18 +937,30 @@ class Player {
   }
 
   createDecoder(codec) {
-    this.decoder = new VideoDecoder({
+    const decoder = new VideoDecoder({
       output: videoFrame => this.render(videoFrame),
       error: e => {
         console.warn("The video decoder failed:", e);
-        if (this.invalidation && performance.now() - this.lastRecovery < RECOVERY_ERROR_MS) {
+        if (this.preferHardware && !this.totals.frames) {
+          console.warn("Hardware video decoding failed; falling back to browser default.");
+          this.preferHardware = false;
+        } else if (this.invalidation && performance.now() - this.lastRecovery < RECOVERY_ERROR_MS) {
           console.warn("The decoder cannot use recovery frames: lost frames need a key frame from now on.");
           this.invalidation = false;
         }
         this.resetDecoder();
       },
     });
-    this.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+    const acceleration = this.preferHardware ? "prefer-hardware" : "no-preference";
+    try {
+      decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: acceleration });
+    } catch (e) {
+      if (!this.preferHardware) throw e;
+      console.warn("Hardware video decoder config failed; falling back to browser default:", e);
+      this.preferHardware = false;
+      decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+    }
+    this.decoder = decoder;
     this.codec = codec;
   }
 
@@ -1191,8 +1292,10 @@ class Player {
       // The first click captures the mouse; games need relative motion. Raw motion (the default)
       // has no acceleration of this device, for exact aim in games.
       this.sendAbsolute(e);
-      const lock = this.options.rawMouse === false ? this.view.requestPointerLock() : this.view.requestPointerLock({ unadjustedMovement: true });
-      if (lock?.catch) lock.catch(() => this.view.requestPointerLock());
+      const lock = this.options.rawMouse === false
+        ? this.view.requestPointerLock()
+        : this.view.requestPointerLock({ unadjustedMovement: true })?.catch?.(() => this.view.requestPointerLock());
+      lock?.catch?.(() => {});
     }
     const button = [1, 2, 3, 4, 5][e.button];
     if (button === undefined || phase === "cancel") return;
@@ -1449,11 +1552,18 @@ class Player {
 
   renderStats() {
     if (this.statsBox.hidden) { this.resetStats(); return; }
+    if (typeof this.transport?.getStats === "function") {
+      this.transport.getStats().then(
+        s => { this.droppedIncoming = s?.datagrams?.droppedIncoming ?? null; },
+        () => {},
+      );
+    }
     const seconds = (performance.now() - this.stats.since) / 1000;
     const average = values => values.length ? values.reduce((a, b) => a + b, 0) / values.length : NaN;
     const decode = average(this.stats.decodeMs);
     const receive = average(this.stats.receiveMs);
     const receiveMax = this.stats.receiveMs.length ? Math.max(...this.stats.receiveMs) : NaN;
+    const dropped = this.droppedIncoming > 0 ? `, ${this.droppedIncoming} dropped by browser` : "";
     this.statsBox.textContent = [
       `Video     ${this.params.width}×${this.params.height} ${this.codec || this.params.codec}${this.params.hdr ? " 10-bit" : ""}, ${this.useVideo ? "video element" : "canvas"}`,
       `Color     ${this.color || "–"}`,
@@ -1463,7 +1573,7 @@ class Player {
       `Decode    ${Number.isFinite(decode) ? decode.toFixed(1) + " ms" : "–"}`,
       `Round trip ${this.stats.rtt !== null ? this.stats.rtt.toFixed(1) + " ms" : "–"}`,
       `Lost      ${this.stats.lost} frames, ${this.stats.recoveries} recovered without a key frame, ${this.stats.keyRequests} key frame requests`,
-      `FEC       ${this.stats.recovered} lost packets rebuilt`,
+      `FEC       ${this.stats.recovered} lost packets rebuilt${dropped}`,
     ].join("\n");
     this.resetStats();
   }

@@ -134,6 +134,26 @@ export class FrameShards {
     return n;
   }
 
+  /// A short summary of received shards, for diagnosing incomplete frames.
+  summary() {
+    let needed = 0, total = 0, missingBlocks = 0;
+    const parts = [];
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      if (!b) { missingBlocks++; continue; }
+      needed += b.data;
+      total += b.data + b.parity;
+      if (b.done) continue;
+      let min = b.shards.length, max = -1;
+      for (let j = 0; j < b.shards.length; j++) {
+        if (b.shards[j]) { if (j < min) min = j; if (j > max) max = j; }
+      }
+      parts.push(`block ${i}: ${b.got}/${b.data} needed of ${b.data + b.parity} (indices ${min}..${max})`);
+    }
+    if (missingBlocks) parts.push(`${missingBlocks}/${this.blocks.length} blocks missing`);
+    return `${this.received}/${needed || "?"} needed (${total || "?"} total), ${this.length} B` + (parts.length ? ` [${parts.join("; ")}]` : "");
+  }
+
   /// The frame's bytes. Call only when complete.
   assemble() {
     const out = new Uint8Array(this.length);
