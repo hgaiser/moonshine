@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Load the `vhci-hcd` kernel module in the NixOS flake module when `[usb]` is enabled.
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added
