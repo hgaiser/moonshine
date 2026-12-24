@@ -3,7 +3,7 @@ name: Pages
 on:
   push:
     branches: [ "main" ]
-    paths: [ "site/**", ".github/workflows/pages.yaml" ]
+    paths: [ "site/**", "TIPS.md", ".github/workflows/pages.yaml" ]
   workflow_dispatch:
 
 permissions:
@@ -25,9 +25,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Build
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet markdown-it-py==4.2.0
+          /tmp/venv/bin/python site/build.py _site
+
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: site
+          path: _site
 
       - id: deployment
         uses: actions/deploy-pages@v5

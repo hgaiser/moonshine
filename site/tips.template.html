@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Moonshine tips</title>
+<meta name="description" content="Recipes for Moonshine: Steam and other launchers, controllers, desktops, clips, shared folders and troubleshooting.">
+<meta name="theme-color" content="#0d0a22">
+<link rel="canonical" href="https://hgaiser.github.io/moonshine/tips.html">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="tips.css">
+</head>
+<body>
+<header class="strip">
+<nav aria-label="Main"><a class="logo" href="./">moonshine</a><a href="./#features">Features</a><a href="./#nightjar">Nightjar</a><a href="./#install">Install</a><a href="tips.html" aria-current="page">Tips</a><a href="https://github.com/hgaiser/moonshine">GitHub</a></nav>
+<div class="title"><h1>Tips</h1><p>Recipes for common setups. Most of them change <code>~/.config/moonshine/config.toml</code>.</p></div>
+</header>
+<div class="tips">
+<aside><label for="find">Find a tip</label><input id="find" type="search" autocomplete="off" placeholder="gyro, Flatpak, sleep…">
+<details open id="toc"><summary>All tips</summary><nav aria-label="Tips">{{index}}</nav></details></aside>
+<main>{{tips}}<p id="none" hidden>No tip matches. Try another word, or <a href="https://github.com/hgaiser/moonshine/issues">ask on GitHub</a>.</p></main>
+</div>
+<footer><div class="in"><span>Something missing? <a href="https://github.com/hgaiser/moonshine/edit/main/TIPS.md">Improve these tips on GitHub.</a></span><a href="https://github.com/hgaiser/moonshine#readme">Full instructions</a><a href="https://github.com/hgaiser/moonshine/issues">Report a problem</a></div></footer>
+<script>
+{
+const $=(s,r=document)=>[...r.querySelectorAll(s)],find=document.getElementById('find'),toc=document.getElementById('toc');
+if(innerWidth<1000)toc.open=false;
+const tips=$('article').map(a=>({a,text:a.textContent.toLowerCase(),link:document.querySelector(`#toc a[href="#${a.id}"]`).parentElement}));
+find.addEventListener('input',()=>{
+ const words=find.value.toLowerCase().split(/\s+/).filter(Boolean);let any=false;
+ for(const t of tips){const on=words.every(w=>t.text.includes(w));t.a.hidden=t.link.hidden=!on;any=any||on}
+ for(const s of $('main section'))s.hidden=!s.querySelector('article:not([hidden])');
+ for(const u of $('#toc ul'))u.hidden=u.previousElementSibling.hidden=!u.querySelector('li:not([hidden])');
+ document.getElementById('none').hidden=any;
+});
+for(const pre of $('main pre')){
+ const box=document.createElement('div'),b=document.createElement('button');box.className='code';b.type='button';b.textContent='Copy';
+ pre.tabIndex=0;pre.replaceWith(box);box.append(pre,b);
+ b.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(pre.textContent);b.textContent='Copied'}catch{getSelection().selectAllChildren(pre);b.textContent='Selected'}setTimeout(()=>b.textContent='Copy',2000)});
+}
+}
+</script>
+</body>
+</html>
