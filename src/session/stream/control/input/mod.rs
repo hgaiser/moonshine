@@ -185,6 +185,8 @@ pub(crate) struct InputHandler {
 	/// The keys a guest holds, which go when it leaves.
 	keys_down: std::sync::Mutex<Vec<u32>>,
 	trouble: Arc<Trouble>,
+	/// How many times the client connected, for its pads.
+	connection: Arc<AtomicU32>,
 }
 
 /// What goes wrong with a client's input, for the Stream Doctor.
@@ -274,6 +276,8 @@ impl InputHandler {
 		let (thread_config, thread_tag) = (gamepad_config.clone(), device_tag.clone());
 		let trouble = Arc::new(Trouble::default());
 		let thread_trouble = trouble.clone();
+		let connection = Arc::new(AtomicU32::new(0));
+		let thread_connection = connection.clone();
 
 		std::thread::spawn(move || {
 			let rt = tokio::runtime::Builder::new_current_thread()
@@ -293,6 +297,7 @@ impl InputHandler {
 							pad_base,
 							prepared,
 							thread_trouble,
+							thread_connection,
 						)
 						.await;
 					})
@@ -310,6 +315,7 @@ impl InputHandler {
 			client,
 			keys_down: std::sync::Mutex::new(Vec::new()),
 			trouble,
+			connection,
 		})
 	}
 
@@ -384,6 +390,12 @@ impl InputHandler {
 		for code in self.pointer.give(client, Instant::now()) {
 			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
 		}
+	}
+
+	/// The client connected, for the first time or again: its pads let go of what its last
+	/// connection held.
+	pub fn connected(&self) {
+		self.connection.fetch_add(1, Ordering::Relaxed);
 	}
 
 	/// The kernel made no pad for the client's last controller.
@@ -677,6 +689,9 @@ struct GamepadSlot {
 
 	/// A pad made at launch for a prepared controller, until the client's controller takes it.
 	prepared: Option<PreparedPad>,
+
+	/// The number of the client's connection that used the pad last.
+	connection: u32,
 }
 
 /// A pad made before its controller arrived: its feedback waits for the client.
@@ -748,6 +763,7 @@ impl GamepadSlot {
 		timer_wake: Arc<Notify>,
 		device_tag: &str,
 		pad_base: u8,
+		connection: u32,
 	) -> Result<Self, ()> {
 		let gamepad = Gamepad::new(
 			info,
@@ -767,6 +783,7 @@ impl GamepadSlot {
 			home_rumble_duration: Duration::from_millis(config.home_button.rumble_duration_ms),
 			home_rumble_off_at: None,
 			prepared: None,
+			connection,
 		})
 	}
 
@@ -781,9 +798,19 @@ impl GamepadSlot {
 		}
 	}
 
+	/// The client uses this pad in its connection number `connection`: let go of what an earlier
+	/// one held. A client can also announce a pad again in the same connection, which changes nothing.
+	fn follow(&mut self, connection: u32) {
+		if self.connection != connection {
+			self.connection = connection;
+			self.remap.reconnect();
+			self.gamepad.set_pressed(0);
+		}
+	}
+
 	/// Apply button flags through the remap layer. Returns any transition.
-	fn apply_buttons(&mut self, flags: u32, now: Instant) -> HoldTransition {
-		let (remapped, transition) = self.remap.apply(flags, now);
+	fn apply_buttons(&mut self, update: &GamepadUpdate, now: Instant) -> HoldTransition {
+		let (remapped, transition) = self.remap.apply(update.button_flags(), update.axes_moved(), now);
 		self.gamepad.set_pressed(remapped);
 		self.check_rumble(now);
 		// Wake the timer task so it can pick up any new deadline.
@@ -845,6 +872,7 @@ impl GamepadSlot {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_gamepad_handler(
 	mut command_rx: mpsc::Receiver<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
@@ -853,6 +881,7 @@ async fn run_gamepad_handler(
 	pad_base: u8,
 	prepared: Vec<crate::extensions::PreparedController>,
 	trouble: Arc<Trouble>,
+	connection: Arc<AtomicU32>,
 ) {
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
@@ -881,6 +910,7 @@ async fn run_gamepad_handler(
 			timer_wake.clone(),
 			&device_tag,
 			pad_base,
+			connection.load(Ordering::Relaxed),
 		)
 		.await
 		{
@@ -930,6 +960,7 @@ async fn run_gamepad_handler(
 					}
 					if let Some(slot) = gamepads[idx].as_mut() {
 						slot.gamepad.set_capabilities(&gamepad);
+						slot.follow(connection.load(Ordering::Relaxed));
 					}
 					gamepads[idx].is_none()
 				};
@@ -942,6 +973,7 @@ async fn run_gamepad_handler(
 						timer_wake.clone(),
 						&device_tag,
 						pad_base,
+						connection.load(Ordering::Relaxed),
 					)
 					.await;
 					trouble.no_pad.store(new_slot.is_err(), Ordering::Relaxed);
@@ -1046,6 +1078,7 @@ async fn run_gamepad_handler(
 						timer_wake.clone(),
 						&device_tag,
 						pad_base,
+						connection.load(Ordering::Relaxed),
 					)
 					.await
 					{
@@ -1059,8 +1092,9 @@ async fn run_gamepad_handler(
 					Some(slot) => {
 						// A prepared pad used before its arrival is the client's all the same.
 						slot.take(&feedback_tx);
+						slot.follow(connection.load(Ordering::Relaxed));
 						let now = Instant::now();
-						slot.apply_buttons(gamepad_update.button_flags(), now);
+						slot.apply_buttons(&gamepad_update, now);
 						slot.gamepad.apply_update(&gamepad_update);
 					},
 					None => tracing::warn!(

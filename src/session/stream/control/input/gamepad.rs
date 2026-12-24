@@ -390,6 +390,11 @@ impl GamepadUpdate {
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
 	}
+
+	/// Whether a stick or trigger is away from its rest position.
+	pub fn axes_moved(&self) -> bool {
+		(self.left_trigger, self.right_trigger) != (0, 0) || self.left_stick != (0, 0) || self.right_stick != (0, 0)
+	}
 }
 
 /// Moonlight's motion types (`LI_MOTION_TYPE_*`).

@@ -79,6 +79,7 @@ impl OwnerFeatures {
 
 	/// The device connected its control stream.
 	pub(crate) fn connected(&mut self) {
+		self.input.connected();
 		self.launch_curtain.connected();
 		if let Some(usb) = &mut self.usb {
 			usb.reconnected();
