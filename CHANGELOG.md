@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Do not press Home by itself in a new or resumed session when the client missed the release of Back, such as after Moonlight's quit combo.
 
+### Changed
+
+- Holding Back presses Home briefly instead of for as long as Back is held.
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added

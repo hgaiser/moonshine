@@ -1,14 +1,18 @@
 //! Hold-to-Home button remapping for gamepads.
 //!
 //! When enabled, holding the Back/Select button for a given duration emits the
-//! Home/Guide button instead of Back. A short tap (released before the
-//! threshold) still emits Back.
+//! Home/Guide button instead of Back, as a brief tap. A short tap (released
+//! before the threshold) still emits Back.
 //! NOTE: since Back is withheld until either released or the threshold is
 //! reached, you can't hold the Back button.
 //!
 //! The state machine is driven by two paths: `apply()` on every input event,
 //! and `advance()` on a timer when deadlines fire. `source_pressed` is tracked
 //! internally so `advance()` can resolve transitions without stale flags.
+//!
+//! A client can report Back as held when it is not: Moonlight's quit combo includes Back, and
+//! a client that missed its release says so in its next connection, until Back is pressed and
+//! released again. See [`Source`].
 
 use std::time::{Duration, Instant};
 
@@ -33,16 +37,45 @@ pub const SPECIAL_FLAG: u32 = 0x0400;
 /// released before the hold threshold, so games reliably register it.
 const TAP_DURATION: Duration = Duration::from_millis(100);
 
+/// How long Home/Guide is held once the threshold is reached. It does not follow the source
+/// button: with Home held, Steam takes every other button as a shortcut.
+const HOME_DURATION: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
 	/// Source button not active; nothing pending.
 	Inactive,
 	/// Source button held, waiting to see if it becomes a hold. Source bit is withheld.
 	Pending { deadline: Instant },
-	/// Threshold reached; Home/Guide is being emitted until the source is released.
-	HomeHeld,
+	/// Threshold reached; Home/Guide is being emitted until `release_at`.
+	HomeTapping { release_at: Instant },
 	/// Source released early; emitting a brief source tap until `release_at`.
 	Tapping { release_at: Instant },
+}
+
+/// Whether the client's word on the source button counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+	/// Nothing but a pad at rest since the client connected. Moonlight sends such an update by
+	/// itself with each arrival, so it does not tell that the source is released.
+	Unknown,
+	/// The source is what the client says.
+	Trusted,
+	/// The source does not count until the client reports it released.
+	Ignored,
+}
+
+impl Source {
+	/// The next state, for an update with the source `held` or not, and with `other` input or not.
+	fn next(self, held: bool, other: bool) -> Self {
+		match (self, held) {
+			// A press comes in an update of its own; a stale one comes with the first other input.
+			(Self::Unknown, true) if other => Self::Ignored,
+			(Self::Unknown, false) if !other => Self::Unknown,
+			(Self::Ignored, true) => Self::Ignored,
+			_ => Self::Trusted,
+		}
+	}
 }
 
 /// Per-gamepad remap state machine.
@@ -53,8 +86,8 @@ pub struct HoldToHome {
 	state: State,
 	/// Whether the source button was last seen pressed. Updated on every `apply()`.
 	source_pressed: bool,
-	/// Whether to ignore the source button until the client reports it released.
-	ignore_source: bool,
+	/// Whether the source button counts.
+	source: Source,
 	/// Whether to drop the physical Home/Guide button from passthrough.
 	suppress_home: bool,
 	/// The last passthrough flags (all buttons except source and optionally Home).
@@ -73,25 +106,24 @@ impl HoldToHome {
 			hold: Duration::from_millis(config.home_button.hold_ms),
 			state: State::Inactive,
 			source_pressed: false,
-			// A client that missed the release in its last session still reports Back as held.
-			ignore_source: true,
+			source: Source::Unknown,
 			suppress_home: config.home_button.suppress_home,
 			last_passthrough: 0,
 		}
 	}
 
-	/// Start over for a client that reconnected. Its quit combo includes Back, and a client that
-	/// missed the release still reports Back as held, so Back only counts again once released.
+	/// Start over for a client that reconnected.
 	pub fn reconnect(&mut self) {
 		self.state = State::Inactive;
 		self.source_pressed = false;
-		self.ignore_source = true;
+		self.source = Source::Unknown;
 		self.last_passthrough = 0;
 	}
 
 	/// Process incoming button flags at time `now`, returning the flags that
 	/// should actually be applied to the gamepad and any transition that occurred.
-	pub fn apply(&mut self, flags: u32, now: Instant) -> (u32, HoldTransition) {
+	/// `axes_moved` is whether a stick or trigger is away from its rest position.
+	pub fn apply(&mut self, flags: u32, axes_moved: bool, now: Instant) -> (u32, HoldTransition) {
 		let source_mask = match self.source_mask {
 			Some(mask) => mask,
 			// Disabled: pass through untouched.
@@ -99,8 +131,8 @@ impl HoldToHome {
 		};
 
 		let source_held = flags & source_mask != 0;
-		self.ignore_source &= source_held;
-		let source_pressed = source_held && !self.ignore_source;
+		self.source = self.source.next(source_held, axes_moved || flags & !source_mask != 0);
+		let source_pressed = source_held && self.source == Source::Trusted;
 		self.source_pressed = source_pressed;
 		// We manage the source bit ourselves; never pass the raw source bit through.
 		// Optionally suppress the physical Home/Guide button too.
@@ -128,19 +160,18 @@ impl HoldToHome {
 					};
 					(passthrough | source_mask, HoldTransition::None)
 				} else if now >= deadline {
-					// Home stays pressed as long as Back is held.
-					self.state = State::HomeHeld;
+					self.press_home(now);
 					(passthrough | SPECIAL_FLAG, HoldTransition::HomeActivated)
 				} else {
 					(passthrough, HoldTransition::None)
 				}
 			},
-			State::HomeHeld => {
-				if source_pressed {
-					(passthrough | SPECIAL_FLAG, HoldTransition::None)
-				} else {
+			State::HomeTapping { release_at } => {
+				if now >= release_at {
 					self.state = State::Inactive;
 					(passthrough, HoldTransition::None)
+				} else {
+					(passthrough | SPECIAL_FLAG, HoldTransition::None)
 				}
 			},
 			State::Tapping { release_at } => {
@@ -153,6 +184,14 @@ impl HoldToHome {
 				}
 			},
 		}
+	}
+
+	/// The threshold is reached: tap Home, and ignore the source until it is released.
+	fn press_home(&mut self, now: Instant) {
+		self.state = State::HomeTapping {
+			release_at: now + HOME_DURATION,
+		};
+		self.source = Source::Ignored;
 	}
 
 	/// Advance the state machine using internally tracked button state. Called
@@ -168,7 +207,7 @@ impl HoldToHome {
 		match self.state {
 			State::Pending { deadline } => {
 				if now >= deadline && self.source_pressed {
-					self.state = State::HomeHeld;
+					self.press_home(now);
 					(passthrough | SPECIAL_FLAG, HoldTransition::HomeActivated)
 				} else {
 					(0, HoldTransition::None)
@@ -182,7 +221,15 @@ impl HoldToHome {
 					(passthrough | source_mask, HoldTransition::None)
 				}
 			},
-			_ => (0, HoldTransition::None),
+			State::HomeTapping { release_at } => {
+				if now >= release_at {
+					self.state = State::Inactive;
+					(passthrough, HoldTransition::None)
+				} else {
+					(passthrough | SPECIAL_FLAG, HoldTransition::None)
+				}
+			},
+			State::Inactive => (0, HoldTransition::None),
 		}
 	}
 
@@ -191,8 +238,8 @@ impl HoldToHome {
 	pub fn next_deadline(&self) -> Option<Instant> {
 		match self.state {
 			State::Pending { deadline } => Some(deadline),
-			State::Tapping { release_at } => Some(release_at),
-			State::Inactive | State::HomeHeld => None,
+			State::Tapping { release_at } | State::HomeTapping { release_at } => Some(release_at),
+			State::Inactive => None,
 		}
 	}
 }
@@ -210,56 +257,97 @@ mod tests {
 		HoldToHome::new(&config)
 	}
 
-	/// Hold Back from `now` until Home is pressed.
+	/// Hold Back alone from `now`: Home is tapped once, and Back never shows.
 	fn hold_back(remap: &mut HoldToHome, now: Instant) {
-		assert_eq!(remap.apply(BACK_FLAG, now), (0, HoldTransition::None));
-		assert_eq!(remap.advance(now + HOLD), (SPECIAL_FLAG, HoldTransition::HomeActivated));
+		assert_eq!(remap.apply(BACK_FLAG, false, now), (0, HoldTransition::None));
+		let pressed = now + HOLD;
+		assert_eq!(remap.next_deadline(), Some(pressed));
+		assert_eq!(remap.advance(pressed), (SPECIAL_FLAG, HoldTransition::HomeActivated));
+		let released = pressed + HOME_DURATION;
+		assert_eq!(remap.next_deadline(), Some(released));
+		assert_eq!(remap.advance(released), (0, HoldTransition::None));
+		assert_eq!(remap.next_deadline(), None);
+	}
+
+	/// What Moonlight on an Apple TV sent after its quit combo: the arrival's empty update, then
+	/// B pressed and released a few times over 8 s with Back held all along.
+	#[test]
+	fn a_stale_back_after_a_reconnect_is_neither_back_nor_home() {
+		for reconnected in [false, true] {
+			let mut remap = remap();
+			let start = Instant::now();
+			if reconnected {
+				remap.apply(B_FLAG, false, start);
+				hold_back(&mut remap, start);
+				remap.reconnect();
+			}
+			let at = |ms| start + Duration::from_secs(10) + Duration::from_millis(ms);
+			assert_eq!(remap.apply(0, false, at(0)), (0, HoldTransition::None));
+			for ms in [1948, 3132, 3883, 4660, 4994, 5413, 5593, 5968] {
+				let down = remap.apply(BACK_FLAG | B_FLAG, false, at(ms));
+				assert_eq!(down, (B_FLAG, HoldTransition::None));
+				let up = remap.apply(BACK_FLAG, false, at(ms + 60));
+				assert_eq!(up, (0, HoldTransition::None));
+				assert_eq!(remap.next_deadline(), None);
+			}
+			assert_eq!(remap.apply(0, false, at(10_527)), (0, HoldTransition::None));
+			hold_back(&mut remap, at(11_000));
+		}
 	}
 
 	#[test]
-	fn a_back_button_still_held_after_a_reconnect_is_not_home() {
+	fn a_stale_back_that_comes_with_a_stick_is_ignored() {
 		let mut remap = remap();
 		let now = Instant::now();
-		remap.apply(0, now);
-		hold_back(&mut remap, now);
-
-		remap.reconnect();
-		let later = now + 10 * HOLD;
-		assert_eq!(remap.apply(BACK_FLAG, later), (0, HoldTransition::None));
+		remap.apply(0, false, now);
+		assert_eq!(remap.apply(BACK_FLAG, true, now), (0, HoldTransition::None));
+		assert_eq!(remap.apply(BACK_FLAG, false, now + 2 * HOLD), (0, HoldTransition::None));
 		assert_eq!(remap.next_deadline(), None);
+	}
+
+	#[test]
+	fn back_as_the_first_press_after_a_reconnect_works() {
+		let mut remap = remap();
+		let now = Instant::now();
+		remap.reconnect();
+		remap.apply(0, false, now);
+		hold_back(&mut remap, now);
+	}
+
+	#[test]
+	fn a_short_press_is_back() {
+		let mut remap = remap();
+		let now = Instant::now();
+		remap.apply(0, false, now);
+		remap.apply(BACK_FLAG, false, now);
+		assert_eq!(remap.apply(0, false, now), (BACK_FLAG, HoldTransition::None));
+		assert_eq!(remap.advance(now + TAP_DURATION), (0, HoldTransition::None));
+	}
+
+	#[test]
+	fn back_pressed_with_other_input_during_play_works() {
+		let mut remap = remap();
+		let now = Instant::now();
+		remap.apply(B_FLAG, false, now);
+		remap.apply(BACK_FLAG | B_FLAG, true, now);
 		assert_eq!(
-			remap.apply(BACK_FLAG | B_FLAG, later + 2 * HOLD),
-			(B_FLAG, HoldTransition::None)
+			remap.advance(now + HOLD),
+			(B_FLAG | SPECIAL_FLAG, HoldTransition::HomeActivated)
 		);
 	}
 
 	#[test]
-	fn a_back_button_held_from_the_start_is_not_home() {
+	fn a_long_hold_is_one_tap_of_home() {
 		let mut remap = remap();
 		let now = Instant::now();
-		assert_eq!(remap.apply(BACK_FLAG, now), (0, HoldTransition::None));
+		hold_back(&mut remap, now);
+		let later = now + 10 * HOLD;
+		assert_eq!(
+			remap.apply(BACK_FLAG | B_FLAG, false, later),
+			(B_FLAG, HoldTransition::None)
+		);
 		assert_eq!(remap.next_deadline(), None);
-		assert_eq!(remap.apply(0, now + HOLD), (0, HoldTransition::None));
-		hold_back(&mut remap, now + 2 * HOLD);
-	}
-
-	#[test]
-	fn back_works_again_after_its_release() {
-		let mut remap = remap();
-		let now = Instant::now();
-		remap.reconnect();
-		remap.apply(BACK_FLAG, now);
-		assert_eq!(remap.apply(0, now), (0, HoldTransition::None));
-		hold_back(&mut remap, now + HOLD);
-	}
-
-	#[test]
-	fn a_released_back_button_works_at_once_after_a_reconnect() {
-		let mut remap = remap();
-		let now = Instant::now();
-		remap.reconnect();
-		remap.apply(0, now);
-		remap.apply(BACK_FLAG, now);
-		assert_eq!(remap.apply(0, now), (BACK_FLAG, HoldTransition::None));
+		remap.apply(0, false, later);
+		hold_back(&mut remap, later);
 	}
 }
