@@ -2,23 +2,37 @@
 
 # Moonshine 🌙
 
-Moonshine lets you stream games from your PC to any device running [Moonlight](https://moonlight-stream.org/).
+Moonshine lets you stream games from your Linux PC to your phone, tablet, handheld, TV or another computer.
+Use it with [Nightjar](https://github.com/RamazanKara/nightjar) (recommended), with [Moonlight](https://moonlight-stream.org/), or [in the browser](#streaming-in-the-browser).
 Your keyboard, mouse, and controller inputs are sent back to the host so you can play games remotely as if you were sitting in front of it.
 
 ## Features
 
 - **Isolated streaming sessions**: Each stream runs in its own compositor, completely separate from your desktop environment. Your host PC can still be used for other things while you stream.
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
-- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for the browser stream.
+- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for Nightjar and the browser.
 - **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
-- **HDR10+ and Dolby Vision**: optionally tells the screen how bright each HDR picture is (`dynamic_hdr = true` in `[stream.video]`). Dolby Vision (profiles 8.1 and 10.1) is for Nightjar clients.
-- **Sharp coloured text without 4:4:4 hardware**: packs full-resolution colour into a normal HEVC or AV1 stream, for Nightjar clients.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
 - **Your game library**: Scanners find the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus, and your desktop applications.
 - **Gamepads per stream**: Each application runs in a sandbox that sees only the gamepads of its own stream.
 - **Web control panel**: Pair devices, manage applications, change settings and watch live stream statistics.
 - **Stream in the browser**: Play from the control panel in Chrome, Edge or Firefox, with nothing to install. On a fast network, the PyroWave codec gives the least delay.
+
+### More with Nightjar
+
+[Nightjar](https://github.com/RamazanKara/nightjar) is a free and open source client for Android, Windows, Linux, SteamOS, macOS, iOS, Apple TV and LG webOS. We recommend it, because Moonshine offers it functions that Moonlight does not have:
+
+- **Picture**: PyroWave for the least delay on a fast network, HDR10+ and Dolby Vision, and sharp coloured text without 4:4:4 hardware.
+- **Sound**: 7.1.4 and lossless audio, 7.1 surround on headphones, and a night mode.
+- **Mouse**: Your device draws the PC's cursor itself, so the pointer does not wait for the video.
+- **More devices**: Continue a running game on another device, or let guests join it.
+- **Clips**: Save the last moments of your game, or record it.
+- **Clipboard and files**: Share the clipboard, send files, and open shared folders.
+- **Control of the PC**: Pause the game, or put the PC to sleep, restart it or shut it down.
+- **Pairing with a QR code**, or with a one-time PIN.
+
+Some of these are off until you turn them on in Moonshine: see [TIPS.md](TIPS.md).
 
 ![The Moonshine control panel during a stream](assets/control-panel.png)
 
@@ -35,16 +49,18 @@ Your keyboard, mouse, and controller inputs are sent back to the host so you can
 
 1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
 1. **bubblewrap and unprivileged user namespaces**, for the [sandbox](#sandbox) that every application runs in. The packages install bubblewrap; `moonshine healthcheck` checks both.
+1. **PipeWire and WirePlumber**: each stream runs its own, for the sound. The packages install them.
 1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
-1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
+1. **A client**: [Nightjar](https://github.com/RamazanKara/nightjar#install) (recommended), Moonlight v6.0.0 or higher, or a browser. Older versions of Moonlight and its unofficial ports can have problems.
 
 ## Quick start
 
 1. Install Moonshine with the [install script](#installation).
 2. Open the [control panel](#control-panel) at http://localhost:47990 .
-3. In Moonlight, select the host (or add it by its IP address). Moonlight shows a PIN.
-4. Type the PIN on the Clients page of the control panel. For other ways to pair, see [Pairing with a client](#pairing-with-a-client).
-5. Select Steam (or a game) in Moonlight to start streaming.
+3. Install [Nightjar](https://github.com/RamazanKara/nightjar#install) on the device you want to play on.
+4. In Nightjar or Moonlight, select the host (or add it by its IP address). The client shows a PIN.
+5. Type the PIN on the Clients page of the control panel. For other ways to pair, such as a QR code, see [Pairing with a client](#pairing-with-a-client).
+6. Select Steam (or a game) in the client to start streaming.
 
 ## Installation
 
@@ -150,7 +166,7 @@ If your computer has a firewall (CachyOS turns on `ufw` by default), open these 
 | 5353 | UDP | Automatic discovery (optional: you can also add the computer by its IP address) |
 | 47990 | TCP and UDP | [Control panel](#control-panel) and [browser stream](#streaming-in-the-browser) on other devices (optional) |
 
-For example, with `ufw`, for Moonlight. Replace `192.168.1.0/24` with the address range of your network:
+For example, with `ufw`, for Nightjar and Moonlight. Replace `192.168.1.0/24` with the address range of your network:
 
 ```sh
 sudo ufw allow proto tcp from 192.168.1.0/24 to any port 47984,47989,48010 comment 'Moonshine'
@@ -195,7 +211,7 @@ It works in Chrome, Edge and Firefox.
 
 The advanced options set the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
 Turn on **Remember these options for this application** to use other options for one application, for example a lower resolution for a demanding game.
-**PyroWave** is a codec for the browser stream only: a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
+**PyroWave** is a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. Nightjar supports it too, Moonlight does not. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
 Only Chrome and Edge show HDR in HDR.
 **Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
 
@@ -204,6 +220,8 @@ Only Chrome and Edge show HDR in HDR.
 - To turn it off, set `streaming = false` in `[ui]`.
 
 ### Pairing with a client
+
+With Nightjar, you do not have to type a PIN on the host: select **Make a one-time PIN** on the Clients page of the control panel. Then scan the QR code with Nightjar, or copy the link into it. The code works once, for three minutes.
 
 Besides the Clients page of the control panel (see [Quick start](#quick-start)), you can click the notification on the host, or open http://localhost:47989/pin , and type the PIN there.
 To pair without a browser, see [TIPS.md](TIPS.md#pair-a-client-from-the-command-line).
@@ -254,7 +272,7 @@ Settings in the `[sandbox]` table:
 
 - `devices`: more device nodes for the applications, if the sandbox hides them.
 - `hide`: files and folders that the applications do not see. A folder is empty in the sandbox. A file cannot be opened. Moonshine reads this when it launches an application, and skips paths that do not exist.
-- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Moonlight and the control panel wait for the application to exit before they start the next stream.
+- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Clients and the control panel wait for the application to exit before they start the next stream.
 
 ```toml
 [sandbox]
@@ -268,7 +286,7 @@ See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the d
 
 ## Troubleshooting
 
-- Run `moonshine healthcheck` to check the GPU, codec support and ports. Add `--config ~/.config/moonshine/config.toml` to also check your configured ports and GPU.
+- Run `moonshine healthcheck` to check the GPU, codec support, sound, sandbox and ports. It reads `~/.config/moonshine/config.toml`; for another file, run `moonshine <file> healthcheck`.
 - Read the logs with `journalctl -u moonshine@$USER`, or on the Logs page of the control panel.
 - If an application does not start, see [Debug a failing application](TIPS.md#debug-a-failing-application).
 - When you report a bug, attach the report from the Logs page of the control panel.
@@ -279,9 +297,13 @@ See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the d
 
    Sunshine supports more platforms and has more features. Moonshine is Linux-only, and runs each stream in its own compositor instead of capturing your desktop.
 
-2. **Can I use Moonshine to stream to two clients simultaneously?**
+2. **Which client should I use?**
 
-   This is currently not a supported feature and not a focus of Moonshine. If you are interested in adding support for this, feel free to open an issue or discuss on [Discord](https://discord.com/invite/moonlight-stream-352065098472488960).
+   We recommend [Nightjar](#more-with-nightjar). Moonlight works too, with the functions that all GameStream hosts have.
+
+3. **Can I use Moonshine to stream to two clients simultaneously?**
+
+   Yes, if they play the same game: another paired device can join the running game, with up to four guests. Two different games at the same time are not supported. If you are interested in adding support for this, feel free to open an issue or discuss on [Discord](https://discord.com/invite/moonlight-stream-352065098472488960).
 
 ## Security
 
@@ -302,11 +324,12 @@ Moonshine's video codecs and its compositor are two projects of their own: [pixe
 This wouldn't have been possible without the incredible work by the people behind the following projects:
 
 1. [Moonlight](https://moonlight-stream.org/), without it there would be no client for Moonshine.
-2. [Sunshine](https://github.com/LizardByte/Sunshine), which laid a lot of the groundwork for the host part of the API.
-3. [Inputtino](https://github.com/games-on-whales/inputtino), for a thorough implementation of input devices.
-4. [magic-mirror](https://github.com/colinmarc/magic-mirror), for inspiration of using Vulkan and a Wayland compositor for headless streaming.
-5. [gamescope](https://github.com/ValveSoftware/gamescope), which ferriscope, Moonshine's compositor, is a port of.
-6. [PyroWave](https://github.com/Themaister/pyrowave), the wavelet codec that pixelforge and the browser stream use.
+2. [Nightjar](https://github.com/RamazanKara/nightjar) and its host Rubylight, for the functions that go beyond GameStream.
+3. [Sunshine](https://github.com/LizardByte/Sunshine), which laid a lot of the groundwork for the host part of the API.
+4. [Inputtino](https://github.com/games-on-whales/inputtino), for a thorough implementation of input devices.
+5. [magic-mirror](https://github.com/colinmarc/magic-mirror), for inspiration of using Vulkan and a Wayland compositor for headless streaming.
+6. [gamescope](https://github.com/ValveSoftware/gamescope), which ferriscope, Moonshine's compositor, is a port of.
+7. [PyroWave](https://github.com/Themaister/pyrowave), the wavelet codec that pixelforge uses.
 
 ## License
 
