@@ -17,12 +17,17 @@ use super::stream_requests::StreamRequests;
 use super::{ControlMessage, FeedbackCommand, build_hdr_mode_payload, build_termination_payload, encode_control};
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::frame::{HdrMetadata, HdrModeState};
+use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
 
 /// Graceful end of the stream (`NVST_DISCONN_SERVER_TERMINATED_CLOSED`), which clients show
 /// without an error.
 const TERMINATED: u32 = 0x80030023;
+
+/// An end that clients show as "Something went wrong on your host PC when starting the stream"
+/// (`NVST_DISCONN_SERVER_VFP_PROTECTED_CONTENT`): the only code with a message that fits.
+const START_FAILED: u32 = 0x800e9302;
 
 pub(crate) struct Client {
 	/// The client, for the log.
@@ -248,12 +253,13 @@ impl Client {
 		tracing::debug!("Sent HDR mode to {}: enabled={}", self.name, state.enabled);
 	}
 
-	/// Tell the client that the stream ended without an error.
-	pub(crate) fn send_termination(&mut self, host: &mut Host) {
-		self.send(
-			host,
-			&build_termination_payload(TERMINATED),
-			PacketMode::ReliableSequenced,
-		);
+	/// Tell the client that the stream ended: without an error, or because the application did not
+	/// start.
+	pub(crate) fn send_termination(&mut self, host: &mut Host, reason: Option<SessionShutdownReason>) {
+		let code = match reason {
+			Some(SessionShutdownReason::ApplicationFailed) => START_FAILED,
+			_ => TERMINATED,
+		};
+		self.send(host, &build_termination_payload(code), PacketMode::ReliableSequenced);
 	}
 }

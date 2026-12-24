@@ -237,6 +237,8 @@ pub(crate) struct ApplicationContext {
 	pub session_name: String,
 	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
 	pub device_name: String,
+	/// The number of the client's pads, which the application's start waits for.
+	pub gamepads: usize,
 }
 
 /// An application in its sandbox. Dropping it stops the application.
@@ -288,6 +290,7 @@ impl Application {
 				host_gamepads: config.host_gamepads,
 				steam_integration: config.steam_integration,
 				launch_timeout: Duration::from_secs(config.launch_timeout_secs),
+				gamepads: context.gamepads,
 				profile_home,
 			},
 			stop,
@@ -542,6 +545,7 @@ mod tests {
 			sandbox: Default::default(),
 			session_name: "moonshine".to_string(),
 			device_name: "moonshine".to_string(),
+			gamepads: 0,
 		}
 	}
 

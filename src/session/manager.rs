@@ -147,6 +147,8 @@ pub enum SessionShutdownReason {
 	UserStopped,
 	/// The launched application exited.
 	ApplicationStopped,
+	/// The launched application exited right after its start.
+	ApplicationFailed,
 	/// Video packet handler stopped unexpectedly.
 	VideoPacketHandlerStopped,
 	/// Video encoder stopped unexpectedly.

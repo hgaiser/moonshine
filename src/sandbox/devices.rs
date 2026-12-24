@@ -19,10 +19,49 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rustix::fs::inotify;
 
 use super::{device_helper, hostdev};
+
+/// How long the application's start waits for the client's pads. A client can report a pad that it
+/// does not have: Moonlight without multiple controllers always reports one.
+const PADS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A pad's nodes are complete when no other node came for this long.
+const PADS_SETTLE: Duration = Duration::from_millis(50);
+
+/// The start of the application, held until the client's pads are in the sandbox: some games only
+/// look for pads when they start. Dropping it means that the application does not start.
+pub(super) struct HeldStart {
+	/// The init's go (see [`super::init`]).
+	go: OwnedFd,
+	/// The number of pads to wait for.
+	pads: usize,
+	deadline: Instant,
+	/// When the application started.
+	started: Arc<OnceLock<Instant>>,
+}
+
+impl HeldStart {
+	pub fn new(go: OwnedFd, pads: usize, started: Arc<OnceLock<Instant>>) -> Self {
+		Self {
+			go,
+			pads,
+			deadline: Instant::now() + PADS_TIMEOUT,
+			started,
+		}
+	}
+
+	fn release(self) {
+		let _ = self.started.set(Instant::now());
+		if let Err(e) = rustix::io::write(&self.go, b"1") {
+			tracing::error!("Failed to start the application in the sandbox: {e}");
+		}
+	}
+}
 
 /// Runs on its own thread until it is dropped.
 pub(super) struct DeviceTask {
@@ -35,21 +74,33 @@ impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started. `others_virtual` is for a
 	/// sandbox with the real `/dev/uinput`: the virtual controllers that were there before it.
+	/// `held` is the application's start: without the task, it does not wait for pads.
 	pub fn start(
 		tag: String,
 		helper: OwnedFd,
 		host_gamepads: bool,
 		others_virtual: Option<BTreeSet<String>>,
 		bound: Vec<String>,
-	) -> Result<Self, ()> {
-		let watch = Watch::new("/dev").map_err(|e| {
+		held: HeldStart,
+	) -> Option<Self> {
+		let watch = Watch::new("/dev").inspect_err(|e| {
 			tracing::error!(
 				"Failed to watch /dev, so the application gets no gamepads: {e}. A security policy \
 				 (SELinux, AppArmor) can forbid it, or fs.inotify.max_user_instances is too low."
 			);
-		})?;
-		let (stop_rx, stop_tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-			.map_err(|e| tracing::error!("Failed to create a pipe: {e}"))?;
+		});
+		let pipe = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+			.inspect_err(|e| tracing::error!("Failed to create a pipe: {e}"));
+		let (Ok(watch), Ok((stop_rx, stop_tx))) = (watch, pipe) else {
+			held.release();
+			return None;
+		};
+		let held = if held.pads == 0 {
+			held.release();
+			None
+		} else {
+			Some(held)
+		};
 		let thread = std::thread::Builder::new()
 			.name("sandbox-devices".to_string())
 			.spawn(move || {
@@ -60,10 +111,11 @@ impl DeviceTask {
 					others_virtual,
 					present: bound.into_iter().collect(),
 				}
-				.run(watch, &stop_rx);
+				.run(watch, &stop_rx, held);
 			})
-			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))?;
-		Ok(Self {
+			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))
+			.ok()?;
+		Some(Self {
 			stop: Some(stop_tx),
 			thread: Some(thread),
 		})
@@ -93,13 +145,32 @@ struct Task {
 }
 
 impl Task {
-	fn run(mut self, mut watch: Watch, stop: &OwnedFd) {
+	fn run(mut self, mut watch: Watch, stop: &OwnedFd, mut held: Option<HeldStart>) {
 		self.apply(watch.scan());
 		loop {
 			use rustix::event::{PollFd, PollFlags, poll};
 
+			// With all pads there, the application starts when no other node comes for a moment.
+			let ready = held.as_ref().is_some_and(|held| self.complete_pads() >= held.pads);
+			let wait = held.as_ref().map(|held| {
+				let left = held.deadline.saturating_duration_since(Instant::now());
+				if ready { left.min(PADS_SETTLE) } else { left }
+			});
+			let wait = wait.and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
+
 			let mut fds = [PollFd::new(&watch.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
-			match poll(&mut fds, None) {
+			match poll(&mut fds, wait.as_ref()) {
+				Ok(0) => {
+					if !ready {
+						tracing::info!(
+							"The client's gamepads did not all come; starting the application without them."
+						);
+					}
+					if let Some(held) = held.take() {
+						held.release();
+					}
+					continue;
+				},
 				Ok(_) => {},
 				Err(rustix::io::Errno::INTR) => continue,
 				Err(e) => {
@@ -112,6 +183,31 @@ impl Task {
 			}
 			self.apply(watch.read());
 		}
+	}
+
+	/// The number of the session's pads whose nodes are all in the sandbox.
+	fn complete_pads(&self) -> usize {
+		let hid_devices: BTreeSet<PathBuf> = (self.present.iter())
+			.filter_map(|node| {
+				let device = sysfs_of(node)?.join("device");
+				// An input device is below its HID device.
+				let hid = if node.starts_with("/dev/input/") {
+					device.join("device")
+				} else {
+					device
+				};
+				let ours = hid_phys_of(&hid).is_some_and(|phys| phys.starts_with(&self.tag));
+				ours.then(|| std::fs::canonicalize(hid).ok()).flatten()
+			})
+			.collect();
+		(hid_devices.iter())
+			.filter(|hid| {
+				let nodes = hid_nodes(hid);
+				// A pad's driver can need some time between the hidraw node and the input nodes.
+				(nodes.iter().any(|node| node.starts_with("/dev/input/event")) || is_only_hidraw(hid))
+					&& nodes.iter().all(|node| self.present.contains(node))
+			})
+			.count()
 	}
 
 	fn apply(&mut self, changes: Vec<Change>) {
@@ -345,10 +441,39 @@ fn input_phys(node: &Path) -> Option<String> {
 
 /// `HID_PHYS` of a `hidraw` node's HID device (`<sysfs node>/device/uevent`).
 fn hid_phys(node: &Path) -> Option<String> {
-	let uevent = std::fs::read_to_string(node.join("device/uevent")).ok()?;
+	hid_phys_of(&node.join("device"))
+}
+
+/// The nodes that the sandbox gets of a HID device.
+fn hid_nodes(hid: &Path) -> Vec<String> {
+	let entries = |folder: PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten();
+	let name = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
+	let hidraw = entries(hid.join("hidraw")).map(|entry| format!("/dev/{}", name(entry)));
+	let inputs = entries(hid.join("input"))
+		.flat_map(|input| entries(input.path()))
+		.map(name)
+		.filter(|name| name.starts_with("event") || name.starts_with("js"))
+		.map(|name| format!("/dev/input/{name}"));
+	hidraw.chain(inputs).collect()
+}
+
+/// Whether a pad gets no input nodes: the kernel has no driver for the Steam Controller (2026).
+/// Steam and SDL use its hidraw node.
+fn is_only_hidraw(hid: &Path) -> bool {
+	hid_property(hid, "HID_ID=").is_some_and(|id| id.split(':').nth(1) == Some(hostdev::VALVE_VENDOR))
+}
+
+/// `HID_PHYS` of a HID device's sysfs folder.
+fn hid_phys_of(hid: &Path) -> Option<String> {
+	hid_property(hid, "HID_PHYS=")
+}
+
+/// A line of a HID device's `uevent`, without its `name`.
+fn hid_property(hid: &Path, name: &str) -> Option<String> {
+	let uevent = std::fs::read_to_string(hid.join("uevent")).ok()?;
 	uevent
 		.lines()
-		.find_map(|line| line.strip_prefix("HID_PHYS="))
+		.find_map(|line| line.strip_prefix(name))
 		.map(str::to_string)
 }
 

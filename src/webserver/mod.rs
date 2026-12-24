@@ -1222,6 +1222,13 @@ impl Webserver {
 			application.profile = Some(profile);
 		}
 
+		// The gamepads of a device that may not use them never come.
+		let permissions = self.device_permissions(&peer_cert_fingerprint);
+		let gamepads = if permissions.allows(Permissions::CONTROLLER) {
+			request.gamepads
+		} else {
+			0
+		};
 		let initialize_result = self
 			.session_manager
 			.initialize_session(SessionContext {
@@ -1235,6 +1242,7 @@ impl Webserver {
 				audio_channel_mask: request.audio_channel_mask,
 				surround_params: request.surround_params,
 				hdr: request.hdr && limits.hdr,
+				gamepads,
 				extensions: request.extensions,
 			})
 			.await;
@@ -1242,7 +1250,6 @@ impl Webserver {
 		if initialize_result.is_err() {
 			return xml_error(400, "Failed to start session");
 		}
-		let permissions = self.device_permissions(&peer_cert_fingerprint);
 		self.session_manager
 			.set_session_client(peer_cert_fingerprint, permissions)
 			.await;

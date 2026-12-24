@@ -147,6 +147,9 @@ pub struct SessionContext {
 	/// If true, the compositor will be launched with HDR support.
 	pub hdr: bool,
 
+	/// The number of gamepads that the client reports at launch.
+	pub gamepads: usize,
+
 	/// The protocol extensions the client asked for at launch.
 	pub extensions: crate::extensions::LaunchExtensions,
 }
@@ -307,6 +310,7 @@ impl InitializedSession {
 				sandbox,
 				session_name,
 				device_name,
+				gamepads: context.gamepads,
 			},
 			stop,
 		)

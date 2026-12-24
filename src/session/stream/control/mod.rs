@@ -633,7 +633,7 @@ async fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) {
 
 /// End a guest's streams, and tell its device the stream ended without an error.
 fn end_guest(host: &mut Host, peer_id: tokio_enet::PeerId, mut guest: ConnectedGuest, reason: SessionShutdownReason) {
-	guest.client.send_termination(host);
+	guest.client.send_termination(host, None);
 	guest.link.end(reason);
 	if let Some(peer) = host.peer_mut(peer_id) {
 		peer.disconnect_later(0);
@@ -760,7 +760,7 @@ async fn run_control_loop(
 			// The cursor and the frame timing go back to the session, for the browser.
 			features.left();
 			owner.stream.reset();
-			owner.send_termination(&mut host);
+			owner.send_termination(&mut host, None);
 			owner.peer = None;
 		}
 
@@ -939,8 +939,8 @@ async fn run_control_loop(
 	owner.stream.reset();
 	tracing::debug!("Control stream stopped.");
 
-	// Notify the client of graceful termination before closing the connection.
-	owner.send_termination(&mut host);
+	// Tell the client why the stream ended before closing the connection.
+	owner.send_termination(&mut host, stop_session_manager.shutdown_reason());
 	for (peer_id, guest) in guests.drain() {
 		end_guest(&mut host, peer_id, guest, SessionShutdownReason::ManagerShutdown);
 	}

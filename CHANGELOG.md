@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A stream starts about two seconds sooner: Moonshine no longer waits to see if the application exits right away. If it does, the stream ends with an error.
 - The systemd service starts with `multi-user.target`, not `default.target`, so it does not start in special boots such as a system update. Existing installations keep the old target; to change it, run `sudo systemctl reenable moonshine@$USER` (#304)
 - The NixOS flake module now uses the packaged `moonshine@<user>.service` template. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`.
 - A pad that the client reports as a Steam pad now shows as a Steam Controller, not as an Xbox pad. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad.
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Start the application when the client's gamepads are ready, for games that only look for them at their start. It waits two seconds at most (#311)
 - Scroll at a normal speed in a nested desktop, such as KDE Plasma: it was 15 times too slow (#307)
 - Wait five seconds before systemd restarts Moonshine, so it also starts when the GPU driver is slow at boot, @repparw (#341)
 - Applications that send a notification, such as Heroic, no longer wait for minutes in the sandbox when KDE Plasma is installed (#305).

@@ -739,6 +739,7 @@ async fn run_benchmark(
 		audio_channel_mask: 0x3,
 		surround_params: None,
 		hdr: args.hdr,
+		gamepads: 0,
 		extensions: Default::default(),
 	};
 
