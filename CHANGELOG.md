@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Start the application when the client's gamepads are ready, for games that only look for them at their start. It waits two seconds at most (#311)
+- No more black frames on AMD cards with Mesa 26.3 or later, about every two seconds with some applications (#314)
 - The EA app no longer closes when it shows a notification on an NVIDIA card. Other apps with more than one Vulkan instance could crash in the same way.
 - Show windows with their own shadow, such as Lutris, at the corner of the screen: they were moved, with a part cut off.
 - Scroll at a normal speed in a nested desktop, such as KDE Plasma: it was 15 times too slow (#307)
