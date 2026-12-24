@@ -781,6 +781,12 @@ impl GamepadSlot {
 		}
 	}
 
+	/// The client announced this pad again: let go of what its last connection held.
+	fn reconnect(&mut self) {
+		self.remap.reconnect();
+		self.gamepad.set_pressed(0);
+	}
+
 	/// Apply button flags through the remap layer. Returns any transition.
 	fn apply_buttons(&mut self, flags: u32, now: Instant) -> HoldTransition {
 		let (remapped, transition) = self.remap.apply(flags, now);
@@ -930,6 +936,7 @@ async fn run_gamepad_handler(
 					}
 					if let Some(slot) = gamepads[idx].as_mut() {
 						slot.gamepad.set_capabilities(&gamepad);
+						slot.reconnect();
 					}
 					gamepads[idx].is_none()
 				};
