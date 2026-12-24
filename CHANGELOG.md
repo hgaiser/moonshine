@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Each session now runs its own PipeWire and WirePlumber (0.4 or later) instead of Moonshine's PulseAudio server. The packages install them.
 - A stream starts about two seconds sooner: Moonshine no longer waits to see if the application exits right away. If it does, the stream ends with an error.
 - The systemd service starts with `multi-user.target`, not `default.target`, so it does not start in special boots such as a system update. Existing installations keep the old target; to change it, run `sudo systemctl reenable moonshine@$USER` (#304)
 - The NixOS flake module now uses the packaged `moonshine@<user>.service` template. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`.

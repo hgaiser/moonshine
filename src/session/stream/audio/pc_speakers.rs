@@ -273,7 +273,7 @@ mod tests {
 	use super::*;
 
 	/// The sound plays on a real PipeWire (a session's own, here, as the "PC's"): a tone that goes
-	/// into the tee comes out of that PipeWire's sink. Skipped without pipewire and WirePlumber 0.5.
+	/// into the tee comes out of that PipeWire's sink. Skipped without pipewire and WirePlumber.
 	#[test]
 	fn the_sound_plays_on_a_pipewire() {
 		use crate::session::manager::SessionShutdownReason;

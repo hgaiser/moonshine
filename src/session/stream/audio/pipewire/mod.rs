@@ -1,5 +1,5 @@
 //! The session's own PipeWire: the applications' audio server. The host needs PipeWire and
-//! WirePlumber 0.5 or later (the health check checks them).
+//! WirePlumber 0.4 or later (the health check checks them).
 //!
 //! Each session runs a `pipewire` and a `wireplumber` of its own (see [`daemon`]). Native PipeWire,
 //! PulseAudio, ALSA (through the PipeWire ALSA plugin) and JACK applications all reach it, with no
@@ -150,7 +150,7 @@ mod tests {
 
 	/// The whole path on a real PipeWire: the clients' samples reach the clock, also after the
 	/// graph was idle, an application that records is seen, and a 7.1 sink replaces a stereo one.
-	/// About 25 s: run it with `--ignored`. Needs pipewire and WirePlumber 0.5.
+	/// About 25 s: run it with `--ignored`. Needs pipewire and WirePlumber.
 	#[test]
 	#[ignore]
 	fn the_session_pipewire_carries_the_sound() {
@@ -280,7 +280,7 @@ mod tests {
 
 	/// Haptics that a game plays on a pad's card leave in blocks of 1 ms, one each 1 ms, and the
 	/// session's sound keeps its own cycle. About 10 s: run it with `--ignored`. Needs pipewire,
-	/// WirePlumber 0.5 and `pacat`.
+	/// WirePlumber and `pacat`.
 	#[test]
 	#[ignore]
 	fn a_pads_haptics_leave_each_millisecond() {

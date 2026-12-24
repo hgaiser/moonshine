@@ -9,8 +9,8 @@
 //!   is `<session>/pipewire-0`, and the PulseAudio socket is `<session>/pulse/native`.
 //! - `wireplumber` links the applications' streams to Moonshine's sink and microphone. Its
 //!   profile has no device monitors, so it does not open the computer's sound cards, cameras or
-//!   Bluetooth devices. WirePlumber before 0.5 does not read this profile, so the health check
-//!   fails for it, and a session does not start with it.
+//!   Bluetooth devices. WirePlumber 0.4 (Ubuntu 24.04) reads Lua files instead of the profile, so
+//!   the folder has both: each version ignores the other's.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The oldest WirePlumber whose configuration Moonshine can give (SPA-JSON, 0.5).
-const MIN_WIREPLUMBER: (u32, u32) = (0, 5);
+/// The oldest WirePlumber whose configuration Moonshine can give.
+const MIN_WIREPLUMBER: (u32, u32) = (0, 4);
 
 /// How long `pipewire` has to create its socket.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,6 +109,24 @@ wireplumber.profiles = {
 }
 "#;
 
+/// The same for WirePlumber 0.4: these replace its own files of the same name, which enable the
+/// device monitors.
+const WIREPLUMBER_04_CONF: [(&str, &str); 2] = [
+	(
+		"main.lua.d",
+		r#"-- Moonshine's WirePlumber 0.4 for one session. Moonshine writes this file at each session.
+load_module("metadata")
+default_access.properties["enable-flatpak-portal"] = false
+default_access.enable()
+device_defaults.enable()
+stream_defaults.enable()
+load_script("intended-roles.lua")
+load_script("suspend-node.lua")
+"#,
+	),
+	("bluetooth.lua.d", "-- Moonshine's session has no Bluetooth devices.\n"),
+];
+
 /// Where the session's PipeWire keeps its files.
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
@@ -151,12 +169,18 @@ impl Layout {
 
 	/// Write the configuration, and remove the sockets of an earlier session.
 	fn prepare(&self) -> std::io::Result<()> {
-		let wireplumber_dir = self.config_home().join("wireplumber").join("wireplumber.conf.d");
+		let wireplumber_home = self.config_home().join("wireplumber");
+		let wireplumber_dir = wireplumber_home.join("wireplumber.conf.d");
 		std::fs::create_dir_all(&wireplumber_dir)?;
 		std::fs::create_dir_all(self.state_home())?;
 		std::fs::create_dir_all(self.runtime_dir.join("pulse"))?;
 		std::fs::write(self.pipewire_conf(), PIPEWIRE_CONF)?;
 		std::fs::write(wireplumber_dir.join("99-moonshine.conf"), WIREPLUMBER_CONF)?;
+		for (dir, conf) in WIREPLUMBER_04_CONF {
+			let dir = wireplumber_home.join(dir);
+			std::fs::create_dir_all(&dir)?;
+			std::fs::write(dir.join("90-enable-all.lua"), conf)?;
+		}
 		for stale in [
 			self.socket(),
 			self.runtime_dir.join("pipewire-0.lock"),
@@ -388,6 +412,9 @@ mod tests {
 	fn the_profile_turns_the_device_monitors_off() {
 		for monitor in ["monitor.alsa", "monitor.bluez", "monitor.v4l2", "monitor.libcamera"] {
 			assert!(WIREPLUMBER_CONF.contains(&format!("{monitor} = disabled")), "{monitor}");
+		}
+		for (dir, conf) in WIREPLUMBER_04_CONF {
+			assert!(!conf.contains("monitor"), "{dir}");
 		}
 		assert!(!PIPEWIRE_CONF.contains("api.alsa"));
 	}

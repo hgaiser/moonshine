@@ -73,7 +73,7 @@ overrides:
       - xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
-      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      # Each session runs its own PipeWire and WirePlumber for its audio.
       - pipewire
       - wireplumber
   rpm:
@@ -89,6 +89,6 @@ overrides:
       - xorg-x11-server-Xwayland
       # Moonshine starts every application in a bubblewrap sandbox.
       - bubblewrap
-      # Each session runs its own PipeWire and WirePlumber (0.5 or later) for its audio.
+      # Each session runs its own PipeWire and WirePlumber for its audio.
       - pipewire
       - wireplumber

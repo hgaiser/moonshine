@@ -564,7 +564,7 @@ impl AudioStream {
 				.and_then(|result| result)
 				.map_err(|e| {
 					tracing::error!(
-						"The session's PipeWire did not start: {e}. Moonshine needs pipewire and wireplumber 0.5 or later; run `moonshine --healthcheck`."
+						"The session's PipeWire did not start: {e}. Moonshine needs pipewire and wireplumber 0.4 or later; run `moonshine healthcheck`."
 					)
 				})?
 		};
