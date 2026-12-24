@@ -100,6 +100,10 @@ pub struct StreamRequest {
 	/// Audio channels for a new session: 2, 6 (5.1) or 8 (7.1).
 	#[serde(default = "stereo")]
 	pub audio_channels: u8,
+	/// Maximum video datagrams to send per burst interval, for browsers whose QUIC stack has a
+	/// small inbound datagram queue (Firefox before neqo 0.30, including 153 ESR).
+	#[serde(default)]
+	pub max_datagram_burst: Option<u16>,
 }
 
 fn stereo() -> u8 {
@@ -203,6 +207,15 @@ const RATE_REFRESH: Duration = Duration::from_secs(1);
 
 /// The longest the sender waits for room for one frame before it drops it.
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(500);
+
+/// Burst limit for browsers whose QUIC stack drops inbound datagrams past a 10-packet per-batch
+/// queue (Firefox before neqo 0.30 / PR #3761, including Firefox 153 ESR). Keeping bursts at 6
+/// leaves enough headroom that even two coalesced bursts (12 packets) drop at most 2, which
+/// `MIN_PARITY_SHARDS` (2) rebuilds without frame loss.
+const SMALL_BURST_DATAGRAMS: usize = 6;
+
+/// Minimum spacing between small bursts when pacing is active.
+const SMALL_BURST_INTERVAL: Duration = Duration::from_millis(1);
 
 /// The largest control message from the browser.
 const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
@@ -523,6 +536,7 @@ async fn session<B: Backend>(
 		return;
 	}
 
+	let user_agent = request.user_agent().map(str::to_owned);
 	let connection = match request.accept().await {
 		Ok(connection) => connection,
 		Err(e) => {
@@ -556,6 +570,11 @@ async fn session<B: Backend>(
 		_ => return,
 	};
 
+	let burst_limit = request
+		.max_datagram_burst
+		.map(usize::from)
+		.filter(|&limit| limit > 0)
+		.or_else(|| firefox_needs_pacing(user_agent.as_deref()).then_some(SMALL_BURST_DATAGRAMS));
 	tracing::info!("A browser at {peer} starts a stream: {request:?}");
 	let link = match backend.start_stream(request).await {
 		Ok(link) => link,
@@ -574,8 +593,56 @@ async fn session<B: Backend>(
 		return;
 	}
 
-	run(connection, send, recv, link, webtransport).await;
+	run(connection, send, recv, link, webtransport, burst_limit).await;
 	tracing::info!("The browser stream from {peer} ended.");
+}
+
+/// Whether `User-Agent` identifies a Firefox build before neqo 0.30 (PR #3761, which removed the
+/// hardcoded 10-datagram inbound QUIC queue limit).
+fn firefox_needs_pacing(user_agent: Option<&str>) -> bool {
+	let Some(ua) = user_agent else { return false };
+	let Some(rest) = ua.split("Firefox/").nth(1) else {
+		return false;
+	};
+	let major: u32 = rest.bytes().take_while(u8::is_ascii_digit).fold(0u32, |acc, b| {
+		acc.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+	});
+	major > 0 && major < 158
+}
+
+/// Limits how many datagrams go into QUIC in a single burst interval, preventing `recvmmsg`
+/// batches from overflowing Firefox's pre-neqo-0.30 10-datagram inbound queue.
+struct BurstPacer {
+	limit: usize,
+	interval: Duration,
+	sent: usize,
+	window_start: Instant,
+}
+
+impl BurstPacer {
+	fn new(limit: usize, interval: Duration) -> Self {
+		Self {
+			limit: limit.max(1),
+			interval,
+			sent: 0,
+			window_start: Instant::now(),
+		}
+	}
+
+	async fn pace(&mut self) {
+		if self.window_start.elapsed() >= self.interval {
+			self.sent = 0;
+			self.window_start = Instant::now();
+		}
+		if self.sent >= self.limit {
+			if let Some(wait) = self.interval.checked_sub(self.window_start.elapsed()) {
+				tokio::time::sleep(wait).await;
+			}
+			self.sent = 0;
+			self.window_start = Instant::now();
+		}
+		self.sent += 1;
+	}
 }
 
 async fn run(
@@ -584,6 +651,7 @@ async fn run(
 	recv: RecvStream,
 	mut link: StreamLink,
 	webtransport: Arc<WebTransport>,
+	burst_limit: Option<usize>,
 ) {
 	// The control stream from the browser: commands go to the backend, pings come back here.
 	let (pong_tx, mut pong_rx) = mpsc::channel::<f64>(16);
@@ -600,6 +668,22 @@ async fn run(
 	// A new peer address (a NAT rebinding) can give the connection a new controller, without the
 	// rate: quinn keeps the old one only for an IPv4 peer, and ours are IPv4-mapped IPv6. So set
 	// the rate again from time to time.
+	let mut pacer = burst_limit.map(|limit| BurstPacer::new(limit, SMALL_BURST_INTERVAL));
+	if let Some(limit) = burst_limit {
+		tracing::info!(
+			limit,
+			interval_ms = SMALL_BURST_INTERVAL.as_millis() as u64,
+			"Pacing browser video datagrams into small bursts."
+		);
+	}
+	tracing::debug!(
+		codec = ?link.params.codec,
+		bitrate_kbps = link.params.bitrate_kbps,
+		fec_percent = link.params.fec_percent,
+		max_datagram = ?connection.max_datagram_size(),
+		burst_limit = ?burst_limit,
+		"Browser stream started."
+	);
 	let mut rate_set_at = Instant::now();
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
@@ -624,7 +708,7 @@ async fn run(
 				if skip_until_key_frame && !frame.key_frame {
 					continue;
 				}
-				match send_frame(&connection, &frame, average_frame, &webtransport, &mut fec).await {
+				match send_frame(&connection, &frame, average_frame, &webtransport, &mut fec, pacer.as_mut()).await {
 					Ok(true) => skip_until_key_frame = false,
 					Ok(false) => {
 						// The frame did not fit: everything after it is useless until a key frame.
@@ -712,6 +796,7 @@ async fn send_frame(
 	average_frame: usize,
 	webtransport: &WebTransport,
 	fec: &mut Fec,
+	mut pacer: Option<&mut BurstPacer>,
 ) -> Result<bool, ()> {
 	let max_datagram = connection.max_datagram_size().ok_or(())?;
 	if max_datagram <= VIDEO_HEADER {
@@ -746,10 +831,21 @@ async fn send_frame(
 	}
 
 	for datagram in datagrams {
+		if let Some(pacer) = pacer.as_deref_mut() {
+			pacer.pace().await;
+		}
 		match connection.send_datagram(datagram) {
 			Ok(()) => {},
 			// The path's datagram size shrank since the shards were cut: the next frame fits.
-			Err(SendDatagramError::TooLarge) => return Ok(false),
+			Err(SendDatagramError::TooLarge) => {
+				tracing::debug!(
+					frame = frame.number,
+					bytes = frame.data.len(),
+					max_datagram,
+					"Dropped a video frame: datagram exceeded path MTU."
+				);
+				return Ok(false);
+			},
 			Err(_) => return Err(()),
 		}
 	}
@@ -964,6 +1060,23 @@ mod tests {
 		let proxied = webtransport.issue_token(None, None).unwrap().token;
 		assert!(webtransport.redeem(&proxied, "100.64.0.9".parse().unwrap()));
 		assert!(!webtransport.redeem(&proxied, "100.64.0.9".parse().unwrap()));
+	}
+
+	#[test]
+	fn firefox_user_agent_pacing_detection() {
+		assert!(firefox_needs_pacing(Some(
+			"Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0"
+		)));
+		assert!(firefox_needs_pacing(Some(
+			"Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+		)));
+		assert!(!firefox_needs_pacing(Some(
+			"Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0"
+		)));
+		assert!(!firefox_needs_pacing(Some(
+			"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36"
+		)));
+		assert!(!firefox_needs_pacing(None));
 	}
 
 	/// Writes test vectors for `ui/tests/fec.mjs`, which checks the browser's decoder against
