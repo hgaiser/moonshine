@@ -469,6 +469,10 @@ Other compositors work the same way, for example `["/usr/bin/sway"]`.
 
 - Leave `steam_integration` off. With it on, only Steam windows get focus and keyboard input.
 - Run the nested compositor as a Wayland client, not as an X11 client. Moonshine gives a Wayland window the resolution of the stream, but it keeps an X11 window at the size the window asks for. The X11 backend of COSMIC asks for 1280x800, so the desktop stays at that size. `COSMIC_BACKEND = "winit"` makes COSMIC use its Wayland backend.
+- Screen sharing and screen recording go through the session's own PipeWire, not through your desktop's.
+- Tasks that need an administrator do not work, such as `sudo` or a system-wide Flatpak installation: the sandbox does not allow programs to get more rights, and there is no password prompt. Do them outside the stream, for example over SSH. Flatpak installations with `--user` do not need this.
+- Flatpak applications cannot use the document portal, which gives them files outside their own folders. Give an application the folder instead, for example `flatpak override --user --filesystem=~/Documents <application>`.
+- KDE Plasma's settings show no mouse or touchpad: the client sends the input, so change the speed there.
 
 ### Limit the stream of one application
 
