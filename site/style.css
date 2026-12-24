@@ -41,6 +41,20 @@ header::before{content:"";position:absolute;z-index:1;inset:0 50% 0 0;background
  .hero img{position:static;height:auto;aspect-ratio:auto}
 }
 
+/* Wide screens: a wider scene instead of a larger one, and the text in the page's column. */
+@media(min-width:2100px){
+ :root{--z:1.15;--art:5px}
+ header nav,.say,main,footer{zoom:var(--z)}
+ header nav{padding-inline:calc(50% - var(--half,590px))}
+ .say{padding:118px 0 0 calc(50% - 590px);width:calc(50% + 10px)}
+ .say h1{font-size:64px}.say p{max-width:46ch}
+ .hero{aspect-ratio:auto;height:calc(144*var(--art))}
+ .hero::before{content:"";position:absolute;z-index:1;inset:0 50% 0 calc(50% - 1000px*var(--z));background:linear-gradient(90deg,#07051a00,#07051acc 40% 60%,#07051a00)}
+ header::before{display:none}
+ header:has(.hero) nav{position:absolute;inset:0 0 auto}
+}
+@media(min-width:2900px){:root{--z:1.3;--art:6px}}
+
 .desk{background:var(--deep)}
 .trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,4vw,56px);margin-top:52px}
 .trio svg{width:100%;height:auto;shape-rendering:crispEdges;margin-bottom:20px}
