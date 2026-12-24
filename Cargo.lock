@@ -1429,9 +1429,9 @@ dependencies = [
 
 [[package]]
 name = "ferriscope"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd0e1a1cb7c5ff1febe4a75b5b1d9675bb2308a2d27adf4df997ab5f6211f989"
+checksum = "91577e76e79af4b414b259006ce5047d39d63f3740988430e57d369ed0548ced"
 dependencies = [
  "bitflags",
  "ferriscope-smithay",
