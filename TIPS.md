@@ -20,12 +20,21 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Use Gamescope with the client's resolution](#use-gamescope-with-the-clients-resolution)
 - **Host**
   - [Prevent the host from suspending while streaming](#prevent-the-host-from-suspending-while-streaming)
-  - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Put the host to sleep, restart or shut it down from a client](#put-the-host-to-sleep-restart-or-shut-it-down-from-a-client)
+  - [Send files to and from a client](#send-files-to-and-from-a-client)
+  - [Save clips of your game (Stream DVR)](#save-clips-of-your-game-stream-dvr)
+  - [Night mode for quiet listening](#night-mode-for-quiet-listening)
+  - [Surround sound on headphones](#surround-sound-on-headphones)
+  - [Share folders with clients](#share-folders-with-clients)
+  - [Pause the game from a client](#pause-the-game-from-a-client)
   - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
+  - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Limit the stream of one application](#limit-the-stream-of-one-application)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
   - [Open the control panel through a reverse proxy](#open-the-control-panel-through-a-reverse-proxy)
+  - [Close a game from another device](#close-a-game-from-another-device)
   - [Pair a client from the command line](#pair-a-client-from-the-command-line)
 
 ## Steam and launchers
