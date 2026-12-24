@@ -259,9 +259,8 @@ fn pack(width: u32, height: u32) -> u64 {
 /// positive up or right) as wheel notches in the Wayland `wl_pointer.axis`
 /// sign convention (positive down or right), so the vertical sign is flipped.
 ///
-/// ferriscope expands a notch to exactly one continuous `wl_pointer.axis` unit
-/// and 120 `axis_value120`, matching gamescope (`wlserver_mousewheel`,
-/// `wlserver.cpp:3131-3138`).
+/// ferriscope expands a notch to 15 continuous `wl_pointer.axis` units and 120 `axis_value120`,
+/// as the desktop compositors do.
 pub(crate) fn scroll(amount: i16, horizontal: bool) -> InputEvent {
 	let notches = f64::from(amount) / 120.0;
 	InputEvent::PointerAxis {
