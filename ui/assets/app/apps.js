@@ -152,7 +152,7 @@ function openScannerSheet(s) {
   let kind = s ? s.form.kind : (snap.scanner_kinds.find(k => k.found && !snap.scanners.some(x => x.form.kind === k.kind)) || snap.scanner_kinds[0]).kind;
   const draw = () => {
     const K = snap.scanner_kinds.find(k => k.kind === kind);
-    const f = s ? s.form : { path: K.default_path, include_terminal: false, include_hidden: false, pre_command: "", post_command: "", env: "", profile: "" };
+    const f = s ? s.form : { path: K.default_path, include_terminal: false, include_hidden: false, include_shortcuts: true, pre_command: "", post_command: "", env: "", profile: "" };
     sheet(`<form class="sheet" id="sc-form" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
       <h2 id="sheet-title">${s ? "Edit scanner" : "Add scanner"}</h2>
       ${s ? `<p class="muted" style="margin:0">${esc(K.name)}: ${esc(K.description)}</p>` : `<div class="field"><label>What to scan</label><div class="types">${snap.scanner_kinds.map(t => `
@@ -163,6 +163,7 @@ function openScannerSheet(s) {
         ${K.multiline ? `<textarea id="f-path" class="mono">${esc(f.path)}</textarea><span class="help">One folder for each line. Subfolders are included.</span>` : `<input type="text" id="f-path" class="mono" value="${esc(f.path)}">`}
       </div>
       ${kind === "desktop" ? `<label class="switch"><input type="checkbox" id="f-term" ${f.include_terminal ? "checked" : ""}><span>Include terminal apps</span></label>` : ""}
+      ${kind === "steam" ? `<label class="switch"><input type="checkbox" id="f-shortcuts" ${f.include_shortcuts ? "checked" : ""}><span>Include non-Steam games</span></label><span class="help">The games that you added to your Steam library yourself.</span>` : ""}
       ${kind === "faugus" ? `<label class="switch"><input type="checkbox" id="f-hidden" ${f.include_hidden ? "checked" : ""}><span>Include hidden games</span></label><span class="help">Games on Faugus' Steam runner are not listed: add a Steam scanner for those.</span>` : ""}
       ${moreOptions(f, profileField(f, "Read the launcher's data in this profile, and start the applications it finds with the profile. A path in your home folder then means the same path in the profile's home folder."))}
       <span class="err" id="f-err"></span>
@@ -177,7 +178,7 @@ function openScannerSheet(s) {
       if (s) $("#f-del").onclick = async () => { if ((await act("remove_scanner", { index: s.index })).ok) close(); };
       $("#sc-form").onsubmit = async e => {
         e.preventDefault();
-        const form = { kind, path: $("#f-path").value, include_terminal: !!($("#f-term") && $("#f-term").checked), include_hidden: !!($("#f-hidden") && $("#f-hidden").checked), profile: profileValue(), ...common() };
+        const form = { kind, path: $("#f-path").value, include_terminal: !!($("#f-term") && $("#f-term").checked), include_hidden: !!($("#f-hidden") && $("#f-hidden").checked), include_shortcuts: !!($("#f-shortcuts") && $("#f-shortcuts").checked), profile: profileValue(), ...common() };
         if (!form.path.trim()) { $("#f-err").textContent = `Type the ${K.path_label.toLowerCase()}.`; return; }
         $("#f-err").textContent = "";
         const btn = $("#sc-form .btn.primary"); btn.disabled = true; btn.textContent = "Scanning…";

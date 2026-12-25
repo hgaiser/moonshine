@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The Steam scanner also finds the non-Steam games that you added to Steam. A game that another scanner finds too is then listed twice, one of them as `Title (2)`: hide one, or set `include_shortcuts = false` in the Steam scanner.
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added
