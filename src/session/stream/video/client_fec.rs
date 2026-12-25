@@ -36,6 +36,14 @@ pub enum FecChoice {
 }
 
 impl FecChoice {
+	/// The share used for both the launch bitrate and the first packets. Auto starts at the host's share.
+	pub(crate) fn launch_percent(self, host: u8) -> u8 {
+		match self {
+			Self::Fixed(percent) => percent,
+			Self::Host | Self::Auto => host,
+		}
+	}
+
 	/// The choice of a `rlFecPercentage` value: `host`, `auto` or a number. `None` for anything
 	/// else.
 	pub fn parse(value: &str) -> Option<Self> {
