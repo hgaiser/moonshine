@@ -282,6 +282,7 @@ impl Default for Config {
 					"-bigpicture".to_string(),
 					"steam://rungameid/{game_id}".to_string(),
 				],
+				include_shortcuts: true,
 				pre_command: Vec::new(),
 				post_command: Vec::new(),
 				stdout: None,

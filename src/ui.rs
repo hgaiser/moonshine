@@ -1525,6 +1525,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		path: scanner_path(config),
 		include_terminal: matches!(config, ApplicationScannerConfig::Desktop(c) if c.include_terminal),
 		include_hidden: matches!(config, ApplicationScannerConfig::Faugus(c) if c.include_hidden),
+		include_shortcuts: matches!(config, ApplicationScannerConfig::Steam(c) if c.include_shortcuts),
 		pre_command: command_lines(pre),
 		post_command: command_lines(post),
 		env: env_lines(env),
@@ -1571,6 +1572,9 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	}
 	if kind == "faugus" {
 		value["include_hidden"] = Value::Bool(form.include_hidden);
+	}
+	if kind == "steam" {
+		value["include_shortcuts"] = Value::Bool(form.include_shortcuts);
 	}
 	value["pre_command"] = serde_json::to_value(parse_command_lines(&form.pre_command, "before-launch command")?)
 		.map_err(|e| e.to_string())?;
@@ -2441,9 +2445,11 @@ mod tests {
 		// Every scanner keeps its profile.
 		let library = tempfile::tempdir().unwrap();
 		let base = default_scanner("steam").unwrap();
+		assert!(scanner_form(&base).include_shortcuts);
 		let form = ScannerForm {
 			kind: "steam".to_string(),
 			path: library.path().display().to_string(),
+			include_shortcuts: false,
 			profile: "alice".to_string(),
 			..scanner_form(&base)
 		};
@@ -2453,6 +2459,8 @@ mod tests {
 			panic!("expected a Steam scanner, got {parsed:?}");
 		};
 		assert_eq!(steam.profile.as_deref(), Some("alice"));
+		assert!(!steam.include_shortcuts);
+		assert!(!scanner_form(&parsed).include_shortcuts);
 
 		let config_dir = tempfile::tempdir().unwrap();
 		let base = default_scanner("heroic").unwrap();
