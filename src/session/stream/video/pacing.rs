@@ -77,6 +77,11 @@ impl Pacer {
 		Some((bytes as usize / (size + HEADERS)).max(1))
 	}
 
+	/// A new stream epoch owes no send time to the abandoned frame.
+	pub fn reset(&mut self) {
+		self.free_at = Instant::now();
+	}
+
 	/// When `count` packets of `size` bytes may leave, asked at `now`.
 	fn reserve(&mut self, count: usize, size: usize, now: Instant) -> Instant {
 		let at = self.free_at.max(now);
@@ -158,6 +163,16 @@ mod tests {
 		assert_eq!(pace(1000, 700, 1000, BITRATE), Some(700_000_000));
 		// Never too slow for the stream.
 		assert_eq!(pace(100, 0, 1000, 200_000_000), Some(250_000_000));
+	}
+
+	#[tokio::test]
+	async fn a_reset_clears_the_previous_frames_reservation() {
+		let mut pacer = Pacer::new(Some(100_000_000), false);
+		pacer.group(1408, None).unwrap();
+		pacer.reserve(1, 1408, Instant::now() + Duration::from_secs(1));
+		pacer.reset();
+		let now = Instant::now();
+		assert_eq!(pacer.reserve(1, 1408, now), now);
 	}
 
 	#[tokio::test]

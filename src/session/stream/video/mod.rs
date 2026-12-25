@@ -1095,6 +1095,30 @@ fn spawn_video_port(socket: Arc<UdpGsoSocket>, routes: PingRoutes, stop: Shutdow
 	});
 }
 
+/// A paced frame can occupy the sender for many frame intervals. Keep polling the same
+/// send when a PING changes the address for the next frame. Only a resume discards the
+/// remaining shards and asks the caller to start a new epoch.
+async fn send_until_resume<T>(
+	send: impl Future<Output = T>,
+	address: &mut ClientAddress,
+	client_address: &mut Option<std::net::SocketAddr>,
+	resume_pending: &AtomicBool,
+) -> Option<T> {
+	tokio::pin!(send);
+	loop {
+		tokio::select! {
+			biased;
+			Some(next) = address.next_ping() => {
+				*client_address = Some(next);
+				if resume_pending.swap(false, Ordering::Relaxed) {
+					return None;
+				}
+			},
+			result = &mut send => return Some(result),
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
@@ -1157,6 +1181,7 @@ fn spawn_handle_video_packets(
 					// A browser has no PING to wait for: reset the stream now, so its first
 					// frame is a key frame.
 					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
+						pacer.reset();
 						reset_epoch += 1;
 						let _ = reset_tx.send(reset_epoch);
 					}
@@ -1215,20 +1240,28 @@ fn spawn_handle_video_packets(
 									.wrap_cancel(async {
 										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
 											record(shards.as_bytes());
-											return socket.send_batch(&shards, addr).await;
+											return Some(socket.send_batch(&shards, addr).await);
 										};
-										let mut failed_chunks = 0;
-										for group in shards.as_bytes().chunks(group * shard_size) {
-											pacer.wait(group.len() / shard_size, shard_size).await;
-											record(group);
-											failed_chunks += socket.send_part(group, shard_size, addr).await;
-										}
-										failed_chunks
+										let send = async {
+											let mut failed_chunks = 0;
+											for group in shards.as_bytes().chunks(group * shard_size) {
+												pacer.wait(group.len() / shard_size, shard_size).await;
+												record(group);
+												failed_chunks += socket.send_part(group, shard_size, addr).await;
+											}
+											failed_chunks
+										};
+										send_until_resume(send, &mut address, &mut client_address, &resume_pending).await
 									})
 									.await;
 								last_send = tokio::time::Instant::now();
 								match sent {
-									Ok(failed_chunks) => {
+									Ok(None) => {
+										pacer.reset();
+										reset_epoch += 1;
+										let _ = reset_tx.send(reset_epoch);
+									},
+									Ok(Some(failed_chunks)) => {
 										if let Some(encoded) = encoded {
 											live.timing.sent(encoded, now, last_send.into_std());
 										}
@@ -1264,6 +1297,7 @@ fn spawn_handle_video_packets(
 					// Fire a resume's reset now that frames reach the client's current address.
 					if resume_pending.swap(false, Ordering::Relaxed) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
+						pacer.reset();
 						reset_epoch += 1;
 						let _ = reset_tx.send(reset_epoch);
 					}
@@ -1281,6 +1315,55 @@ mod tests {
 
 	fn test_keys() -> SessionKeysReceiver {
 		watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1
+	}
+
+	#[tokio::test]
+	async fn ordinary_ping_updates_the_next_address_while_the_send_is_blocked() {
+		let routes = PingRoutes::new(Port::Video);
+		let mut address = routes.add(test_keys(), true);
+		let mut next = None;
+		let pending = AtomicBool::new(false);
+		let peer = ([127, 0, 0, 1], 44001).into();
+		let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+		{
+			let send = send_until_resume(std::future::pending::<()>(), &mut address, &mut next, &pending);
+			tokio::pin!(send);
+			assert!(send.as_mut().poll(&mut cx).is_pending());
+			assert_eq!(routes.route(b"PING", peer), Routed::Client);
+			assert!(send.as_mut().poll(&mut cx).is_pending());
+		}
+		assert_eq!(next, Some(peer));
+	}
+
+	#[tokio::test]
+	async fn resume_interrupts_a_blocked_send_without_replaying_its_prefix() {
+		let routes = PingRoutes::new(Port::Video);
+		let mut address = routes.add(test_keys(), true);
+		let mut next = None;
+		let pending = AtomicBool::new(false);
+		let peer = ([127, 0, 0, 1], 44002).into();
+		let mut sent = Vec::new();
+		let (release, writable) = tokio::sync::oneshot::channel();
+		{
+			let send = async {
+				sent.push(1);
+				writable.await.unwrap();
+				sent.push(2);
+			};
+			let result = send_until_resume(send, &mut address, &mut next, &pending);
+			tokio::pin!(result);
+			let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+			assert!(result.as_mut().poll(&mut cx).is_pending());
+			assert_eq!(routes.route(b"PING", peer), Routed::Client);
+			assert!(result.as_mut().poll(&mut cx).is_pending());
+			pending.store(true, Ordering::Relaxed);
+			assert_eq!(routes.route(b"PING", peer), Routed::Client);
+			assert_eq!(result.as_mut().poll(&mut cx), std::task::Poll::Ready(None));
+		}
+		assert!(release.send(()).is_err());
+		assert_eq!(sent, [1]);
+		assert_eq!(next, Some(peer));
+		assert!(!pending.load(Ordering::Relaxed));
 	}
 
 	#[tokio::test]
