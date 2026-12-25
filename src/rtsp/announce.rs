@@ -183,6 +183,8 @@ impl Announce {
 		};
 		audio.redundancy = self.audio.redundancy && audio.repeats_fit(bitrate_kbps as u32);
 
+		let fec_choice = extensions.map(|extensions| extensions.fec).unwrap_or_default();
+		let fec_percent = fec_choice.launch_percent(config.fec_percentage);
 		let video = VideoStreamContext {
 			width: self.width,
 			height: self.height,
@@ -191,7 +193,7 @@ impl Announce {
 			packet_size,
 			// Moonlight sends the bitrate the user picked so the host can fit the stream's FEC and
 			// other traffic inside it.
-			bitrate: video_bitrate_within(bitrate, config.fec_percentage, audio_bitrate),
+			bitrate: video_bitrate_within(bitrate, fec_percent, audio_bitrate),
 			minimum_fec_packets: self.minimum_fec_packets,
 			qos: self.video_qos,
 			video_format: self.video_format,
@@ -218,7 +220,7 @@ impl Announce {
 			launch_bitrate_kbps: bitrate_kbps as u32,
 			audio_bitrate: Some(audio_bitrate),
 			audio_repeat_bps: audio.redundancy.then(|| audio.data_wire_bps()),
-			fec_choice: extensions.map(|extensions| extensions.fec).unwrap_or_default(),
+			fec_choice,
 			acknowledged_references: extensions.is_some_and(|extensions| extensions.ltr_ack),
 			display_luminance: extensions
 				.and_then(|extensions| extensions.hdr_calibration.as_ref())
@@ -473,6 +475,41 @@ mod tests {
 
 	fn streams(changes: &[(&str, &str)]) -> Result<Streams, Refusal> {
 		announce(changes)?.negotiate(&VideoStreamConfig::default(), NetworkLink::default(), None)
+	}
+
+	#[test]
+	fn the_launch_bitrate_reserves_the_negotiated_fec_share() {
+		let config = VideoStreamConfig {
+			fec_percentage: 25,
+			..Default::default()
+		};
+		let mut launch = SessionContext {
+			application: Default::default(),
+			application_id: 1,
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			refresh_rate_millihz: 60_000,
+			keys: crate::session::SessionKeys::new(vec![0; 16], 1),
+			audio_channels: Default::default(),
+			audio_channel_mask: 0,
+			surround_params: None,
+			hdr: false,
+			gamepads: 0,
+			extensions: Default::default(),
+		};
+		launch.application.stream_limits.max_bitrate_kbps = Some(15_000);
+		for (choice, share) in [("host", 25), ("auto", 25), ("10", 10), ("40", 40)] {
+			let mut params = [("rlFecPercentage".into(), choice.into())].into();
+			launch.extensions = crate::extensions::LaunchExtensions::from_params(&mut params);
+			let streams = announce(&[])
+				.unwrap()
+				.negotiate(&config, NetworkLink::default(), Some(&launch))
+				.unwrap();
+			let video = streams.video;
+			assert_eq!(video.launch_bitrate_kbps, 15_000);
+			let expected = video_bitrate_within(15_000_000, share, video.audio_bitrate.unwrap());
+			assert_eq!(video.bitrate, expected, "rlFecPercentage={choice}");
+		}
 	}
 
 	#[test]

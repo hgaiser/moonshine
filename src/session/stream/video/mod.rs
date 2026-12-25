@@ -988,10 +988,7 @@ impl VideoPort {
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
 		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
-		let fec_percent = match context.fec_choice {
-			client_fec::FecChoice::Fixed(percent) => percent,
-			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
-		};
+		let fec_percent = context.fec_choice.launch_percent(config.fec_percentage);
 		let live = Arc::new(LiveVideo::new(fec_percent));
 		// PyroWave keeps its own share.
 		let fec_auto =
