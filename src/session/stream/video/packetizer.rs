@@ -420,10 +420,7 @@ impl Packetizer {
 				for block_shard_index in 0..nr_parity_shards {
 					let shard = shard_buf.shard_mut(nr_data_shards + block_shard_index);
 
-					// RTP header.
-					shard[0] = 0x90;
-					shard[1] = 0; // packet_type
-					shard[2..4].copy_from_slice(&(*sequence_number as u16).to_be_bytes());
+					write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
 
 					// NvVideoPacket fields that Moonlight needs.
 					let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
@@ -736,6 +733,23 @@ mod tests {
 		}
 		assert_eq!(&restored[VIDEO_FRAME_HEADER_SIZE..restored.len() - 1], data);
 		assert_eq!(restored.last(), Some(&0));
+	}
+
+	#[test]
+	fn every_packet_carries_the_frame_timestamp() {
+		// Above 2^24 ticks, or about three minutes, every byte of the timestamp is in use.
+		let timestamp = 0x036f_6415;
+		let gf8 = packetizer()
+			.packetize(&frame(600), FrameType::Key, 0, 80, 2, 20, 1, &mut 0, timestamp, 0, None)
+			.unwrap();
+		let gf16 = packetizer()
+			.packetize_gf16(&frame(600), FrameType::Key, 0, 88, 2, 20, 1, &mut 0, timestamp, 0)
+			.unwrap();
+		for batch in [gf8, gf16] {
+			for (index, packet) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				assert_eq!(packet[4..8], timestamp.to_be_bytes(), "packet {index}");
+			}
+		}
 	}
 
 	#[test]

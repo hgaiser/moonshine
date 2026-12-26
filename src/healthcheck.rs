@@ -971,7 +971,7 @@ fn check_audio_server(report: &mut HealthReport) {
 		Err(e) => report.add_failed(
 			"Audio server",
 			format!(
-				"  {e}. Each session runs its own pipewire and wireplumber (0.5 or later) for the applications' audio.\n  \
+				"  {e}. Each session runs its own pipewire and wireplumber for the applications' audio.\n  \
 				 Debian/Ubuntu: `sudo apt install pipewire wireplumber`\n  \
 				 Fedora: `sudo dnf install pipewire wireplumber`\n  \
 				 Arch: `sudo pacman -S pipewire wireplumber`"
