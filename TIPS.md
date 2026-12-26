@@ -33,6 +33,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
+  - [The browser stream stops in Firefox](#the-browser-stream-stops-in-firefox)
   - [Open the control panel through a reverse proxy](#open-the-control-panel-through-a-reverse-proxy)
   - [Close a game from another device](#close-a-game-from-another-device)
   - [Pair a client from the command line](#pair-a-client-from-the-command-line)
@@ -552,6 +553,11 @@ Then read it, for example with `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/moonshine/
 
 The socket sends one JSON object per line: `stream_started`, then one `frame` for each encoded frame with the time of each pipeline stage in microseconds, then `stream_stopped`.
 Only the user that runs Moonshine can open the socket. [`src/stats_socket.rs`](src/stats_socket.rs) describes the format.
+
+### The browser stream stops in Firefox
+
+Use Firefox 155 or later, or a browser such as Chromium.
+Older versions, such as Firefox 153 ESR, lose packets when a large frame arrives. The stream can then stop at 0 fps.
 
 ### Open the control panel through a reverse proxy
 
