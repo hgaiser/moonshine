@@ -4469,9 +4469,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-enet"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "440d6b4514a9d582ec0820cbe36e2ec8f96b66214ad6b0877e2efba0f195f1fb"
+checksum = "9e25d64e4b87fde7d78e2ef715fa21fb2ef830821c7e002b3376e6d91bd227b5"
 dependencies = [
  "socket2",
  "thiserror 2.0.19",

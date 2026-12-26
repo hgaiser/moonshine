@@ -5,10 +5,11 @@
 //! commands and so on) is in [`super::extension`].
 
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, watch};
-use tokio_enet::{Host, Packet, PacketMode, PeerId, PeerState};
+use tokio_enet::{Host, Packet, PacketMode, PeerId, PeerState, Throttle};
 
 use super::guests::{GuestLink, GuestMedia};
 use super::input::{InputHandler, pad_sound};
@@ -49,6 +50,8 @@ pub(crate) struct Client {
 	/// What goes back to the client (rumble, lights, answers), and where that waits.
 	pub feedback_tx: mpsc::Sender<FeedbackCommand>,
 	feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	/// The first command of it, once [`Self::poll_feedback`] saw one.
+	next_feedback: Option<FeedbackCommand>,
 	pub input: Arc<InputHandler>,
 	/// Its input that it repeats until it is confirmed.
 	pub repeat_input: RepeatInput,
@@ -82,6 +85,7 @@ impl Client {
 			hdr_due: false,
 			feedback_tx,
 			feedback_rx,
+			next_feedback: None,
 			input,
 			repeat_input: RepeatInput::default(),
 			sound_peer: None,
@@ -106,6 +110,7 @@ impl Client {
 			stream: StreamRequests::new(link.video.clone(), feedback_tx.clone(), None),
 			feedback_tx,
 			feedback_rx,
+			next_feedback: None,
 			input: link.input.clone(),
 			repeat_input: RepeatInput::default(),
 			sound_peer: None,
@@ -187,10 +192,18 @@ impl Client {
 			&& peer.state() == PeerState::Connected
 		{
 			let _ = peer
-				.send(0, Packet::new(packet.as_slice(), mode))
+				.send(0, Packet::new(packet, mode))
 				.map_err(|e| tracing::warn!("Failed to send a control message to {}: {e}", self.name));
 		}
 		self.sequence_number += 1;
+	}
+
+	/// Ready while a message waits for [`Self::send_feedback`].
+	pub(crate) fn poll_feedback(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+		if self.next_feedback.is_none() {
+			self.next_feedback = ready!(self.feedback_rx.poll_recv(cx));
+		}
+		Poll::Ready(())
 	}
 
 	/// Send the messages that wait. Without a connection they are dropped.
@@ -201,13 +214,16 @@ impl Client {
 		} else {
 			self.sound_peer = None;
 		}
-		while let Ok(command) = self.feedback_rx.try_recv() {
+		while let Some(command) = self.next_feedback.take().or_else(|| self.feedback_rx.try_recv().ok()) {
 			if command.is_sound() && self.sound_peer != self.peer {
 				self.sound_peer = self.peer;
 				if let Some(peer) = self.peer.and_then(|id| host.peer_mut(id)) {
 					// ENet drops these messages when the round trip varies, and more of them each time:
 					// do not let it drop more.
-					peer.configure_throttle(5000, 2, 0);
+					peer.set_throttle(Throttle {
+						deceleration: 0,
+						..Default::default()
+					});
 				}
 			}
 			tracing::trace!("Control feedback for {}: {command:?}", self.name);
