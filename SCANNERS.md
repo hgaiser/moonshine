@@ -58,7 +58,7 @@ Add one `[[application_scanner]]` table per scanner. Each scanned application ge
 
 ### Steam
 
-Finds all installed Steam games. The default configuration includes this scanner.
+Finds all installed Steam games, and the non-Steam games that you added to Steam. The default configuration includes this scanner.
 
 ```toml
 [[application_scanner]]
@@ -67,7 +67,9 @@ library = "$HOME/.local/share/Steam"
 command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
 
-Set [`profile`](#profiles) to read the Steam of a profile.
+- The box art of a non-Steam game is the artwork that you set in Steam, when available. Set `include_shortcuts = false` to leave these games out.
+- Keep `steam://rungameid/{game_id}` in `command`: the id of a non-Steam game is made for it.
+- Set [`profile`](#profiles) to read the Steam of a profile.
 
 ### Desktop entries
 
