@@ -7,15 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.24.0] - 26-12-2026
+
 ### Added
 
 - The Steam scanner also finds the non-Steam games that you added to Steam. A game that another scanner finds too is then listed twice, one of them as `Title (2)`: hide one, or set `include_shortcuts = false` in the Steam scanner. (#356, @freender)
 
+### Changed
+
+- Send rumble, haptics and other feedback to the client at once, instead of up to 10 ms later.
+
 ### Fixed
 
-- Load the `vhci-hcd` kernel module in the NixOS flake module when `[usb]` is enabled.
+- Fix streams that do not start with WirePlumber 0.5.0 to 0.5.13, such as on Debian 13 and Ubuntu 26.04. (#358, @mozvip)
 - Fix dropped frames in Moonlight after about three minutes, on networks that reorder packets, such as Wi-Fi. (#355, @costrita)
+- Fix pauses of 5 seconds in rumble and other feedback after packet loss, and a control connection that could stop working.
+- Fix the bitrate of Nightjar streams, which no longer followed the network after about a minute.
 - Set the size of the packet buffer again in current browsers, and drop old frames while the browser stream waits for a key frame. (#351, @hypertxtc)
+- Load the `vhci-hcd` kernel module in the NixOS flake module when `[usb]` is enabled. (#352, @keenanweaver)
 
 ## [v0.23.0] - 24-12-2026
 
