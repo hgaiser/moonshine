@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix dropped frames in Moonlight after about three minutes, on networks that reorder packets, such as Wi-Fi. (#355, @costrita)
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added
