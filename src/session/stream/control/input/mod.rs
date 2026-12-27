@@ -929,7 +929,12 @@ async fn run_gamepad_handler(
 						}
 					}
 					if let Some(slot) = gamepads[idx].as_mut() {
-						slot.gamepad.set_capabilities(&gamepad);
+						if slot.gamepad.gains_haptics(&gamepad) {
+							tracing::info!(index = idx, "The client now plays the haptics; replacing its pad.");
+							gamepads[idx] = None;
+						} else {
+							slot.gamepad.set_capabilities(&gamepad);
+						}
 					}
 					gamepads[idx].is_none()
 				};

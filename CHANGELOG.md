@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The virtual DualSense is now a wired pad, not a Bluetooth one, so that Proton links the pad's sound card (its haptics) to it. It needs the kernel module `vhci-hcd`, which the packages now load, and the new `60-moonshine.rules` and `72-moonshine-isolation.rules`; without the module, Moonshine still makes the Bluetooth pad. If a game does not work with the wired pad, set `dualsense = "bluetooth"` in `[stream.control.gamepad]`. See [TIPS.md](TIPS.md#use-a-bluetooth-virtual-dualsense), @Gunnm92 (#324)
+- Only a client that plays the DualSense's haptics gets the wired pad. The others get the Bluetooth one, as some games send only haptics to a wired DualSense, and the pad did not vibrate. With GE-Proton, these games also need `PROTON_DUALSENSE_BT_AS_USB=0`, or a virtual DualShock 4: `without_haptics = "dualshock4"` in `[stream.control.gamepad]`. See [TIPS.md](TIPS.md#get-rumble-on-a-dualsense-with-ge-proton), @Gunnm92 (#347)
+
 ## [v0.24.0] - 26-12-2026
 
 ### Added
@@ -15,7 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The virtual DualSense is now a wired pad, not a Bluetooth one, so that Proton links the pad's sound card (its haptics) to it. It needs the kernel module `vhci-hcd`, which the packages now load, and the new `60-moonshine.rules` and `72-moonshine-isolation.rules`; without the module, Moonshine still makes the Bluetooth pad. If a game does not work with the wired pad, set `dualsense = "bluetooth"` in `[stream.control.gamepad]`. See [TIPS.md](TIPS.md#use-a-bluetooth-virtual-dualsense), @Gunnm92 (#324)
 - Send rumble, haptics and other feedback to the client at once, instead of up to 10 ms later.
 
 ### Fixed

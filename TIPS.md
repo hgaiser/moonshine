@@ -14,6 +14,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
   - [Use the gyro of a Steam Deck](#use-the-gyro-of-a-steam-deck)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
+  - [Get rumble on a DualSense with GE-Proton](#get-rumble-on-a-dualsense-with-ge-proton)
   - [Use a Bluetooth virtual DualSense](#use-a-bluetooth-virtual-dualsense)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
@@ -211,11 +212,36 @@ The sandbox has some effects on applications:
 - AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
 
+### Get rumble on a DualSense with GE-Proton
+
+#### How to
+
+If a DualSense does not rumble in a game that runs with GE-Proton, your client probably does not play the DualSense's haptics. Set this environment variable for the game, for example in its Steam launch options:
+
+```
+PROTON_DUALSENSE_BT_AS_USB=0 %command%
+```
+
+Or use a virtual DualShock 4 for all games, which has no adaptive triggers. Set this in the configuration file, and restart Moonshine:
+
+```toml
+[stream.control.gamepad]
+without_haptics = "dualshock4"
+```
+
+A client that plays the haptics needs neither: it gets the wired DualSense.
+
+#### Details
+
+A game can use a wired DualSense in two ways: it sends ordinary rumble, or it plays the haptics as sound. Some games, such as God of War Ragnarök, do only the second. Most clients cannot play that sound, and the pad would then not vibrate at all. So Moonshine makes a Bluetooth DualSense for a client that does not announce the haptics, and the games send it ordinary rumble.
+
+But GE-Proton shows a Bluetooth DualSense to games as a wired one, so these games do not rumble on it either. The variable turns that off. Some games only know a wired DualSense, so set it only for the games that need it.
+
 ### Use a Bluetooth virtual DualSense
 
 #### How to
 
-Moonshine's virtual DualSense is a wired pad. If a game does not work with it, use a Bluetooth one. Set this in the configuration file, and restart Moonshine:
+For a client that plays the DualSense's haptics, Moonshine's virtual DualSense is a wired pad. If a game does not work with it, use a Bluetooth one. Set this in the configuration file, and restart Moonshine:
 
 ```toml
 [stream.control.gamepad]
