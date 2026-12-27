@@ -4,19 +4,22 @@
 //! pad. Wine finds the sound card that belongs to a pad that way. The reports are those of
 //! [`DualSense`], without the parts that only Bluetooth has.
 
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-use ds5_usbip::{Hid, Report, UsbipSession};
 
 use super::dualsense::DualSense;
 use super::uhid::children;
 use super::{Feedback, PadState, Profile, Reaction, uhid, wait_for_nodes};
 use crate::usb::Nodes;
 use crate::usb::vhci::{Device, Vhci};
+
+mod descriptors;
+mod device;
 
 /// How long the pad waits for the kernel to make its sound card.
 const CARD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,8 +39,8 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 	inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl<F: Fn(Feedback) + Send + Sync> Hid for Shared<F> {
-	fn input_report(&self) -> Report {
+impl<F: Fn(Feedback)> Shared<F> {
+	fn input_report(&self) -> [u8; 64] {
 		let inner = &mut *lock(&self.inner);
 		inner.profile.usb_input_report(&inner.state)
 	}
@@ -58,20 +61,54 @@ impl<F: Fn(Feedback) + Send + Sync> Hid for Shared<F> {
 	}
 }
 
+/// The thread that answers the driver. Dropping it closes the socket.
+struct Session {
+	socket: Arc<UnixStream>,
+	thread: Option<JoinHandle<()>>,
+}
+
+impl Session {
+	fn start(socket: UnixStream, pad: Shared<impl Fn(Feedback) + Send + 'static>) -> std::io::Result<Self> {
+		let socket = Arc::new(socket);
+		let thread = std::thread::Builder::new().name("usb-pad".to_string()).spawn({
+			let socket = socket.clone();
+			move || {
+				if let Err(e) = device::serve(&socket, &pad) {
+					tracing::debug!("The USB DualSense stopped: {e}");
+				}
+				// The driver then removes the device, instead of waiting for answers.
+				let _ = socket.shutdown(Shutdown::Both);
+			}
+		})?;
+		Ok(Self {
+			socket,
+			thread: Some(thread),
+		})
+	}
+}
+
+impl Drop for Session {
+	fn drop(&mut self) {
+		let _ = self.socket.shutdown(Shutdown::Both);
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
 /// A device on one of the driver's ports. Dropping it unplugs the device.
 struct Plug {
 	vhci: Vhci,
 	port: u32,
-	/// Dropped first, so that the driver gets no answer from a device that goes.
-	session: Option<UsbipSession>,
+	/// Dropped after the driver emptied the port: another device can take a port that is free.
+	_session: Session,
 	/// Lets the session's sandbox have what the kernel makes for the device.
 	_nodes: Nodes,
 }
 
 impl Drop for Plug {
 	fn drop(&mut self) {
-		drop(self.session.take());
-		// This fails when the driver already emptied the port, as the session closed the socket.
+		// This fails when the driver already emptied the port, as the session ended.
 		let _ = self.vhci.detach(self.port);
 	}
 }
@@ -92,7 +129,7 @@ impl UsbPad {
 		vhci: Vhci,
 		tag: &str,
 		mac: [u8; 6],
-		on_feedback: impl Fn(Feedback) + Send + Sync + 'static,
+		on_feedback: impl Fn(Feedback) + Send + 'static,
 	) -> std::io::Result<Self> {
 		let inner = Arc::new(Mutex::new(Inner {
 			profile: DualSense::new(mac),
@@ -103,13 +140,13 @@ impl UsbPad {
 			inner: inner.clone(),
 			on_feedback,
 		};
-		let session = UsbipSession::start(ours, Box::new(hid))?;
+		let session = Session::start(ours, hid)?;
 
 		// The sandbox looks at a node once, when it is ready: it must know the pad before that.
 		let mut place = None;
 		let device = Device {
-			devid: ds5_usbip::DEVICE_ID,
-			speed: ds5_usbip::SPEED,
+			devid: device::DEVICE_ID,
+			speed: device::SPEED,
 		};
 		let port = vhci.attach(kernel.as_fd(), device, |path| {
 			place = Some((path.to_path_buf(), Nodes::new(tag, path)));
@@ -121,7 +158,7 @@ impl UsbPad {
 		let plug = Plug {
 			vhci,
 			port,
-			session: Some(session),
+			_session: session,
 			_nodes: owner,
 		};
 
@@ -203,6 +240,21 @@ fn wait_for_card(device: &Path) -> Option<String> {
 mod tests {
 	use super::*;
 
+	/// A pad without a device, and its feedback.
+	pub(super) fn shared() -> (Shared<impl Fn(Feedback) + Send>, std::sync::mpsc::Receiver<Feedback>) {
+		let (sender, feedback) = std::sync::mpsc::channel();
+		let pad = Shared {
+			inner: Arc::new(Mutex::new(Inner {
+				profile: DualSense::new([0, 0x11, 0x22, 0x33, 2, 0]),
+				state: PadState::default(),
+			})),
+			on_feedback: move |f| {
+				let _ = sender.send(f);
+			},
+		};
+		(pad, feedback)
+	}
+
 	/// A folder that looks like the driver's, with the pad's nodes already in place.
 	fn driver() -> (tempfile::TempDir, Vhci, PathBuf) {
 		let (dir, vhci) = crate::usb::vhci::tests::driver([6, 4, 4, 4]);
@@ -242,16 +294,8 @@ mod tests {
 
 	#[test]
 	fn reports_go_through_the_profile() {
-		let (sender, feedback) = std::sync::mpsc::channel();
-		let inner = Arc::new(Mutex::new(Inner {
-			profile: DualSense::new([0, 0x11, 0x22, 0x33, 2, 0]),
-			state: PadState::default(),
-		}));
-		let hid = Shared {
-			inner: inner.clone(),
-			on_feedback: move |f| sender.send(f).unwrap(),
-		};
-		lock(&inner).state.left_trigger = 0x40;
+		let (hid, feedback) = shared();
+		lock(&hid.inner).state.left_trigger = 0x40;
 		let report = hid.input_report();
 		assert_eq!((report[0], report[5]), (0x01, 0x40));
 		// Each pad has its own address: the kernel's driver refuses a second pad with the same one.

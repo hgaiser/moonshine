@@ -33,7 +33,6 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../src
-      ../ds5-usbip
       ../tools
       ../ui
       ../assets

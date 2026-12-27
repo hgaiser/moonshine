@@ -247,7 +247,7 @@ The wired pad needs the kernel module `vhci-hcd`, which Moonshine's packages loa
 
 `vhci-hcd` is the kernel's USB/IP driver. Moonshine emulates the USB device and attaches it on the same computer, with no network. The kernel then makes the same devices as for a real pad: a USB HID device and a USB sound card. Wine and Proton look for the sound card that has the same USB parent as the pad, so Moonshine gives its own card for the pad the USB card's place in sysfs. The game plays to Moonshine's card, not to the USB one.
 
-The USB sound card is a normal sound card of the computer. The rule `72-moonshine-isolation.rules` tells the desktop's sound server to ignore it.
+The USB sound card only has to exist, so it refuses to play or record. The rule `72-moonshine-isolation.rules` tells the desktop's sound server to ignore it.
 
 ### Use another Steam account in the stream
 
