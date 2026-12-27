@@ -201,6 +201,8 @@ pub(crate) struct CompositorContext {
 	pub display_luminance: Option<ferriscope::DisplayLuminance>,
 	/// The application's Steam integration (gamescope's `-e`).
 	pub steam_integration: bool,
+	/// How large Wayland windows draw their content, 1.0 for their own size.
+	pub scale: f64,
 	/// The session's folder in the runtime directory, which the application's sandbox shares with the host.
 	/// Steam's performance overlay keeps its config file there: Steam rewrites it, `mangoapp` reads it.
 	pub shared_dir: Option<std::path::PathBuf>,
@@ -262,6 +264,11 @@ impl From<&SessionContext> for CompositorContext {
 				.hdr_calibration
 				.map(|calibration| calibration.display_luminance()),
 			steam_integration: ctx.application.steam_integration,
+			scale: ctx
+				.extensions
+				.display_scale
+				.filter(|_| ctx.application.compositor_scale)
+				.map_or(1.0, |percent| f64::from(percent) / 100.0),
 			shared_dir: None,
 		}
 	}
@@ -286,6 +293,7 @@ fn build_ferriscope_config(
 		width: context.width,
 		height: context.height,
 		rate: f64::from(context.refresh_rate_millihz) / 1000.0,
+		scale: context.scale,
 		render_node,
 		// The process-wide instance, so the Vulkan driver stays loaded between
 		// sessions (see `crate::gpu`).
@@ -465,6 +473,7 @@ mod tests {
 			hdr: false,
 			display_luminance: None,
 			steam_integration: false,
+			scale: 1.0,
 			shared_dir: None,
 		}
 	}

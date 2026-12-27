@@ -305,7 +305,15 @@ impl InitializedSession {
 					),
 				])
 				.into_iter()
-				.chain(context.extensions.display_scale.into_iter().flat_map(scale_envs))
+				.chain(
+					// The compositor's scale reaches the toolkits too; both together would scale twice.
+					context
+						.extensions
+						.display_scale
+						.filter(|_| !context.application.compositor_scale)
+						.into_iter()
+						.flat_map(scale_envs),
+				)
 				.collect(),
 				sandbox,
 				session_name,

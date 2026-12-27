@@ -482,6 +482,7 @@ Other compositors work the same way, for example `["/usr/bin/sway"]`.
 - Screen sharing and screen recording go through the session's own PipeWire, not through your desktop's.
 - Tasks that need an administrator do not work, such as `sudo` or a system-wide Flatpak installation: the sandbox does not allow programs to get more rights, and there is no password prompt. Do them outside the stream, for example over SSH. Flatpak installations with `--user` do not need this.
 - Flatpak applications cannot use the document portal, which gives them files outside their own folders. Give an application the folder instead, for example `flatpak override --user --filesystem=~/Documents <application>`.
+- KDE Plasma ignores the scale in its own display settings when it is nested: it takes the scale from Moonshine. Add `compositor_scale = true` to the application, and choose the scale in Nightjar (**PC display scaling**).
 - KDE Plasma's settings show no mouse or touchpad: the client sends the input, so change the speed there.
 
 ### Limit the stream of one application

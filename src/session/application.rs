@@ -63,6 +63,13 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub steam_integration: bool,
 
+	/// Apply the client's display scaling in the compositor instead of with toolkit variables
+	/// such as `QT_SCALE_FACTOR`. Turn it on for a nested desktop (KDE Plasma), which takes its
+	/// scale from the compositor; leave it off (the default) for anything else, as the
+	/// compositor does not scale X11 windows and dialogs.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub compositor_scale: bool,
+
 	/// Extra environment variables for the application. They override the
 	/// variables Moonshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -165,6 +172,7 @@ impl Default for ApplicationConfig {
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
 			steam_integration: false,
+			compositor_scale: false,
 			env: BTreeMap::new(),
 			profile: None,
 			host_gamepads: false,

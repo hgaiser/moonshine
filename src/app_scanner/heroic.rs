@@ -301,6 +301,7 @@ pub(crate) fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) 
 				launch_timeout_secs: config.launch_timeout_secs,
 				env: config.env.clone(),
 				steam_integration: false,
+				compositor_scale: false,
 				working_directory: None,
 			};
 

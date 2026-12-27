@@ -178,6 +178,7 @@ fn steam_application(
 		env: config.env.clone(),
 		// Steam launches these, so Steam's focus contract applies.
 		steam_integration: true,
+		compositor_scale: false,
 		working_directory: None,
 		profile: config.profile.clone(),
 		host_gamepads: false,

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `compositor_scale` for applications: a nested KDE Plasma desktop follows the display scaling that the client asks for (**PC display scaling** in Nightjar), at the full resolution of the stream.
+
 ## [v0.24.0] - 26-12-2026
 
 ### Added
