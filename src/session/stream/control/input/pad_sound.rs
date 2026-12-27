@@ -15,8 +15,8 @@
 //! back to its ordinary rumble.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -52,25 +52,6 @@ const HEADER_BYTES: usize = 12;
 
 /// The frames of silence that end a stream, before it stops sending: 20 ms.
 const SILENT_FRAMES: usize = 960;
-
-/// How long after its last sound a pad's stream counts as open.
-const PLAYING_HOLDS: Duration = Duration::from_millis(200);
-
-/// When a game last played on a pad that its client plays, silence too: milliseconds from
-/// [`START`], and 0 for never.
-static PLAYED_AT: AtomicU64 = AtomicU64::new(0);
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-fn now_ms() -> u64 {
-	START.elapsed().as_millis() as u64 + 1
-}
-
-/// Whether a game has the sound of a client's pad open. The control stream then sends more often, so
-/// that also the first block after silence goes out at once.
-pub(crate) fn is_playing() -> bool {
-	let at = PLAYED_AT.load(Ordering::Relaxed);
-	at != 0 && now_ms().saturating_sub(at) < PLAYING_HOLDS.as_millis() as u64
-}
 
 /// How long the client's report of its pad holds. It sends one each second.
 const STATUS_HOLDS: Duration = Duration::from_secs(4);
@@ -178,7 +159,6 @@ impl PadSound {
 		if !wanted {
 			return;
 		}
-		PLAYED_AT.store(now_ms(), Ordering::Relaxed);
 		for body in lock(&self.streams[stream as usize]).push(self.pad, size, frames) {
 			// Late sound is worth nothing: it is dropped when the messages wait.
 			let _ = self.feedback.try_send(FeedbackCommand::Extension { kind, body });
@@ -305,7 +285,6 @@ mod tests {
 		// 20 ms of silence end the stream.
 		sound.play(Stream::Haptics, &[[0, 0]; 48 * 50]);
 		assert_eq!(std::iter::from_fn(|| next(&mut receiver)).count(), 20);
-		assert!(is_playing());
 	}
 
 	#[test]

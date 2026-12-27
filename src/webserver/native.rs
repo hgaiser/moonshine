@@ -2264,6 +2264,7 @@ mod tests {
 				audio_channel_mask: 0,
 				surround_params: None,
 				hdr: false,
+				gamepads: 0,
 				extensions: Default::default(),
 			},
 			client: client.map(str::to_string),

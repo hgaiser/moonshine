@@ -3,7 +3,7 @@ members = [".", "tools", "ui", "ds5-usbip"]
 resolver = "2"
 
 [workspace.package]
-version = "0.22.0"
+version = "0.24.0"
 
 [package]
 name = "moonshine"
@@ -39,7 +39,7 @@ ds5-usbip = { path = "ds5-usbip" }
 fec-rs = { version = "0.1.0", features = ["parallel"] }
 reed-solomon-simd = "3.1"
 dolby_vision = { version = "3.4.0", default-features = false }
-ferriscope = { version = "0.6.0", default-features = false }
+ferriscope = { version = "0.6.3", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gethostname = "1.1.0"
 hex = "0.4.3"
@@ -59,7 +59,7 @@ notify-rust = "4.17.0"
 nvml-wrapper = "0.13.0"
 open = "5.3.5"
 opus = "0.3.1"
-pixelforge = { version = "0.18.0", features = ["dmabuf", "pyrowave"] }
+pixelforge = { version = "0.18.1", features = ["dmabuf", "pyrowave"] }
 rcgen = "0.14.8"
 rsa = "0.9.10"
 rtsp-types = "0.1.3"
@@ -92,7 +92,7 @@ steamlocate = "2.1.0"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "tracing"] }
-tokio-enet = "0.2.1"
+tokio-enet = "0.3.0"
 tokio-rustls = "0.26.4"
 toml = "1.1.2"
 toml_edit = { version = "0.25.13", optional = true }

@@ -734,7 +734,9 @@ fn source_stream(state: &Rc<State>) -> Result<(pw::stream::StreamRc, pw::stream:
 			*pw::keys::NODE_LATENCY => format!("{SOURCE_QUANTUM}/{SINK_SAMPLE_RATE}"),
 			*pw::keys::AUDIO_CHANNELS => "1",
 			"audio.position" => "MONO",
-			"priority.session" => "2000",
+			// Higher than the sink's priority (2000) so WirePlumber picks the microphone over the
+			// sink's monitor ports as the default audio source.
+			"priority.session" => "2500",
 		},
 	)?;
 	let process_state = Rc::downgrade(state);

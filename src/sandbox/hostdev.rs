@@ -158,7 +158,7 @@ fn hid_phys(hid_device: &Path) -> Option<String> {
 
 /// Valve's USB vendor ID: the Steam Controller and the Steam Deck have a vendor-defined report
 /// descriptor, and Steam reads their `hidraw` nodes.
-const VALVE_VENDOR: &str = "000028DE";
+pub(super) const VALVE_VENDOR: &str = "000028DE";
 
 /// Whether a HID device is a gamepad or joystick. The report descriptor decides: it exists before
 /// the `hidraw` node, while drivers such as hid-playstation add their input devices after it. The

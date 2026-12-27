@@ -24,6 +24,8 @@ const DATAGRAM = { video: 1, audio: 2, microphone: 3 };
 const LOSS_TIMEOUT_MS = 40;
 // How often to ask again for a key frame while the stream waits for one.
 const KEY_FRAME_RETRY_MS = 250;
+// While the stream waits for a key frame, forget a frame that got no data for this long.
+const STALE_FRAME_MS = 1000;
 // How long to wait for the recovery frame after a loss (plus the round trip), before a key frame.
 const RECOVERY_TIMEOUT_MS = 250;
 // A decoder error this soon after a recovery frame means that the decoder cannot use them.
@@ -590,8 +592,12 @@ class Player {
     this.writer = control.writable.getWriter();
     this.readControl(control.readable.getReader());
 
-    try { this.transport.datagrams.incomingHighWaterMark = 4096; } catch { /* Not in every browser. */ }
-    this.readDatagrams(this.transport.datagrams.readable.getReader());
+    // Room for a large key frame. `incomingHighWaterMark` is the old name of this setting.
+    const datagrams = this.transport.datagrams;
+    try {
+      datagrams["incomingMaxBufferedDatagrams" in datagrams ? "incomingMaxBufferedDatagrams" : "incomingHighWaterMark"] = 4096;
+    } catch { /* Not in every browser. */ }
+    this.readDatagrams(datagrams.readable.getReader());
 
     this.setStatus("Starting the application…");
     this.send(CLIENT.start, new TextEncoder().encode(JSON.stringify({
@@ -778,6 +784,8 @@ class Player {
   /// Declare lost the frames that block decoding for too long.
   checkLoss() {
     if (this.waitingKey) {
+      // Frames that will not complete any more, so that a long wait does not fill the memory.
+      for (const [n, f] of this.frames) if (performance.now() - f.last > STALE_FRAME_MS) this.frames.delete(n);
       if (performance.now() - this.lastKeyRequest > KEY_FRAME_RETRY_MS) this.requestKeyFrame();
       return;
     }

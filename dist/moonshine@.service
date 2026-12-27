@@ -15,4 +15,4 @@ Delegate=yes
 DelegateSubgroup=main
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

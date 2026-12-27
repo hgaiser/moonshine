@@ -78,6 +78,7 @@ impl BrowserStreamRequest {
 			audio_channel_mask: channel_mask(self.audio_channels),
 			surround_params: None,
 			hdr: self.hdr,
+			gamepads: 0,
 			extensions: Default::default(),
 		}
 	}

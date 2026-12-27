@@ -221,12 +221,19 @@ pub struct ScannerForm {
 	/// Faugus only: whether games hidden in its library are included.
 	#[serde(default)]
 	pub include_hidden: bool,
+	/// Steam only: whether the non-Steam games in its library are included.
+	#[serde(default = "default_true")]
+	pub include_shortcuts: bool,
 	pub pre_command: String,
 	pub post_command: String,
 	pub env: String,
 	/// Steam only: the profile whose Steam the scanner reads, or empty for none.
 	#[serde(default)]
 	pub profile: String,
+}
+
+fn default_true() -> bool {
+	true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Moonshine: play your Linux games on any screen</title>
+<meta name="description" content="Moonshine streams games from your Linux PC to your phone, tablet, handheld, TV or another computer. Open source, no monitor needed.">
+<link rel="canonical" href="https://hgaiser.github.io/moonshine/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Moonshine">
+<meta property="og:description" content="Play your Linux games on any screen. Free and open source game streaming.">
+<meta property="og:url" content="https://hgaiser.github.io/moonshine/">
+<meta property="og:image" content="https://hgaiser.github.io/moonshine/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0d0a22">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<nav aria-label="Main"><a class="logo" href="#top">moonshine</a><a href="#features">Features</a><a href="#nightjar">Nightjar</a><a href="#install">Install</a><a href="tips.html">Tips</a><a href="https://github.com/hgaiser/moonshine">GitHub</a></nav>
+<div class="hero" id="top">
+<picture><source media="(max-width:640px)" srcset="scene-small.png"><source media="(min-width:2100px)" srcset="scene-wide.png"><img src="scene.png" alt="Pixel-art wizard who holds a glowing potion and draws moonlight into his staff, under a full moon"></picture>
+<div class="say">
+<h1>Play your Linux games on any screen</h1>
+<p>Moonshine streams games from your PC to your phone, tablet, handheld, TV or another computer. It is free and open source.</p>
+<div class="acts"><a class="btn go" href="#install">Install Moonshine</a><a class="btn" href="https://github.com/hgaiser/moonshine">View on GitHub</a></div>
+</div>
+</div>
+</header>
+<main>
+<section class="band desk"><div class="in">
+<h2>Streaming doesn't take over your desktop</h2>
+<p>Every stream runs in a display of its own that exists only in memory. The game never appears on your monitor, and the PC doesn't even need one.</p>
+<div class="trio">
+<div><svg viewBox="0 0 96 64" role="img" aria-label="A monitor with an ordinary desktop on it"><g id="mon"></g></svg><h3>Your monitor</h3><p>Someone can keep working or browsing here. Nothing changes when a stream starts.</p></div>
+<div><svg viewBox="0 0 96 64" role="img" aria-label="A PC tower that sends out moonlight"><g id="pc"></g></svg><h3>Your PC</h3><p>The game renders on your graphics card, at the size and frame rate of the device you play on.</p></div>
+<div><svg viewBox="0 0 96 64" role="img" aria-label="A TV and a phone that show the same game"><g id="tv"></g></svg><h3>Your stream</h3><p>Picture and sound go to your device. Its controller, mouse, keyboard or touchscreen plays the game.</p></div>
+</div>
+</div></section>
+
+<section class="band" id="features"><div class="in">
+<h2>What you get</h2>
+<div class="cols">
+<div><h3>Hardware encoding</h3><p>H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics cards, with HDR10 for games that support it.</p></div>
+<div><h3>Your whole library</h3><p>Moonshine finds the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus by itself.</p></div>
+<div><h3>Controllers that fit</h3><p>Motion, touchpad, rumble and haptics work. A game sees only the controllers of its own stream.</p></div>
+<div><h3>Surround sound</h3><p>Stereo, 5.1 and 7.1, separate from the sound of your desktop.</p></div>
+<div><h3>Play in the browser</h3><p>Stream in Chrome, Edge or Firefox, with nothing to install on the other device.</p></div>
+<div><h3>Ready for a server</h3><p>It runs as a service, without a monitor, a dummy plug or a logged-in user.</p></div>
+</div>
+</div></section>
+
+<section class="band panel"><div class="in">
+<h2>Run it from a control panel</h2>
+<p>Open it in your browser to pair devices, add games, change settings and watch the stream live.</p>
+<img class="shot" src="control-panel.webp" width="1600" height="1109" alt="The control panel during a stream, with live graphs of frame latency, bitrate and frame rate">
+<div class="two">
+<div><h3>Games add themselves</h3><p style="margin-top:8px;color:var(--soft)">Scanners keep the list up to date when you install or remove a game. Hide what you don't want to see, or add any other program with one command.</p></div>
+<img class="shot" src="control-panel-applications.webp" width="1600" height="1109" loading="lazy" alt="The applications page of the control panel, with a list of Steam games that a scanner found">
+</div>
+</div></section>
+
+<section class="band night" id="nightjar"><div class="in">
+<h2>Best with Nightjar</h2>
+<p>Nightjar is a free and open source client for Android, Windows, Linux, SteamOS, macOS, iOS, Apple TV and LG webOS. Moonshine works with Moonlight too, but with Nightjar you get more.</p>
+<div class="cols">
+<div><h3>Less delay</h3><p>The PyroWave codec trades bandwidth for speed on a fast network, and your device draws the mouse cursor itself.</p></div>
+<div><h3>Better picture</h3><p>HDR10+, Dolby Vision and sharp coloured text, also on devices that can't decode 4:4:4.</p></div>
+<div><h3>Better sound</h3><p>Lossless audio, 7.1.4, surround on headphones, and a night mode for quiet listening.</p></div>
+<div><h3>Play together</h3><p>Continue your game on another device, or let up to four guests join with their own controllers.</p></div>
+<div><h3>Save the moment</h3><p>Keep a clip of what just happened, or record the whole session.</p></div>
+<div><h3>Reach your PC</h3><p>Share the clipboard, send files, pause the game, or put the PC to sleep.</p></div>
+</div>
+<a class="btn" href="https://github.com/RamazanKara/nightjar#install">Get Nightjar</a>
+</div></section>
+
+<section class="band" id="install"><div class="in">
+<h2>Install it with one command</h2>
+<p>Run this as your normal user. The script picks the right package for your system, and asks for <code>sudo</code> when it needs it.</p>
+<div class="cmd"><pre tabindex="0"><code id="line">curl -fsSL https://github.com/hgaiser/moonshine/releases/latest/download/moonshine-install.sh | bash</code></pre><button class="btn go" id="copy" type="button">Copy</button></div>
+<ol class="steps">
+<li><h3>Open the control panel</h3>Go to <code>http://localhost:47990</code> on your PC.</li>
+<li><h3>Pair your device</h3>Select your PC in Nightjar or Moonlight, and type the PIN that it shows on the Clients page.</li>
+<li><h3>Pick a game</h3>Select Steam or one of your games, and play.</li>
+</ol>
+<dl class="need">
+<dt>Systems</dt><dd>Arch, Debian 13+, Ubuntu 24.04+, Fedora 40+, Bazzite, SteamOS, and any other x86_64 Linux with glibc 2.39 or newer. NixOS has <a href="https://github.com/hgaiser/moonshine#nixos">its own module</a>.</dd>
+<dt>Graphics card</dt><dd>One with Vulkan video encoding: NVIDIA RTX, AMD RDNA2 or newer, or Intel Arc.</dd>
+<dt>More help</dt><dd><a href="https://github.com/hgaiser/moonshine#readme">Full instructions</a> and <a href="tips.html">tips for common setups</a>.</dd>
+</dl>
+</div></section>
+
+<section class="band panel" id="tips"><div class="in">
+<h2>Make it yours</h2>
+<p>Short recipes for common setups.</p>
+<ul class="links">
+<li><a href="tips.html#run-a-desktop-environment-for-a-full-remote-desktop">Stream a whole desktop</a>Use KDE Plasma, COSMIC or Sway from another device.</li>
+<li><a href="tips.html#use-the-gyro-of-a-steam-deck">Aim with a Steam Deck's gyro</a>Get its motion sensors and trackpads into your game.</li>
+<li><a href="tips.html#save-clips-of-your-game-stream-dvr">Save clips of your game</a>Keep the last seconds, or record everything.</li>
+<li><a href="tips.html#use-another-steam-account-in-the-stream">Use another Steam account</a>Play in the stream while someone else plays on the PC.</li>
+<li><a href="tips.html#share-folders-with-clients">Share folders</a>Browse and copy files of your PC from the couch.</li>
+<li><a href="tips.html#debug-a-failing-application">Fix a game that doesn't start</a>Find out what goes wrong, and where to look.</li>
+</ul>
+<a class="btn" href="tips.html">See all tips</a>
+</div></section>
+
+<section class="band ask"><div class="in">
+<h2>Questions</h2>
+<details open><summary>How does it compare to Sunshine?</summary><p>Sunshine runs on more platforms and has more features. Moonshine is for Linux only, and gives each stream its own display instead of capturing your desktop.</p></details>
+<details><summary>Can I play over the internet?</summary><p>Yes, through a VPN such as Tailscale, WireGuard or ZeroTier. Don't open Moonshine's ports to the internet: it is not made for public networks.</p></details>
+<details><summary>Can two devices stream at the same time?</summary><p>Yes, when they play the same game. Two different games at once are not supported.</p></details>
+<details><summary>Can I stream a whole desktop?</summary><p>Yes. Add a desktop such as KDE Plasma or COSMIC as an application. <a href="tips.html#run-a-desktop-environment-for-a-full-remote-desktop">The tips explain how, and what doesn't work.</a></p></details>
+</div></section>
+</main>
+<footer><div class="in"><span>Moonshine is released under the BSD 2-Clause License.</span><a href="https://github.com/hgaiser/moonshine/releases">Releases</a><a href="https://github.com/hgaiser/moonshine/issues">Report a problem</a><a href="https://discord.com/invite/moonlight-stream-352065098472488960">Discord</a></div></footer>
+<script>
+{
+const C={k:'#07051a',e:'#30286a',m:'#483a8c',v:'#6856b4',b:'#788be0',w:'#ecebff',l:'#aab4f5',g:'#e8c46a',y:'#ffe18c',c:'#5adce6',d:'#211a4c',n:'#17123a',s:'#be8c6e'};
+const draw=(id,a)=>{document.getElementById(id).innerHTML=a.map(([c,x,y,w,h])=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${C[c]}"/>`).join('')};
+const lamp=(x,y,r,c)=>{const a=[];for(let i=-r;i<r;i++){const h=Math.round(Math.sqrt(r*r-(i+.5)**2));a.push([c,x+i,y-h,1,2*h])}return a};
+// The game: a small night scene, drawn in a w x h box.
+const game=(x,y,w,h)=>{const a=[['e',x,y,w,h]];
+ for(let i=0;i<w;i+=7)a.push(['l',x+i+(i*5)%6,y+1+(i*3)%Math.round(h/2),1,1]);
+ const r=Math.round(Math.min(h*.2,w*.2));a.push(...lamp(x+Math.round(w*.72),y+Math.round(h*.34),r,'w'));
+ for(let i=0;i<w;i++){const t=Math.min(Math.abs(i-w*.2)*.8,Math.abs(i-w*.55)*.9+2,Math.abs(i-w*.95)*.7+3),q=Math.max(2,Math.round(h*.52-t));a.push(['m',x+i,y+h-q,1,q])}
+ a.push(['k',x,y+h-3,w,3],['g',x+Math.round(w*.35),y+h-7,2,2],['c',x+Math.round(w*.35),y+h-5,2,3]);
+ return a.map(([c,X,Y,W,H])=>[c,X,Y,Math.min(W,x+w-X),H]).filter(q=>q[3]>0)};
+draw('mon',[['v',12,4,72,44],['k',14,6,68,40],['d',14,6,68,40],['n',14,42,68,4],['g',16,43,2,2],['l',20,43,2,2],['l',24,43,2,2],
+ ['v',19,10,36,25],['w',20,14,34,20],['l',23,17,20,1],['l',23,20,26,1],['l',23,23,23,1],['l',23,26,27,1],['l',23,29,12,1],
+ ['b',47,20,30,18],['n',48,23,28,14],['c',51,26,12,1],['c',51,29,18,1],['c',51,32,8,1],
+ ['e',42,48,12,8],['v',32,56,32,3]]);
+const rays=[];for(let x=60;x<96;x++)for(let y=0;y<64;y++){const o=Math.abs(y-30),r=2+(x-60)*.55;if(o<r&&(x+y)%2===0&&(x*7+y*13)%9<8-(x-60)/7)rays.push([o<r/2?'w':'b',x,y,1,1])}
+draw('pc',[...rays,['v',30,6,32,52],['n',32,8,28,48],['e',34,11,24,3],['l',36,12,8,1],['m',34,18,24,24],...lamp(46,30,9,'c'),...lamp(46,30,6,'w'),['e',34,46,24,1],['e',34,49,24,1],['e',34,52,24,1],['g',55,12,2,1],['e',33,58,5,2],['e',54,58,5,2]]);
+draw('tv',[['v',4,6,66,40],...game(6,8,62,36),['v',16,46,4,4],['v',54,46,4,4],['l',72,24,20,36],['k',73,25,18,34],...game(74,28,16,28)]);
+const b=document.getElementById('copy'),l=document.getElementById('line');
+b.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(l.textContent);b.textContent='Copied'}catch{getSelection().selectAllChildren(l);b.textContent='Selected'}setTimeout(()=>b.textContent='Copy',2000)});
+}
+</script>
+</body>
+</html>

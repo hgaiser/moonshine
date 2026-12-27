@@ -236,6 +236,7 @@ pub async fn run_test_sandbox(
 			host_gamepads,
 			steam_integration,
 			launch_timeout: std::time::Duration::from_millis(200),
+			gamepads: 0,
 			profile_home: None,
 		},
 		stop.clone(),

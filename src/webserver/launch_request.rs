@@ -30,6 +30,8 @@ pub(super) struct LaunchRequest {
 	pub audio_channel_mask: u32,
 	pub surround_params: Option<SurroundParams>,
 	pub hdr: bool,
+	/// The number of gamepads the client has (`gcmap`, a bit for each).
+	pub gamepads: usize,
 	pub extensions: LaunchExtensions,
 	/// Whether the user agreed to close the running game, from a client that asks them.
 	pub replace: Option<bool>,
@@ -61,6 +63,7 @@ impl LaunchRequest {
 			audio_channel_mask: audio >> 16,
 			surround_params: SurroundParams::parse_optional(params.remove("surroundParams").as_deref()),
 			hdr: number(&params, "hdrMode").is_some_and(|mode| mode != 0),
+			gamepads: number(&params, "gcmap").map_or(0, |mask| mask.count_ones() as usize),
 			replace: params.get("rlConfirmReplace").map(|value| value == "1"),
 			extensions: LaunchExtensions::from_params(&mut params),
 		})

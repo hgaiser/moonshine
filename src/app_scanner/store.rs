@@ -153,7 +153,8 @@ impl SteamUser {
 	}
 }
 
-/// The times of `localconfig.vdf`, by app id.
+/// The times of `localconfig.vdf`, by app id. For a non-Steam game that is only how long it was
+/// played: `shortcuts.vdf` has the date.
 fn played(text: &str) -> HashMap<String, Played> {
 	/// Steam's date for games played before it kept dates.
 	const UNKNOWN_DATE: u64 = 86400;
@@ -167,6 +168,15 @@ fn played(text: &str) -> HashMap<String, Played> {
 	apps.iter()
 		.filter_map(|(id, app)| {
 			let app = app.first()?.get_obj()?;
+			// Steam keeps the playtime of a non-Steam game under its id as a signed number. Under
+			// the id itself, which no game of the store reaches, it keeps other things.
+			if let Ok(id) = id.parse::<i64>()
+				&& !(0..=i64::from(i32::MAX)).contains(&id)
+			{
+				let id = i32::try_from(id).ok()?.cast_unsigned();
+				let minutes = number(app, "Playtime");
+				return Some((id.to_string(), Played { last: None, minutes }));
+			}
 			let last = number(app, "LastPlayed");
 			let played = Played {
 				// Steam lists the apps of the library; one without the fields was never played.
@@ -349,6 +359,8 @@ mod tests {
 					"\"UserLocalConfigStore\" {{ \"Software\" {{ \"valve\" {{ \"Steam\" {{ \"apps\" {{\n\
 					 \"400\" {{ \"LastPlayed\" \"1700000000\" \"Playtime\" \"{minutes}\" }}\n\
 					 \"500\" {{ \"LastPlayed\" \"86400\" \"Playtime\" \"4\" }}\n\
+					 \"3633799759\" {{ \"BadgeData\" \"02\" }}\n\
+					 \"-661167537\" {{ \"Playtime\" \"43\" }}\n\
 					 \"600\" {{ \"cloud\" {{ }} }}\n}} }} }} }} }}"
 				),
 			)
@@ -371,7 +383,7 @@ mod tests {
 			root: root.to_path_buf(),
 			manifest: root.join(format!("appmanifest_{id}.acf")),
 		};
-		let ids = ["400", "500", "600", "700"];
+		let ids = ["400", "500", "600", "700", "3633799759"];
 		let files: Vec<_> = ids.iter().map(|id| files(id)).collect();
 		let games = steam_games(ids.into_iter().zip(&files));
 		let played = |at: usize| games[&files[at].manifest].played;
@@ -380,6 +392,7 @@ mod tests {
 		assert_eq!(played(1), known(None, Some(4)));
 		assert_eq!(played(2), known(Some(0), Some(0)));
 		assert_eq!(played(3), known(None, None));
+		assert_eq!(played(4), known(None, Some(43)));
 		assert_eq!(games[&files[0].manifest].collections, ["best", "Puzzles"]);
 		assert_eq!(games[&files[1].manifest].collections, ["Puzzles"]);
 	}
