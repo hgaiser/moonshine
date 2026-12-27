@@ -128,6 +128,11 @@ impl PreparedController {
 }
 
 impl LaunchExtensions {
+	/// The display scale as a factor: 1.0 when the client asks for none.
+	pub fn scale(&self) -> f64 {
+		self.display_scale.map_or(1.0, |percent| f64::from(percent) / 100.0)
+	}
+
 	/// Takes the extension parameters out of a `/launch` or `/resume` query.
 	pub fn from_params(params: &mut HashMap<String, String>) -> Self {
 		Self {
@@ -638,6 +643,16 @@ mod tests {
 		for wrong in ["0", "99", "501", "x", ""] {
 			assert_eq!(scale(wrong), None, "{wrong}");
 		}
+
+		let factor = |display_scale| {
+			LaunchExtensions {
+				display_scale,
+				..Default::default()
+			}
+			.scale()
+		};
+		assert_eq!(factor(Some(150)), 1.5);
+		assert_eq!(factor(None), 1.0);
 	}
 
 	#[test]
