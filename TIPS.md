@@ -222,14 +222,7 @@ If a DualSense does not rumble in a game that runs with GE-Proton, your client p
 PROTON_DUALSENSE_BT_AS_USB=0 %command%
 ```
 
-Or use a virtual DualShock 4 for all games, which has no adaptive triggers. Set this in the configuration file, and restart Moonshine:
-
-```toml
-[stream.control.gamepad]
-without_haptics = "dualshock4"
-```
-
-A client that plays the haptics needs neither: it gets the wired DualSense.
+A client that plays the haptics does not need this: it gets the wired DualSense.
 
 #### Details
 

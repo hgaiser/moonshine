@@ -81,17 +81,6 @@ pub enum DualSenseConnection {
 	Bluetooth,
 }
 
-/// The virtual pad in place of the wired DualSense, for a client that does not play its haptics.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WithoutHaptics {
-	/// A Bluetooth DualSense.
-	#[default]
-	Bluetooth,
-	/// A DualShock 4 (PS4) pad.
-	Dualshock4,
-}
-
 /// Configuration for gamepad input handling.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,16 +101,9 @@ pub struct GamepadConfig {
 	/// card, or `"bluetooth"`. Some games and Protons do not know the Bluetooth one.
 	///
 	/// `"usb"` needs the kernel module `vhci-hcd`, and write access to its files, as USB
-	/// forwarding does (`[usb]`). Without them, the pad is a Bluetooth one. It also needs a client
-	/// that plays the DualSense's haptics: see `without_haptics` for the others.
+	/// forwarding does (`[usb]`), and a client that plays the DualSense's haptics: some games send
+	/// only those to a wired pad, and no rumble. Without them, the pad is a Bluetooth one.
 	pub dualsense: DualSenseConnection,
-
-	/// The virtual pad for a client that does not play the DualSense's haptics, with
-	/// `dualsense = "usb"`: `"bluetooth"` (the default), a Bluetooth DualSense, or `"dualshock4"`.
-	/// Some games send only haptics to a wired DualSense, and no rumble. GE-Proton shows a Bluetooth
-	/// DualSense to them as a wired one, unless `PROTON_DUALSENSE_BT_AS_USB=0` is set. A DualShock 4
-	/// does not need that, but has no adaptive triggers.
-	pub without_haptics: WithoutHaptics,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
@@ -136,20 +118,16 @@ pub struct GamepadConfig {
 impl GamepadConfig {
 	/// The virtual pad for `info`: the client's pick, or the one for its kind.
 	pub(super) fn profile_for(&self, info: &GamepadInfo) -> super::virtual_pad::ProfileKind {
-		if let Some(profile) = self.profile_override {
-			return profile;
-		}
-		if self.lacks_haptics(info) && self.without_haptics == WithoutHaptics::Dualshock4 {
-			return ProfileKind::DualShock4;
-		}
-		info.profile(self.motion_profile)
+		self.profile_override
+			.unwrap_or_else(|| info.profile(self.motion_profile))
 	}
 
 	/// Whether `info` would get a wired DualSense, but its client does not play the haptics. A game
 	/// may play only the haptics on a wired one, and no rumble: the user would feel nothing.
 	fn lacks_haptics(&self, info: &GamepadInfo) -> bool {
-		let profile = (self.profile_override).unwrap_or_else(|| info.profile(self.motion_profile));
-		profile == ProfileKind::DualSense && self.dualsense == DualSenseConnection::Usb && !info.has_haptics()
+		self.profile_for(info) == ProfileKind::DualSense
+			&& self.dualsense == DualSenseConnection::Usb
+			&& !info.has_haptics()
 	}
 
 	/// How a virtual DualSense for `info` is connected: a client that does not play the haptics
@@ -712,7 +690,7 @@ impl Gamepad {
 			tracing::info!(
 				index = info.index,
 				profile = ?kind,
-				"The client does not play the DualSense's haptics, so its pad is not a wired DualSense: some games would not rumble. See `without_haptics` in the configuration."
+				"The client does not play the DualSense's haptics, so its pad is not a wired DualSense: some games would not rumble."
 			);
 		}
 		let wired = if kind != ProfileKind::DualSense || config.connection_for(info) != DualSenseConnection::Usb {
@@ -1060,18 +1038,6 @@ mod tests {
 				(ProfileKind::DualSense, DualSenseConnection::Bluetooth),
 			]
 		);
-	}
-
-	#[test]
-	fn a_client_without_haptics_can_get_a_dualshock_4() {
-		let config = "without_haptics = \"dualshock4\"";
-		let [with, without] = playstation_pads(config);
-		assert_eq!(with, (ProfileKind::DualSense, DualSenseConnection::Usb));
-		assert_eq!(without.0, ProfileKind::DualShock4);
-		// The other pads do not depend on the haptics.
-		let config: GamepadConfig = toml::from_str(config).unwrap();
-		assert_eq!(config.profile_for(&info(0x01, 0)), ProfileKind::XboxOne);
-		assert_eq!(config.profile_for(&info(0x03, 0)), ProfileKind::SwitchPro);
 	}
 
 	#[test]
