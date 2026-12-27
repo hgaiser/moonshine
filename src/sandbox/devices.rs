@@ -185,6 +185,13 @@ impl Task {
 		}
 	}
 
+	/// Whether the session made the device at `sysfs`: a virtual one has the session's tag in its
+	/// `phys`, a USB one has the driver's.
+	fn owns(&self, phys: Option<String>, sysfs: &Path) -> bool {
+		phys.is_some_and(|phys| phys.starts_with(&self.tag))
+			|| crate::usb::belongs_to(sysfs.to_string_lossy().trim_start_matches("/sys"), &self.tag)
+	}
+
 	/// The number of the session's pads whose nodes are all in the sandbox.
 	fn complete_pads(&self) -> usize {
 		let hid_devices: BTreeSet<PathBuf> = (self.present.iter())
@@ -196,8 +203,8 @@ impl Task {
 				} else {
 					device
 				};
-				let ours = hid_phys_of(&hid).is_some_and(|phys| phys.starts_with(&self.tag));
-				ours.then(|| std::fs::canonicalize(hid).ok()).flatten()
+				let hid = std::fs::canonicalize(hid).ok()?;
+				self.owns(hid_phys_of(&hid), &hid).then_some(hid)
 			})
 			.collect();
 		(hid_devices.iter())
@@ -265,10 +272,7 @@ impl Task {
 			Some(_) => input_phys(&sysfs),
 			None => hid_phys(&sysfs),
 		};
-		let devpath = sysfs.to_string_lossy();
-		if phys.is_some_and(|phys| phys.starts_with(&self.tag))
-			|| crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag)
-		{
+		if self.owns(phys, &sysfs) {
 			return true;
 		}
 		match input {
