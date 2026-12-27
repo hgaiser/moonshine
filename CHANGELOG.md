@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- `compositor_scale` for applications: a nested KDE Plasma desktop follows the display scaling that the client asks for (**PC display scaling** in Nightjar), at the full resolution of the stream.
+- Nightjar's **PC display scaling** now scales a whole KDE Plasma desktop, and all Wayland apps with their menus and dialogs, at the full resolution of the stream. X11 apps other than Steam are no longer scaled. (#362, @Arecsu)
 
 ## [v0.24.0] - 26-12-2026
 

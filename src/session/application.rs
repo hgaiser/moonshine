@@ -63,13 +63,6 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub steam_integration: bool,
 
-	/// Apply the client's display scaling in the compositor instead of with toolkit variables
-	/// such as `QT_SCALE_FACTOR`. Turn it on for a nested desktop (KDE Plasma), which takes its
-	/// scale from the compositor; leave it off (the default) for anything else, as the
-	/// compositor does not scale X11 windows and dialogs.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub compositor_scale: bool,
-
 	/// Extra environment variables for the application. They override the
 	/// variables Moonshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -172,7 +165,6 @@ impl Default for ApplicationConfig {
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
 			steam_integration: false,
-			compositor_scale: false,
 			env: BTreeMap::new(),
 			profile: None,
 			host_gamepads: false,
@@ -365,18 +357,17 @@ async fn warn_about_host_steam(command: &[String]) {
 /// power menu has "Exit Big Picture Mode", not "Switch to Desktop").
 const GAMESCOPE_SESSION_ENV: &[&str] = &["XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY"];
 
-/// The variables that make an app draw its text and controls at `percent` of their size, for the
-/// toolkits that take one: Qt, GTK 3, Enlightenment and the Steam client's windows. A game
-/// draws its own interface and does not look at them.
-pub(crate) fn scale_envs(percent: u32) -> [(String, String); 5] {
-	let factor = format!("{}", f64::from(percent) / 100.0);
+/// The variables for an app when the client asks for a display scale of `percent`. The compositor
+/// scales Wayland windows; these are for what it cannot do.
+pub(crate) fn scale_envs(percent: u32) -> [(String, String); 2] {
 	[
-		("QT_SCALE_FACTOR", factor.clone()),
-		// `GDK_SCALE` takes whole numbers only, and works under X11 only.
-		("GDK_DPI_SCALE", factor.clone()),
-		("ELM_SCALE", factor.clone()),
-		("STEAM_FORCE_DESKTOPUI_SCALING", factor),
-		("XCURSOR_SIZE", (24 * percent / 100).to_string()),
+		// The Steam client's windows are X11 windows, which the compositor does not scale.
+		(
+			"STEAM_FORCE_DESKTOPUI_SCALING",
+			format!("{}", f64::from(percent) / 100.0),
+		),
+		// An SDL 3 game that does not ask for a high pixel density would draw fewer pixels.
+		("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY", "1".to_string()),
 	]
 	.map(|(key, value)| (key.to_string(), value))
 }
