@@ -92,3 +92,6 @@ overrides:
       # Each session runs its own PipeWire and WirePlumber for its audio.
       - pipewire
       - wireplumber
+    suggests:
+      # Steam's performance overlay.
+      - mangohud
