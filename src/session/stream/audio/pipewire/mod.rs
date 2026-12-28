@@ -313,7 +313,7 @@ mod tests {
 		let (feedback, mut messages) = tokio::sync::mpsc::channel(64);
 		let sound = Arc::new(PadSound::new(0, true, feedback));
 		sound.set_haptics(true);
-		let _card = pad_card::PadCard::new(&socket, 0, sound).unwrap();
+		let _card = pad_card::PadCard::new(&socket, 0, None, sound).unwrap();
 		std::thread::sleep(Duration::from_millis(1000));
 
 		// As a game does: the card's four channels, through the PulseAudio server.

@@ -231,22 +231,27 @@ pub(super) fn nodes(phys: &str) -> Vec<String> {
 		if !uevent.lines().any(|line| line.strip_prefix("HID_PHYS=") == Some(phys)) {
 			continue;
 		}
-		nodes.extend(
-			children(&path.join("hidraw"))
-				.into_iter()
-				.filter_map(|p| node_name(&p, "hidraw")),
-		);
-		for input in children(&path.join("input")) {
-			for child in children(&input) {
-				nodes.extend(node_name(&child, "event").or_else(|| node_name(&child, "js")));
-			}
-		}
+		nodes.extend(hid_nodes(&path));
 	}
 	nodes.sort();
 	nodes
 }
 
-fn children(path: &Path) -> Vec<PathBuf> {
+/// The nodes of the HID device at `path` in sysfs.
+pub(super) fn hid_nodes(path: &Path) -> Vec<String> {
+	let mut nodes: Vec<String> = children(&path.join("hidraw"))
+		.into_iter()
+		.filter_map(|p| node_name(&p, "hidraw"))
+		.collect();
+	for input in children(&path.join("input")) {
+		for child in children(&input) {
+			nodes.extend(node_name(&child, "event").or_else(|| node_name(&child, "js")));
+		}
+	}
+	nodes
+}
+
+pub(super) fn children(path: &Path) -> Vec<PathBuf> {
 	std::fs::read_dir(path)
 		.map(|entries| entries.flatten().map(|e| e.path()).collect())
 		.unwrap_or_default()

@@ -30,5 +30,11 @@ SUBSYSTEM=="input", KERNEL=="event*|js*", DEVPATH=="/devices/platform/vhci_hcd.*
 
 # The pads' hidraw nodes, which SDL and Steam use. Their HID parent has the `phys` in its uevent.
 SUBSYSTEM=="hidraw", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+# A USB device has the driver's `phys`.
+SUBSYSTEM=="hidraw", DEVPATH=="/devices/platform/vhci_hcd.*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+
+# The sound card of the virtual DualSense: PipeWire and PulseAudio on the desktop must not use it.
+# It plays nothing: the games use the pad's card in the stream's own PipeWire.
+SUBSYSTEM=="sound", DEVPATH=="/devices/platform/vhci_hcd.*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", ENV{ACP_IGNORE}="1", ENV{PULSE_IGNORE}="1"
 
 LABEL="moonshine_isolation_end"

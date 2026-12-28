@@ -29,14 +29,16 @@ pub(crate) struct PadCard {
 }
 
 impl PadCard {
-	/// Makes the card of the session's pad `number` in the PipeWire at `socket`.
-	pub fn new(socket: &Path, number: u8, sound: Arc<PadSound>) -> std::io::Result<Self> {
+	/// Makes the card of the session's pad `number` in the PipeWire at `socket`. `sysfs_path` is the
+	/// sound card of a USB pad in sysfs: Wine finds the pad that the card belongs to with it.
+	pub fn new(socket: &Path, number: u8, sysfs_path: Option<&str>, sound: Arc<PadSound>) -> std::io::Result<Self> {
 		let (quit, quit_rx) = pw::channel::channel();
 		let socket = socket.display().to_string();
+		let sysfs_path = sysfs_path.map(str::to_string);
 		let thread = std::thread::Builder::new()
 			.name("pad-card".to_string())
 			.spawn(move || {
-				if let Err(e) = run(&socket, number, &sound, quit_rx) {
+				if let Err(e) = run(&socket, number, sysfs_path.as_deref(), &sound, quit_rx) {
 					tracing::warn!("The sound card of pad {number} failed: {e}");
 				}
 			})?;
@@ -56,7 +58,13 @@ impl Drop for PadCard {
 	}
 }
 
-fn run(socket: &str, number: u8, sound: &Arc<PadSound>, quit: pw::channel::Receiver<Quit>) -> Result<(), pw::Error> {
+fn run(
+	socket: &str,
+	number: u8,
+	sysfs_path: Option<&str>,
+	sound: &Arc<PadSound>,
+	quit: pw::channel::Receiver<Quit>,
+) -> Result<(), pw::Error> {
 	init();
 	let main_loop = pw::main_loop::MainLoopRc::new(None)?;
 	let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -87,7 +95,7 @@ fn run(socket: &str, number: u8, sound: &Arc<PadSound>, quit: pw::channel::Recei
 			}
 		})
 		.register();
-	let sink = sink(&core, number, sound)?;
+	let sink = sink(&core, number, sysfs_path, sound)?;
 	// The card's own clock, as a real card has: one graph cycle, thus one block, each 1 ms.
 	let clock = main_loop.loop_().add_timer({
 		let stream = sink.0.clone();
@@ -99,7 +107,7 @@ fn run(socket: &str, number: u8, sound: &Arc<PadSound>, quit: pw::channel::Recei
 	let period = Duration::from_micros(HAPTICS_BLOCK as u64 * 1_000_000 / 48_000);
 	clock.update_timer(Some(period), Some(period)).into_result()?;
 	let _source = match sound.has_microphone() {
-		true => Some(source(&core, number, sound)?),
+		true => Some(source(&core, number, sysfs_path, sound)?),
 		false => None,
 	};
 	tracing::debug!("Pad {number} has a sound card.");
@@ -117,8 +125,14 @@ struct Played {
 }
 
 /// What both nodes say about the device.
-fn device(class: &str, name: String, channels: usize, positions: &str) -> pw::properties::PropertiesBox {
-	properties! {
+fn device(
+	class: &str,
+	name: String,
+	channels: usize,
+	positions: &str,
+	sysfs_path: Option<&str>,
+) -> pw::properties::PropertiesBox {
+	let mut properties = properties! {
 		*pw::keys::MEDIA_TYPE => "Audio",
 		*pw::keys::MEDIA_CLASS => class,
 		*pw::keys::NODE_NAME => name,
@@ -134,13 +148,22 @@ fn device(class: &str, name: String, channels: usize, positions: &str) -> pw::pr
 		"device.product.id" => "0x0ce6",
 		"device.product.name" => DESCRIPTION,
 		"alsa.card_name" => DESCRIPTION,
+	};
+	if let Some(path) = sysfs_path {
+		properties.insert("sysfs.path", path);
 	}
+	properties
 }
 
-fn sink(core: &pw::core::CoreRc, number: u8, sound: &Arc<PadSound>) -> Result<StreamWith<Played>, pw::Error> {
+fn sink(
+	core: &pw::core::CoreRc,
+	number: u8,
+	sysfs_path: Option<&str>,
+	sound: &Arc<PadSound>,
+) -> Result<StreamWith<Played>, pw::Error> {
 	const CHANNELS: usize = 4;
 	let name = format!("alsa_output.{CARD}{number}.analog-surround-40");
-	let mut properties = device("Audio/Sink", name, CHANNELS, "FL,FR,RL,RR");
+	let mut properties = device("Audio/Sink", name, CHANNELS, "FL,FR,RL,RR", sysfs_path);
 	// The actuators' sound must not wait, so the card drives its own graph in cycles of 1 ms (see
 	// `run`), which are below PipeWire's minimum and thus forced. Without that, it would get its
 	// cycles from the session's sink, each 5 or 10 ms.
@@ -187,13 +210,18 @@ fn sink(core: &pw::core::CoreRc, number: u8, sound: &Arc<PadSound>) -> Result<St
 	Ok((stream, listener))
 }
 
-fn source(core: &pw::core::CoreRc, number: u8, sound: &Arc<PadSound>) -> Result<StreamWith<Vec<f32>>, pw::Error> {
+fn source(
+	core: &pw::core::CoreRc,
+	number: u8,
+	sysfs_path: Option<&str>,
+	sound: &Arc<PadSound>,
+) -> Result<StreamWith<Vec<f32>>, pw::Error> {
 	const CHANNELS: usize = 2;
 	let name = format!("alsa_input.{CARD}{number}.analog-stereo");
 	let stream = pw::stream::StreamRc::new(
 		core.clone(),
 		DESCRIPTION,
-		device("Audio/Source", name, CHANNELS, "FL,FR"),
+		device("Audio/Source", name, CHANNELS, "FL,FR", sysfs_path),
 	)?;
 	let sound = sound.clone();
 	let listener = stream
@@ -242,4 +270,20 @@ fn connect(
 		flags | pw::stream::StreamFlags::MAP_BUFFERS,
 		&mut params,
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_usb_pads_card_has_its_sysfs_path() {
+		init();
+		let path = "/devices/platform/vhci_hcd.0/usb3/3-1/3-1:1.0/sound/card2";
+		let usb = device("Audio/Sink", "card".into(), 4, "FL,FR,RL,RR", Some(path));
+		assert_eq!(usb.get("sysfs.path"), Some(path));
+		assert_eq!(usb.get("device.bus"), Some("usb"));
+		let bluetooth = device("Audio/Sink", "card".into(), 4, "FL,FR,RL,RR", None);
+		assert_eq!(bluetooth.get("sysfs.path"), None);
+	}
 }
