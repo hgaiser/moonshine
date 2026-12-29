@@ -12,6 +12,7 @@ use super::manager::{GuestChoices, SessionShutdownReason};
 use super::{ActiveSession, GuestDevice, SessionKeyData, SessionKeysSender};
 use crate::clients::Permissions;
 use crate::extensions::HdrFormat;
+use crate::network_link::is_jumbo;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::client_ids::ClientIds;
@@ -109,7 +110,8 @@ enum PendingResume {
 	#[default]
 	None,
 	Staged(SessionKeyData),
-	Announced(SessionKeyData),
+	/// The client announced streams that fit, with this video packet size.
+	Announced(SessionKeyData, usize),
 }
 
 /// Tracks the running stream parameters and any resuming client's keys held between
@@ -148,28 +150,32 @@ impl ResumeState {
 		if let Some(mismatch) = self.mismatch(video, audio) {
 			return Err(ResumeAnnounceError::Mismatch(mismatch));
 		}
-		self.pending = PendingResume::Announced(keys);
+		self.pending = PendingResume::Announced(keys, video.packet_size);
 		Ok(())
 	}
 
 	/// The keys of the client that resumes the session, until PLAY applies them.
 	fn pending_keys(&self) -> Option<&SessionKeyData> {
 		match &self.pending {
-			PendingResume::Staged(keys) | PendingResume::Announced(keys) => Some(keys),
+			PendingResume::Staged(keys) | PendingResume::Announced(keys, _) => Some(keys),
 			PendingResume::None => None,
 		}
 	}
 
 	/// The ciphers that the announced client picked, for its keys.
 	fn set_ciphers(&mut self, ciphers: SessionCiphers) {
-		if let PendingResume::Announced(keys) = &mut self.pending {
+		if let PendingResume::Announced(keys, _) = &mut self.pending {
 			keys.ciphers = ciphers;
 		}
 	}
 
+	/// The keys of the announced client, whose video packet size is the running one from now on.
 	fn take_announced(&mut self) -> Option<SessionKeyData> {
 		match mem::take(&mut self.pending) {
-			PendingResume::Announced(keys) => Some(keys),
+			PendingResume::Announced(keys, packet_size) => {
+				self.video.packet_size = packet_size;
+				Some(keys)
+			},
 			other => {
 				self.pending = other;
 				None
@@ -179,7 +185,8 @@ impl ResumeState {
 
 	/// Why a resuming Moonlight client cannot use the running streams, if it cannot. The encoders
 	/// and packetizers keep the settings they started with, and another client (or a browser)
-	/// may have started them.
+	/// may have started them. Only the size of the video packets can change, as a client's network
+	/// does, but not from or to jumbo packets: those need a link that carries them.
 	fn mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
 		let (running, running_audio) = (&self.video, &self.audio);
 		let differences = [
@@ -203,8 +210,9 @@ impl ResumeState {
 					running.chroma_sampling_type, video.chroma_sampling_type
 				)
 			}),
-			(running.packet_size != video.packet_size)
-				.then(|| format!("packet size {} (asked: {})", running.packet_size, video.packet_size)),
+			(running.packet_size != video.packet_size
+				&& (is_jumbo(running.packet_size) || is_jumbo(video.packet_size)))
+			.then(|| format!("packet size {} (asked: {})", running.packet_size, video.packet_size)),
 			(running.encrypt_video != video.encrypt_video).then(|| {
 				format!(
 					"video encryption {} (asked: {})",
@@ -287,8 +295,8 @@ impl ActiveSession {
 	}
 
 	/// The streams of the session keep running and learn the client's address from its PINGs. PLAY
-	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers. A
-	/// client that asks for a stream that differs from the running one is refused.
+	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers and its
+	/// video packet size. A client that asks for a stream that differs from the running one is refused.
 	fn announce_resume(
 		&mut self,
 		video: &VideoStreamContext,
@@ -339,10 +347,16 @@ impl ActiveSession {
 	}
 
 	fn play_resume(&mut self, keys_tx: &SessionKeysSender) -> Result<(), ()> {
+		let running_size = self.resume.video.packet_size;
 		let Some(keys) = self.resume.take_announced() else {
 			tracing::warn!("StartSession rejected: no announced resume for active session");
 			return Err(());
 		};
+		let packet_size = self.resume.video.packet_size;
+		if packet_size != running_size {
+			tracing::info!("The resuming client takes video packets of {packet_size} bytes (was {running_size}).");
+		}
+		self.controls.video.set_packet_size(packet_size);
 		keys_tx.send_replace(keys);
 		// A Moonlight client takes the session over from a browser.
 		self.attach_gamestream();
@@ -477,5 +491,60 @@ mod tests {
 		);
 		assert!(resume.take_announced().is_none());
 		Ok(())
+	}
+
+	#[test]
+	fn a_resume_can_change_the_packet_size() {
+		let (video, audio) = stream_contexts(VideoFormat::Hevc);
+		let asks = |packet_size| VideoStreamContext {
+			packet_size,
+			..video.clone()
+		};
+		let mut resume = ResumeState::new(asks(992), audio.clone());
+		for size in [1360, 992, 992] {
+			let before = resume.video.packet_size;
+			resume.stage(keys(1));
+			assert_eq!(resume.announce(&asks(size), &audio), Ok(()));
+			// The running stream keeps its size until PLAY.
+			assert_eq!(resume.video.packet_size, before);
+			assert!(resume.take_announced().is_some());
+			assert_eq!(resume.video.packet_size, size);
+		}
+	}
+
+	#[test]
+	fn a_resume_that_stops_before_play_keeps_the_packet_size() {
+		let (video, audio) = stream_contexts(VideoFormat::Hevc);
+		let asked = VideoStreamContext {
+			packet_size: 992,
+			..video.clone()
+		};
+		let mut resume = ResumeState::new(video, audio.clone());
+		resume.stage(keys(1));
+		assert_eq!(resume.announce(&asked, &audio), Ok(()));
+		resume.clear();
+		assert!(resume.take_announced().is_none());
+		assert_eq!(resume.video.packet_size, 1392);
+	}
+
+	#[test]
+	fn a_resume_cannot_change_from_or_to_jumbo_packets() {
+		let (video, audio) = stream_contexts(VideoFormat::PyroWave);
+		let asks = |packet_size| VideoStreamContext {
+			packet_size,
+			..video.clone()
+		};
+		for (running, asked) in [(1392, 8192), (8192, 1392), (8192, 4096)] {
+			let mut resume = ResumeState::new(asks(running), audio.clone());
+			resume.stage(keys(1));
+			assert!(matches!(
+				resume.announce(&asks(asked), &audio),
+				Err(ResumeAnnounceError::Mismatch(message)) if message.contains("packet size")
+			));
+			assert_eq!(resume.video.packet_size, running);
+		}
+		let mut resume = ResumeState::new(asks(8192), audio.clone());
+		resume.stage(keys(1));
+		assert_eq!(resume.announce(&asks(8192), &audio), Ok(()));
 	}
 }

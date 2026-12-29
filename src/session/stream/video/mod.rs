@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -599,6 +599,15 @@ impl VideoStreamContext {
 	}
 }
 
+/// A restart of a client's frame numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamReset {
+	/// Tells the frames after the restart from the ones before it.
+	pub epoch: u32,
+	/// The video packet size from the restart on.
+	pub packet_size: usize,
+}
+
 /// What a client says about the reference frames, for the encode loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceRequest {
@@ -620,6 +629,8 @@ pub(crate) struct VideoStreamHandle {
 	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
+	/// The video packet size, which the packet handler reads at each reset.
+	packet_size: Arc<AtomicUsize>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
@@ -684,7 +695,12 @@ impl VideoStreamHandle {
 	/// The reset waits for the client's next PING: a reconnecting client usually arrives
 	/// from a new UDP port, and firing immediately would send the IDR to the old address.
 	pub fn request_reset(&self) {
-		self.resume_pending.store(true, Ordering::Relaxed);
+		self.resume_pending.store(true, Ordering::Release);
+	}
+
+	/// Set the video packet size, from the next reset on: frames before it keep the old one.
+	pub fn set_packet_size(&self, packet_size: usize) {
+		self.packet_size.store(packet_size, Ordering::Relaxed);
 	}
 
 	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
@@ -978,6 +994,7 @@ impl VideoPort {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let packet_size = Arc::new(AtomicUsize::new(context.packet_size));
 
 		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
 		// channel never holds more than the in-flight limit.
@@ -1017,6 +1034,7 @@ impl VideoPort {
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
+			packet_size.clone(),
 			stop.clone(),
 			sink_rx.clone(),
 			send_log.clone(),
@@ -1055,6 +1073,7 @@ impl VideoPort {
 			idr_tx,
 			reference_tx,
 			resume_pending,
+			packet_size,
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
@@ -1101,8 +1120,9 @@ fn spawn_handle_video_packets(
 	socket: Arc<UdpGsoSocket>,
 	mut address: ClientAddress,
 	mut start: StartWaiter,
-	reset_tx: broadcast::Sender<u32>,
+	reset_tx: broadcast::Sender<StreamReset>,
 	resume_pending: Arc<AtomicBool>,
+	packet_size: Arc<AtomicUsize>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
@@ -1158,7 +1178,10 @@ fn spawn_handle_video_packets(
 					// frame is a key frame.
 					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
 						reset_epoch += 1;
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					}
 				},
 				batch = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
@@ -1262,10 +1285,13 @@ fn spawn_handle_video_packets(
 					client_address = Some(ping_address);
 
 					// Fire a resume's reset now that frames reach the client's current address.
-					if resume_pending.swap(false, Ordering::Relaxed) {
+					if resume_pending.swap(false, Ordering::Acquire) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
 						reset_epoch += 1;
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					}
 				},
 			}
@@ -1297,6 +1323,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
@@ -1314,8 +1341,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn stalled_sender_fills_in_flight_slots() {
-		use std::sync::atomic::AtomicUsize;
-
 		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
 		let (reset_tx, _) = broadcast::channel(1);
@@ -1329,6 +1354,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),

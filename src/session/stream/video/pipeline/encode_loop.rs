@@ -29,14 +29,14 @@ use crate::session::stream::video::rate::{
 	self, Outcome, RateRequest, RateResult, Reason, Shape, Status, StreamChange,
 };
 use crate::session::stream::video::rate_control::ClientBitrate;
-use crate::session::stream::video::{ReferenceRequest, VideoDynamicRange, VideoStreamContext};
+use crate::session::stream::video::{ReferenceRequest, StreamReset, VideoDynamicRange, VideoStreamContext};
 
 /// What the client and the session ask of the encoder while it runs.
 pub(super) struct Requests {
 	pub key_frames: broadcast::Receiver<()>,
 	pub references: broadcast::Receiver<ReferenceRequest>,
-	/// Restarts of the client's frame numbers, each with its epoch.
-	pub resets: broadcast::Receiver<u32>,
+	/// Restarts of the client's frame numbers.
+	pub resets: broadcast::Receiver<StreamReset>,
 	pub changes: mpsc::UnboundedReceiver<StreamChange>,
 }
 
@@ -131,6 +131,8 @@ pub(super) struct EncodeLoop<'a> {
 	encoder: StreamEncoder,
 	/// The encoder's bitrate when the rate controller or the client changed it from the launch's.
 	encoder_bps: Option<u32>,
+	/// The size of the client's video packets, which bounds PyroWave's frames.
+	packet_size: usize,
 	/// The shape the encoder was made for, and the one the client asked for. The encoder is made
 	/// again with the first frame of the size asked for.
 	shape: Shape,
@@ -200,6 +202,7 @@ impl<'a> EncodeLoop<'a> {
 			encoded,
 			encoder,
 			encoder_bps: None,
+			packet_size: ctx.packet_size,
 			shape,
 			wanted: shape,
 			numbers: FrameNumbers::default(),
@@ -295,13 +298,13 @@ impl<'a> EncodeLoop<'a> {
 		let mut reset = None;
 		loop {
 			match self.requests.resets.try_recv() {
-				Ok(epoch) => reset = Some(epoch),
-				// The newest epoch is still queued; the next try_recv returns it.
+				Ok(newest) => reset = Some(newest),
+				// The newest reset is still queued; the next try_recv returns it.
 				Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
 				Err(_) => break,
 			}
 		}
-		let Some(epoch) = reset else {
+		let Some(reset) = reset else {
 			return;
 		};
 		tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
@@ -309,7 +312,11 @@ impl<'a> EncodeLoop<'a> {
 		let _ = self
 			.encoded
 			.messages
-			.blocking_send(ConsumerMessage::ResetCounters(epoch));
+			.blocking_send(ConsumerMessage::ResetCounters(reset));
+		if reset.packet_size != self.packet_size {
+			self.packet_size = reset.packet_size;
+			self.pipeline.limit_frames(&mut self.encoder, reset.packet_size);
+		}
 		self.numbers.restart();
 		self.recovery_due = false;
 		self.request_key_frame();
@@ -722,9 +729,9 @@ impl<'a> EncodeLoop<'a> {
 			height: stream_height,
 			fps_millihz: self.wanted.fps_millihz,
 		};
-		self.encoder = self
-			.pipeline
-			.new_encoder(self.context.clone(), next, Some((width, height)))?;
+		self.encoder =
+			self.pipeline
+				.new_encoder(self.context.clone(), next, Some((width, height)), self.packet_size)?;
 		// Made at the launch's bitrate, the peak; then at the one the stream runs at.
 		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
 			self.set_bitrate(bitrate);

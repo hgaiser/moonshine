@@ -68,10 +68,9 @@ impl StreamEncoder {
 				encoder.set_rate_control(rate_control)
 			},
 			Self::PyroWave(stream) => {
-				stream.max_frame_bytes = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
+				stream.budget.share = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
 					.with_bit_rate(u64::from(bitrate), stream.fps)
-					.max_frame_bytes
-					.min(stream.frame_limit);
+					.max_frame_bytes;
 				stream.encoder = None;
 				Ok(())
 			},
@@ -192,6 +191,20 @@ pub(super) struct EncodedPacket {
 	pub wall_latency: Duration,
 }
 
+/// The most bytes of a PyroWave frame.
+struct FrameBudget {
+	/// Its share of the bitrate.
+	share: usize,
+	/// What a frame may have, whatever the bitrate.
+	limit: usize,
+}
+
+impl FrameBudget {
+	fn bytes(&self) -> usize {
+		self.share.min(self.limit)
+	}
+}
+
 /// A PyroWave stream's encoder, made for the frames' source and colour as they come.
 pub(super) struct PyroWaveStream {
 	context: VideoContext,
@@ -200,9 +213,7 @@ pub(super) struct PyroWaveStream {
 	chroma: PyroWaveChroma,
 	/// 16-bit planes, for an HDR session, whose HDR frames need them.
 	wide: bool,
-	max_frame_bytes: usize,
-	/// The most bytes a frame may have, whatever the bitrate.
-	frame_limit: usize,
+	budget: FrameBudget,
 	/// The frame rate the frame budget is for.
 	fps: f64,
 	/// What the next frames are, and the stream colour to encode them to.
@@ -234,10 +245,12 @@ impl PyroWaveStream {
 			chroma,
 			wide,
 			// Every frame gets its share of the bitrate: PyroWave has no frames that cost more.
-			max_frame_bytes: PyroWaveConfig::new(width, height, chroma)
-				.with_bit_rate(bitrate, f64::from(fps))
-				.max_frame_bytes,
-			frame_limit: usize::MAX,
+			budget: FrameBudget {
+				share: PyroWaveConfig::new(width, height, chroma)
+					.with_bit_rate(bitrate, f64::from(fps))
+					.max_frame_bytes,
+				limit: usize::MAX,
+			},
 			fps: f64::from(fps),
 			source,
 			color,
@@ -246,11 +259,14 @@ impl PyroWaveStream {
 		}
 	}
 
-	/// Keep every frame within `bytes`, such as what a client's packets can carry.
+	/// Keep every frame within `bytes`, such as what a client's packets can carry. A higher limit
+	/// than before gives the frames their share of the bitrate back.
 	pub fn limit_frame_bytes(&mut self, bytes: usize) {
-		self.frame_limit = bytes;
-		self.max_frame_bytes = self.max_frame_bytes.min(bytes);
-		self.encoder = None;
+		let before = self.budget.bytes();
+		self.budget.limit = bytes;
+		if self.budget.bytes() != before {
+			self.encoder = None;
+		}
 	}
 
 	/// The encoder for the current source and colour, made again when they changed.
@@ -269,7 +285,7 @@ impl PyroWaveStream {
 				} else {
 					PyroWavePlaneFormat::Unorm8
 				})
-				.with_max_frame_bytes(self.max_frame_bytes);
+				.with_max_frame_bytes(self.budget.bytes());
 			self.encoder = None;
 			let encoder = PyroWaveEncoder::new(self.context.clone(), config)?;
 			tracing::debug!(
@@ -336,5 +352,20 @@ mod tests {
 			range: ColorRange::Limited,
 		});
 		assert!(hlg.limited_range && hlg.hlg_transfer && !hlg.pq_transfer && hlg.bt2020_matrix);
+	}
+
+	#[test]
+	fn a_higher_limit_gives_frames_their_share_back() {
+		let mut budget = FrameBudget {
+			share: 1000,
+			limit: usize::MAX,
+		};
+		assert_eq!(budget.bytes(), 1000);
+		budget.limit = 600;
+		assert_eq!(budget.bytes(), 600);
+		budget.limit = 800;
+		assert_eq!(budget.bytes(), 800);
+		budget.limit = 2000;
+		assert_eq!(budget.bytes(), 1000);
 	}
 }
