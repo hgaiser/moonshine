@@ -26,6 +26,13 @@ use crate::session::stream::video::{StatsSender, StreamEvent, StreamInfo, VideoS
 
 const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
+/// Why the session rejected an RTSP ANNOUNCE.
+#[derive(Debug)]
+pub(crate) enum StreamContextError {
+	ResumeMismatch(String),
+	Rejected,
+}
+
 /// Where a session is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
@@ -377,15 +384,24 @@ impl SessionManager {
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
 	pub async fn set_stream_context(
 		&self,
+		video: VideoStreamContext,
+		audio: AudioStreamContext,
+		ciphers: SessionCiphers,
+	) -> Result<(), ()> {
+		self.announce_streams(video, audio, ciphers).await.map_err(|_| ())
+	}
+
+	pub(crate) async fn announce_streams(
+		&self,
 		mut video: VideoStreamContext,
 		mut audio: AudioStreamContext,
 		ciphers: SessionCiphers,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamContextError> {
 		let mut guard = self.inner.lock().await;
 		let inner = &mut *guard;
 		let Some(current) = inner.session.as_mut() else {
 			tracing::warn!("SetStreamContext rejected: no active session");
-			return Err(());
+			return Err(StreamContextError::Rejected);
 		};
 		match &mut current.state {
 			SessionState::Launched { session, announced } => {
@@ -404,7 +420,7 @@ impl SessionManager {
 			SessionState::Active(active) => active.announce(video, audio, ciphers),
 			SessionState::Initialized(_) | SessionState::Changing => {
 				tracing::warn!("SetStreamContext rejected: session not yet launched");
-				Err(())
+				Err(StreamContextError::Rejected)
 			},
 		}
 	}

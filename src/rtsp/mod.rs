@@ -15,7 +15,7 @@ use crate::ShutdownReason;
 use crate::extensions::LaunchExtensions;
 use crate::gpu::GpuContext;
 use crate::network_link::NetworkLink;
-use crate::session::manager::SessionManager;
+use crate::session::manager::{SessionManager, StreamContextError};
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioStreamConfig;
@@ -429,18 +429,11 @@ impl RtspServer {
 			},
 		};
 
-		if self
+		let result = self
 			.session_manager
-			.set_stream_context(streams.video, streams.audio, streams.ciphers)
-			.await
-			.is_err()
-		{
-			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::InternalServerError);
-		}
-
-		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
-			.header(headers::CSEQ, cseq.to_string())
-			.build(Vec::new())
+			.announce_streams(streams.video, streams.audio, streams.ciphers)
+			.await;
+		announce_response(cseq, request.version(), result)
 	}
 
 	/// Whether the GPU encodes the picture, when it is packed 4:4:4: that is twice as high, which can
@@ -616,6 +609,21 @@ fn surround_param_lines(surround_params: Option<SurroundParams>) -> String {
 	result
 }
 
+fn announce_response(
+	cseq: i32,
+	version: rtsp_types::Version,
+	result: Result<(), StreamContextError>,
+) -> rtsp_types::Response<Vec<u8>> {
+	match result {
+		Ok(()) => rtsp_response(cseq, version, rtsp_types::StatusCode::Ok),
+		Err(StreamContextError::ResumeMismatch(mismatch)) => {
+			let reason = format!("The running stream differs: {mismatch}. Stop the session first.");
+			refusal_response(cseq, version, &reason)
+		},
+		Err(StreamContextError::Rejected) => rtsp_response(cseq, version, rtsp_types::StatusCode::InternalServerError),
+	}
+}
+
 fn rtsp_response(
 	cseq: i32,
 	version: rtsp_types::Version,
@@ -659,6 +667,17 @@ fn packed_444_fits(gpu: &GpuContext, format: VideoFormat, ten_bit: bool, width: 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn resume_mismatch_explains_why_announce_was_refused() {
+		let mismatch = "codec Hevc (asked: H264), dynamic range Hdr (asked: Sdr)";
+		let error = StreamContextError::ResumeMismatch(mismatch.into());
+		let response = announce_response(7, rtsp_types::Version::V1_0, Err(error));
+		assert_eq!(response.status(), rtsp_types::StatusCode::BadRequest);
+		assert_eq!(response.header(&headers::CSEQ).unwrap().as_str(), "7");
+		assert!(response.reason_phrase().contains(mismatch));
+		assert!(response.reason_phrase().contains("Stop the session first"));
+	}
 
 	#[tokio::test]
 	async fn partial_reads_do_not_reset_request_deadline() {

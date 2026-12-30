@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::sync::watch;
 
-use super::manager::{GuestChoices, SessionShutdownReason};
+use super::manager::{GuestChoices, SessionShutdownReason, StreamContextError};
 use super::{ActiveSession, GuestDevice, SessionKeyData, SessionKeysSender};
 use crate::clients::Permissions;
 use crate::extensions::HdrFormat;
@@ -268,9 +268,10 @@ impl ActiveSession {
 		video: VideoStreamContext,
 		audio: AudioStreamContext,
 		ciphers: SessionCiphers,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamContextError> {
 		if self.guest_handshake().is_some() {
 			self.announce_guest(video, audio, ciphers)
+				.map_err(|()| StreamContextError::Rejected)
 		} else {
 			self.announce_resume(&video, &audio, ciphers)
 		}
@@ -302,7 +303,7 @@ impl ActiveSession {
 		video: &VideoStreamContext,
 		audio: &AudioStreamContext,
 		ciphers: SessionCiphers,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamContextError> {
 		match self.resume.announce(video, audio) {
 			Ok(()) => {
 				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
@@ -311,13 +312,13 @@ impl ActiveSession {
 			},
 			Err(ResumeAnnounceError::NoStagedResume) => {
 				tracing::warn!("SetStreamContext rejected: no staged resume for active session");
-				Err(())
+				Err(StreamContextError::Rejected)
 			},
 			Err(ResumeAnnounceError::Mismatch(mismatch)) => {
 				tracing::warn!(
 					"A client cannot resume the session: the running stream differs from what it asks for: {mismatch}. Stop the session first."
 				);
-				Err(())
+				Err(StreamContextError::ResumeMismatch(mismatch))
 			},
 		}
 	}
