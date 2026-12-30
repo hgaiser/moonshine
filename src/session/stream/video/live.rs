@@ -21,6 +21,9 @@ pub(crate) struct LiveVideo {
 	/// The pace of the packets after lost frames, in bits per second (see
 	/// [`LossPace`](super::loss_pace::LossPace)). 0: none.
 	loss_pace: AtomicU64,
+	/// The least pace for the client's link, in bits per second, which the bitrate needs that the
+	/// client set. 0: it set none.
+	least_pace: AtomicU64,
 }
 
 impl LiveVideo {
@@ -45,6 +48,14 @@ impl LiveVideo {
 
 	pub fn set_loss_pace(&self, pace: Option<u64>) {
 		self.loss_pace.store(pace.unwrap_or(0), Ordering::Relaxed);
+	}
+
+	pub fn least_pace(&self) -> u64 {
+		self.least_pace.load(Ordering::Relaxed)
+	}
+
+	pub fn set_least_pace(&self, pace: u64) {
+		self.least_pace.store(pace, Ordering::Relaxed);
 	}
 
 	pub fn away(&self) -> bool {

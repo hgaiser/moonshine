@@ -564,6 +564,9 @@ pub struct VideoStreamContext {
 	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
 	pub launch_bitrate_kbps: u32,
 
+	/// The application's limit on the bitrate, in kb/s, which the client's changes stay within.
+	pub bitrate_limit_kbps: Option<u32>,
+
 	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
 	/// (a Moonlight launch). `None` when it is the encoder's own.
 	pub audio_bitrate: Option<usize>,
@@ -588,11 +591,13 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
-	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch and
+	/// `host_fec_percent` in the configuration.
+	pub(crate) fn budget(&self, fec_percent: u8, host_fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
 			launch_kbps: self.launch_bitrate_kbps,
-			launch_encoder_bps: self.bitrate,
+			max: rate::MaxBitrate::new(self.video_format, self.launch_bitrate_kbps, self.bitrate_limit_kbps),
+			host_fec_percent,
 			audio_bps: self.audio_bitrate,
 			launch_fec_percent: fec_percent,
 		}
@@ -716,6 +721,7 @@ impl VideoStreamHandle {
 		let (reply, answer) = tokio::sync::oneshot::channel();
 		if let Some(bitrate) = &bitrate {
 			self.share_plan(&bitrate.plan);
+			self.live.set_least_pace(pacing::least(bitrate.kbps as usize * 1000));
 		}
 		let _ = self.rate_tx.send(rate::StreamChange::Rate {
 			request,
@@ -748,6 +754,11 @@ impl VideoStreamHandle {
 	fn share_plan(&self, plan: &rate_control::RatePlan) {
 		self.live.set_fec_percentage(plan.fec_percent);
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
+	}
+
+	/// The next client starts from the pace of its launch.
+	pub fn reset_least_pace(&self) {
+		self.live.set_least_pace(0);
 	}
 
 	/// Set the pace of the packets after lost frames.
@@ -1014,7 +1025,7 @@ impl VideoPort {
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
 		let rate_config = rate_control::RateConfig {
-			budget: context.budget(fec_percent),
+			budget: context.budget(fec_percent, config.fec_percentage),
 			fec: if fec_auto {
 				rate_control::FecPolicy::Auto(fec_percent)
 			} else {
@@ -1236,7 +1247,7 @@ fn spawn_handle_video_packets(
 								// stops draining cannot block session shutdown.
 								let sent = stop_session_manager
 									.wrap_cancel(async {
-										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
+										let Some(group) = pacer.group(shard_size, live.loss_pace(), live.least_pace()) else {
 											record(shards.as_bytes());
 											return socket.send_batch(&shards, addr).await;
 										};

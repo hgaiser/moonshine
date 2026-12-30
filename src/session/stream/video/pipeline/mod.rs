@@ -955,7 +955,8 @@ impl VideoPipelineInner {
 	}
 
 	/// An encoder for a stream of `shape`, at the launch's bitrate, for frames of
-	/// `source_size` when it scales, that go out in packets of `packet_size`.
+	/// `source_size` when it scales, that go out in packets of `packet_size`. It is made for the
+	/// highest bitrate the client may set, as its bitrate can never go over that one.
 	fn new_encoder(
 		&self,
 		context: VideoContext,
@@ -990,6 +991,10 @@ impl VideoPipelineInner {
 		// encoding loop reconfigures the encoder to them as they arrive.
 		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
 
+		// The FEC share of the launch plays no part in the peak.
+		let fec = self.config.fec_percentage;
+		let peak = ctx.budget(fec, fec).peak_encoder_bps().max(ctx.bitrate) as u32;
+
 		// Create encode configuration.
 		let config = match codec {
 			Codec::H264 => EncodeConfig::h264(shape.width, shape.height),
@@ -1003,12 +1008,10 @@ impl VideoPipelineInner {
 		.with_color(color)
 		// The 1-frame VBV below caps every frame either way.
 		.with_rate_control(match self.config.rate_control {
-			RateControlMode::Cbr => RateControl::Cbr {
-				bitrate: ctx.bitrate as u32,
-			},
+			RateControlMode::Cbr => RateControl::Cbr { bitrate: peak },
 			RateControlMode::Vbr => RateControl::Vbr {
-				target: ctx.bitrate as u32,
-				max: ctx.bitrate as u32,
+				target: peak,
+				max: peak,
 			},
 		})
 		.with_frame_rate(shape.fps_millihz, 1000)
@@ -1053,7 +1056,11 @@ impl VideoPipelineInner {
 			)
 		})?;
 
-		Ok(StreamEncoder::Video(encoder))
+		let mut encoder = StreamEncoder::Video(encoder);
+		encoder
+			.set_bitrate(ctx.bitrate as u32)
+			.map_err(|e| format!("Failed to set the encoder's bitrate: {e}"))?;
+		Ok(encoder)
 	}
 
 	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a

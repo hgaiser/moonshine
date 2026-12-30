@@ -35,7 +35,12 @@ pub fn pace(link_mbps: u32, measured_mbps: u32, host_mbps: u32, bitrate: usize) 
 	} else {
 		return None;
 	};
-	Some((mbps * 1e6).max(bitrate as f64 * ABOVE_BITRATE) as u64)
+	Some(((mbps * 1e6) as u64).max(least(bitrate)))
+}
+
+/// The least pace, in bits per second, for a stream of `bitrate`.
+pub fn least(bitrate: usize) -> u64 {
+	(bitrate as f64 * ABOVE_BITRATE) as u64
 }
 
 /// Says when each group of packets may leave.
@@ -65,9 +70,11 @@ impl Pacer {
 	}
 
 	/// How many packets of `size` bytes make a group, for the next frame, with the pace after
-	/// lost frames. `None`: the whole frame goes at once.
-	pub fn group(&mut self, size: usize, loss_pace: Option<u64>) -> Option<usize> {
-		let (pace, group) = match (self.link, loss_pace.filter(|_| self.after_loss)) {
+	/// lost frames and the least one that the link's pace may have. `None`: the whole frame goes
+	/// at once.
+	pub fn group(&mut self, size: usize, loss_pace: Option<u64>, least: u64) -> Option<usize> {
+		let link = self.link.map(|link| link.max(least));
+		let (pace, group) = match (link, loss_pace.filter(|_| self.after_loss)) {
 			(link, Some(pace)) if link.is_none_or(|link| pace < link) => (pace, LOSS_GROUP),
 			(Some(link), _) => (link, GROUP),
 			(None, _) => return None,
@@ -163,12 +170,12 @@ mod tests {
 	#[tokio::test]
 	async fn the_pace_after_lost_frames_has_small_groups() {
 		let mut pacer = Pacer::new(None, true);
-		assert_eq!(pacer.group(1440, None), None);
-		assert_eq!(pacer.group(1440, Some(225_000_000)), Some(4));
-		assert_eq!(Pacer::new(None, false).group(1440, Some(225_000_000)), None);
+		assert_eq!(pacer.group(1440, None, 0), None);
+		assert_eq!(pacer.group(1440, Some(225_000_000), 0), Some(4));
+		assert_eq!(Pacer::new(None, false).group(1440, Some(225_000_000), 0), None);
 		// The slower pace counts.
 		assert_eq!(
-			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000)),
+			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000), 0),
 			Some(8)
 		);
 	}
@@ -176,7 +183,7 @@ mod tests {
 	#[tokio::test]
 	async fn groups_leave_a_millisecond_apart() {
 		let mut pacer = Pacer::new(Some(1_000_000_000), true);
-		let group = pacer.group(1440, None).unwrap();
+		let group = pacer.group(1440, None, 0).unwrap();
 		assert_eq!(group, 83);
 		let start = Instant::now();
 		for _ in 0..11 {

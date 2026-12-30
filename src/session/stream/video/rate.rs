@@ -10,11 +10,20 @@
 
 use tokio::sync::oneshot;
 
+use super::VideoFormat;
+
 /// Control message type of a request and its result.
 pub const RATE_CHANGE_MESSAGE: u16 = 0x553C;
 
 /// The lowest bitrate a request may set, in kb/s.
 pub const MIN_BITRATE_KBPS: u32 = 500;
+
+/// The highest bitrate a request may set, in kb/s, as for a browser's stream.
+pub const MAX_BITRATE_KBPS: u32 = 500_000;
+
+/// The same for H.264, whose level depends on the bitrate: the most that level 4.1 allows, the
+/// lowest level the encoder writes. An encoder made for it keeps the level that the launch needs.
+const H264_MAX_BITRATE_KBPS: u32 = 62_500;
 
 /// The frame rates a request may set, in millihertz.
 pub const FRAME_RATES_MILLIHZ: std::ops::RangeInclusive<u32> = 10_000..=500_000;
@@ -167,14 +176,42 @@ pub(crate) enum StreamChange {
 	DisplayLuminance(Option<ferriscope::DisplayLuminance>),
 }
 
-/// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most the bitrate
-/// of the launch, which the encoder's level was chosen for, and at least [`MIN_BITRATE_KBPS`].
-pub fn plan_bitrate(requested_kbps: u32, launch_kbps: u32) -> (u32, Outcome) {
-	if requested_kbps > launch_kbps {
-		(launch_kbps, Outcome::new(Status::Clamped, Reason::EncoderLimit))
+/// The most a request may set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxBitrate {
+	/// In kb/s of the launch's unit.
+	pub kbps: u32,
+	/// What sets it.
+	pub reason: Reason,
+}
+
+impl MaxBitrate {
+	/// The most for a stream of `format` that launched with `launch_kbps`, of an application that
+	/// allows `limit_kbps`. What the client launched with is always allowed.
+	pub fn new(format: VideoFormat, launch_kbps: u32, limit_kbps: Option<u32>) -> Self {
+		let (kbps, reason) = match format {
+			VideoFormat::H264 => (H264_MAX_BITRATE_KBPS, Reason::EncoderLimit),
+			_ => (MAX_BITRATE_KBPS, Reason::HostLimit),
+		};
+		let (kbps, reason) = match limit_kbps {
+			Some(limit) if limit <= kbps => (limit, Reason::HostLimit),
+			_ => (kbps, reason),
+		};
+		Self {
+			kbps: kbps.max(launch_kbps),
+			reason,
+		}
+	}
+}
+
+/// The bitrate a request sets, in kb/s of the launch's unit, and how it went: at most `max`, and
+/// at least [`MIN_BITRATE_KBPS`].
+pub fn plan_bitrate(requested_kbps: u32, max: MaxBitrate) -> (u32, Outcome) {
+	if requested_kbps > max.kbps {
+		(max.kbps, Outcome::new(Status::Clamped, max.reason))
 	} else if requested_kbps < MIN_BITRATE_KBPS {
 		(
-			MIN_BITRATE_KBPS.min(launch_kbps),
+			MIN_BITRATE_KBPS.min(max.kbps),
 			Outcome::new(Status::Clamped, Reason::HostLimit),
 		)
 	} else {
@@ -223,15 +260,36 @@ mod tests {
 	}
 
 	#[test]
-	fn a_bitrate_stays_within_the_launch_and_the_minimum() {
-		assert_eq!(plan_bitrate(10_000, 20_000), (10_000, Outcome::APPLIED));
+	fn a_bitrate_goes_over_the_launch_but_not_over_the_maximum() {
+		let clamped = |kbps, reason| (kbps, Outcome::new(Status::Clamped, reason));
+		let hevc = MaxBitrate::new(VideoFormat::Hevc, 20_000, None);
+		assert_eq!(plan_bitrate(10_000, hevc), (10_000, Outcome::APPLIED));
+		assert_eq!(plan_bitrate(34_000, hevc), (34_000, Outcome::APPLIED));
 		assert_eq!(
-			plan_bitrate(30_000, 20_000),
-			(20_000, Outcome::new(Status::Clamped, Reason::EncoderLimit))
+			plan_bitrate(600_000, hevc),
+			clamped(MAX_BITRATE_KBPS, Reason::HostLimit)
 		);
+		assert_eq!(plan_bitrate(100, hevc), clamped(MIN_BITRATE_KBPS, Reason::HostLimit));
+
+		let h264 = MaxBitrate::new(VideoFormat::H264, 20_000, None);
 		assert_eq!(
-			plan_bitrate(100, 20_000),
-			(MIN_BITRATE_KBPS, Outcome::new(Status::Clamped, Reason::HostLimit))
+			plan_bitrate(80_000, h264),
+			clamped(H264_MAX_BITRATE_KBPS, Reason::EncoderLimit)
 		);
+		// A launch above it keeps its bitrate.
+		let h264 = MaxBitrate::new(VideoFormat::H264, 80_000, None);
+		assert_eq!(plan_bitrate(80_000, h264), (80_000, Outcome::APPLIED));
+		assert_eq!(plan_bitrate(90_000, h264), clamped(80_000, Reason::EncoderLimit));
+	}
+
+	#[test]
+	fn a_bitrate_stays_within_the_applications_limit() {
+		for format in [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::PyroWave] {
+			let max = MaxBitrate::new(format, 20_000, Some(30_000));
+			assert_eq!(
+				plan_bitrate(34_000, max),
+				(30_000, Outcome::new(Status::Clamped, Reason::HostLimit))
+			);
+		}
 	}
 }

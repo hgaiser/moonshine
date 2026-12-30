@@ -732,7 +732,7 @@ impl<'a> EncodeLoop<'a> {
 		self.encoder =
 			self.pipeline
 				.new_encoder(self.context.clone(), next, Some((width, height)), self.packet_size)?;
-		// Made at the launch's bitrate, the peak; then at the one the stream runs at.
+		// Made at the launch's bitrate; then at the one the stream runs at.
 		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
 			self.set_bitrate(bitrate);
 		}

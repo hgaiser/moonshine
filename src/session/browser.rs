@@ -101,6 +101,7 @@ impl BrowserStreamRequest {
 			packet_size: 1392,
 			bitrate: self.bitrate,
 			launch_bitrate_kbps: (self.bitrate / 1000) as u32,
+			bitrate_limit_kbps: self.application.stream_limits.max_bitrate_kbps,
 			minimum_fec_packets: 2,
 			video_format,
 			dynamic_range: if self.hdr {

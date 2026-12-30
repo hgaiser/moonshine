@@ -216,6 +216,7 @@ impl Announce {
 			rec601: self.rec601(),
 			encrypt_video: config.encrypt && self.encryption_flags & EncryptionFlags::Video as u8 != 0,
 			launch_bitrate_kbps: bitrate_kbps as u32,
+			bitrate_limit_kbps: launch.and_then(|launch| launch.application.stream_limits.max_bitrate_kbps),
 			audio_bitrate: Some(audio_bitrate),
 			audio_repeat_bps: audio.redundancy.then(|| audio.data_wire_bps()),
 			fec_choice: extensions.map(|extensions| extensions.fec).unwrap_or_default(),

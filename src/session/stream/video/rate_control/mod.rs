@@ -19,7 +19,7 @@ use self::estimator::{Estimator, Observation, Usage};
 use super::client_fec::{AutoFec, FecReport};
 use super::congestion::{ArrivalReport, SendLog};
 use super::link_notice::LinkNotice;
-use super::rate::{self, Outcome};
+use super::rate::{self, MaxBitrate, Outcome};
 use super::video_bitrate_within;
 
 /// The least video wire rate the controller lowers to, in bit/s.
@@ -83,10 +83,12 @@ const PLAN_STEP: f64 = 0.02;
 /// data = wire / (1 + share).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
-	/// The bitrate the client launched with, in kb/s: the most a request may set.
+	/// The bitrate the client launched with, in kb/s.
 	pub launch_kbps: u32,
-	/// The encoder's bitrate at launch, in bit/s: the most the encoder gets.
-	pub launch_encoder_bps: usize,
+	/// The most a request may set.
+	pub max: MaxBitrate,
+	/// The host's share of video FEC, in percent, which a launch leaves room for.
+	pub host_fec_percent: u8,
 	/// The audio inside the client's bitrate (a Moonlight launch), in bit/s. `None` when the
 	/// client's bitrate is the encoder's own.
 	pub audio_bps: Option<usize>,
@@ -99,7 +101,9 @@ impl Budget {
 	pub fn wire_bps(&self, kbps: u32) -> f64 {
 		let bitrate = kbps as usize * 1000;
 		let encoder = match self.audio_bps {
-			Some(audio) => video_bitrate_within(bitrate, self.launch_fec_percent, audio).min(self.launch_encoder_bps),
+			Some(audio) => {
+				video_bitrate_within(bitrate, self.launch_fec_percent, audio).min(self.most_encoder_bps(kbps))
+			},
 			None => bitrate,
 		};
 		encoder as f64 * (1.0 + f64::from(self.launch_fec_percent) / 100.0) / PAYLOAD_SHARE
@@ -108,7 +112,22 @@ impl Budget {
 	/// The encoder's bitrate for a client bitrate of `kbps`, with `fec_percent` FEC.
 	pub fn encoder_bps(&self, kbps: u32, fec_percent: u8) -> f64 {
 		(self.wire_bps(kbps) * PAYLOAD_SHARE / (1.0 + f64::from(fec_percent) / 100.0))
-			.min(self.launch_encoder_bps as f64)
+			.min(self.most_encoder_bps(kbps) as f64)
+	}
+
+	/// The most the encoder gets for a client bitrate of `kbps`, whatever the FEC, in bit/s: what
+	/// a launch at that bitrate gives it, or at a lower one, what this launch gave it.
+	fn most_encoder_bps(&self, kbps: u32) -> usize {
+		let bitrate = kbps.max(self.launch_kbps) as usize * 1000;
+		match self.audio_bps {
+			Some(audio) => video_bitrate_within(bitrate, self.host_fec_percent, audio),
+			None => bitrate,
+		}
+	}
+
+	/// The most the encoder gets in this stream, in bit/s, which it has to be made for.
+	pub fn peak_encoder_bps(&self) -> usize {
+		self.most_encoder_bps(self.max.kbps)
 	}
 }
 
@@ -466,7 +485,7 @@ impl RateController {
 	/// A client's bitrate request (0x553C with a bitrate): it sets the bitrate, and the host no
 	/// longer lowers it, as the protocol says.
 	pub fn client_bitrate(&mut self, requested_kbps: u32, now: Instant) -> ClientBitrate {
-		let (kbps, outcome) = rate::plan_bitrate(requested_kbps, self.budget.launch_kbps);
+		let (kbps, outcome) = rate::plan_bitrate(requested_kbps, self.budget.max);
 		self.target_kbps = kbps;
 		if !self.client_steers && self.adaptive {
 			tracing::info!("The client set the bitrate: the host no longer lowers it for the path.");

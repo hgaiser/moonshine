@@ -64,6 +64,7 @@ impl StreamRequests {
 		self.link_notices = None;
 		self.loss_pace = LossPace::default();
 		self.video.set_loss_pace(None);
+		self.video.reset_least_pace();
 		self.video.timing().request(host_timing::Request::default());
 		self.rate = RateController::new(self.video.rate_config(), Instant::now());
 		self.video.apply_plan(&self.rate.plan());

@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::congestion::{FLAG_SKIPPED, MAX_ENTRIES, MAX_OFFSET, NOT_RECEIVED, TICK_US};
 
 const FPS: f64 = 60.0;
@@ -301,7 +302,8 @@ pub(super) fn budget(ceiling_kbps: u32) -> Budget {
 	let audio_bps = 128_000;
 	Budget {
 		launch_kbps: ceiling_kbps,
-		launch_encoder_bps: video_bitrate_within(ceiling_kbps as usize * 1000, 10, audio_bps),
+		max: MaxBitrate::new(VideoFormat::Hevc, ceiling_kbps, None),
+		host_fec_percent: 10,
 		audio_bps: Some(audio_bps),
 		launch_fec_percent: 10,
 	}
@@ -493,7 +495,8 @@ fn audio_repeats_go_off_at_the_floor() {
 fn a_query_gives_the_bitrate_in_the_clients_unit() {
 	let budget = Budget {
 		launch_kbps: 20_000,
-		launch_encoder_bps: 15_000_000,
+		max: MaxBitrate::new(VideoFormat::Hevc, 20_000, None),
+		host_fec_percent: 20,
 		audio_bps: Some(128_000),
 		launch_fec_percent: 20,
 	};
@@ -547,14 +550,40 @@ fn the_wire_rate_stays_when_fec_changes() {
 	let budget = budget(50_000);
 	let wire = budget.wire_bps(50_000);
 	// At the launch share the encoder gets the launch's bitrate.
-	assert!((budget.encoder_bps(50_000, 10) - budget.launch_encoder_bps as f64).abs() < 1.0);
+	let launch = video_bitrate_within(50_000_000, 10, 128_000) as f64;
+	assert!((budget.encoder_bps(50_000, 10) - launch).abs() < 1.0);
 	// More parity: less data, the same wire rate.
 	let encoder = budget.encoder_bps(50_000, 50);
 	assert!((encoder * 1.5 / PAYLOAD_SHARE - wire).abs() < 1.0);
 	// Less parity: never more than the launch's bitrate.
-	assert_eq!(budget.encoder_bps(50_000, 0), budget.launch_encoder_bps as f64);
+	assert_eq!(budget.encoder_bps(50_000, 0), launch);
 	// A lower client bitrate: a lower wire rate.
 	assert!(budget.wire_bps(25_000) < wire * 0.51);
+}
+
+#[test]
+fn a_raised_bitrate_gives_the_encoder_what_a_launch_at_it_would() {
+	// The client asked for less FEC than the host's share, which the launch left room for.
+	let launch = |kbps| Budget {
+		host_fec_percent: 20,
+		..budget(kbps)
+	};
+	let raised = launch(20_000);
+	for fec_percent in [0, 10, 50] {
+		let same = launch(34_000).encoder_bps(34_000, fec_percent);
+		assert!((raised.encoder_bps(34_000, fec_percent) - same).abs() < 1.0);
+		assert!(raised.encoder_bps(raised.max.kbps, fec_percent) <= raised.peak_encoder_bps() as f64);
+	}
+	let mut controller = RateController::new(
+		RateConfig {
+			budget: raised,
+			..config(20_000)
+		},
+		Instant::now(),
+	);
+	let answer = controller.client_bitrate(34_000, Instant::now());
+	assert_eq!((answer.kbps, answer.outcome), (34_000, Outcome::APPLIED));
+	assert_eq!(controller.stream_kbps(), 34_000);
 }
 
 #[test]
