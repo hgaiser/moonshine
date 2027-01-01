@@ -10,8 +10,9 @@
 //! may open it: a change of its group, mode or access list is an inotify event too.
 //!
 //! A pad belongs to the session when its `phys` starts with the session's tag (see
-//! [`super::device_tag`]). The session's pads are uhid devices: their HID device carries the
-//! `phys`. The devices that the application creates get theirs from the uinput proxy.
+//! [`super::device_tag`]). The session's Xbox pads are uhid devices: their HID device carries
+//! the `phys`. The others are USB devices, which [`crate::usb`] knows by their place in sysfs. The
+//! devices that the application creates get theirs from the uinput proxy.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;

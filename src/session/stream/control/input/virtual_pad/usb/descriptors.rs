@@ -1,26 +1,94 @@
-//! What a wired DualSense (firmware 0x0630) tells the computer about itself.
+//! What the wired pads tell the computer about themselves.
 //!
-//! The configuration and the HID report descriptor are from vds (include/vds/ds5_usb.h,
+//! The DualSense's configuration and HID report descriptor are from vds (include/vds/ds5_usb.h,
 //! <https://github.com/hurryman2212/vds>), Copyright (c) 2026 Jihong Min, MIT License: see
 //! `LICENSE-vds`.
 
-/// The interface of the buttons, sticks and feedback. The others are the sound card's.
-pub(super) const HID_INTERFACE: u8 = 3;
+use super::super::Identity;
 
-/// The sound card's settings of the speaker and of the microphone.
+/// The size of a HID endpoint's packets.
+const PACKET_SIZE: u8 = 64;
+
+/// USB/IP's numbers for the speeds.
+const FULL_SPEED: u32 = 2;
+const HIGH_SPEED: u32 = 3;
+
+/// A device's descriptors, and where its HID interface is in them.
+pub(super) struct Descriptors {
+	pub speed: u32,
+	pub device: [u8; 18],
+	pub configuration: Vec<u8>,
+	/// The manufacturer, the product, and the serial number if the pad has one.
+	pub strings: Vec<String>,
+	pub hid_report: &'static [u8],
+	/// The interface of the buttons, sticks and feedback.
+	pub hid_interface: u8,
+	pub hid_in: u32,
+	pub hid_out: u32,
+}
+
+impl Descriptors {
+	/// A wired DualSense (firmware 0x0630), with its sound card.
+	pub fn dualsense() -> Self {
+		Self {
+			speed: HIGH_SPEED,
+			device: DEVICE,
+			configuration: CONFIGURATION.to_vec(),
+			strings: ["Sony Interactive Entertainment", "DualSense Wireless Controller"]
+				.map(String::from)
+				.to_vec(),
+			hid_report: &DUALSENSE_HID_REPORT,
+			hid_interface: 3,
+			hid_in: 4,
+			hid_out: 3,
+		}
+	}
+
+	/// A pad that has only a HID interface. `interval` is the time between its reports, in ms.
+	pub fn hid(identity: &Identity, strings: Vec<String>, interval: u8) -> Self {
+		let [vendor, product, version] =
+			[identity.vendor, identity.product, identity.version].map(|value| (value as u16).to_le_bytes());
+		let report_size = (identity.descriptor.len() as u16).to_le_bytes();
+		let serial = if strings.len() > 2 { 3 } else { 0 };
+		#[rustfmt::skip]
+		let device = [
+			18, 0x01, 0x00, 0x02, 0, 0, 0, PACKET_SIZE,
+			vendor[0], vendor[1], product[0], product[1], version[0], version[1],
+			1, 2, serial, 1,
+		];
+		#[rustfmt::skip]
+		let configuration = vec![
+			// One interface, powered by the bus (500 mA).
+			9, 0x02, 41, 0, 1, 1, 0, 0x80, 250,
+			// HID, with two endpoints.
+			9, 0x04, 0, 0, 2, 0x03, 0, 0, 0,
+			// HID 1.11, with one report descriptor.
+			9, 0x21, 0x11, 0x01, 0, 1, 0x22, report_size[0], report_size[1],
+			// Interrupt endpoints: 1 in, 2 out.
+			7, 0x05, 0x81, 0x03, PACKET_SIZE, 0, interval,
+			7, 0x05, 0x02, 0x03, PACKET_SIZE, 0, interval,
+		];
+		Self {
+			speed: FULL_SPEED,
+			device,
+			configuration,
+			strings,
+			hid_report: identity.descriptor,
+			hid_interface: 0,
+			hid_in: 1,
+			hid_out: 2,
+		}
+	}
+}
+
+/// The settings of the DualSense's sound card: of the speaker and of the microphone.
 pub(super) const FEATURE_UNITS: [u8; 2] = [2, 5];
 
-pub(super) const HID_OUT_ENDPOINT: u32 = 3;
-pub(super) const HID_IN_ENDPOINT: u32 = 4;
-
-/// The manufacturer and the product.
-pub(super) const STRINGS: [&str; 2] = ["Sony Interactive Entertainment", "DualSense Wireless Controller"];
-
-pub(super) const DEVICE: [u8; 18] = [
+const DEVICE: [u8; 18] = [
 	0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x4c, 0x05, 0xe6, 0x0c, 0x00, 0x01, 0x01, 0x02, 0x00, 0x01,
 ];
 
-pub(super) const CONFIGURATION: [u8; 227] = [
+const CONFIGURATION: [u8; 227] = [
 	0x09, 0x02, 0xe3, 0x00, 0x04, 0x01, 0x00, 0xc0, 0xfa, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x0a,
 	0x24, 0x01, 0x00, 0x01, 0x49, 0x00, 0x02, 0x01, 0x02, 0x0c, 0x24, 0x02, 0x01, 0x01, 0x01, 0x06, 0x04, 0x33, 0x00,
 	0x00, 0x00, 0x0c, 0x24, 0x06, 0x02, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x24, 0x03, 0x03, 0x01,
@@ -35,7 +103,7 @@ pub(super) const CONFIGURATION: [u8; 227] = [
 	0x01, 0x22, 0x21, 0x01, 0x07, 0x05, 0x84, 0x03, 0x40, 0x00, 0x06, 0x07, 0x05, 0x03, 0x03, 0x40, 0x00, 0x06,
 ];
 
-pub(super) const HID_REPORT: [u8; 289] = [
+pub(in super::super) const DUALSENSE_HID_REPORT: [u8; 289] = [
 	0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09,
 	0x34, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20, 0x95, 0x01,
 	0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04,

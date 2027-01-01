@@ -12,6 +12,7 @@ use crate::gpu::GpuContext;
 
 use crate::config::Config;
 use crate::session::stream::video::KcmpProbe;
+use crate::usb::vhci::{self, Vhci};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckOutcome {
@@ -329,6 +330,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 
 	check_uinput(&mut report);
 	check_uhid(&mut report);
+	check_vhci(&mut report);
 	check_input_group(&mut report);
 
 	if let Some(config) = config {
@@ -1202,6 +1204,35 @@ fn check_uhid(report: &mut HealthReport) {
 			report.add_warn("uhid", msg, start.elapsed().as_millis() as u64);
 		},
 	}
+}
+
+/// The driver of the wired virtual gamepads.
+fn check_vhci(report: &mut HealthReport) {
+	let start = Instant::now();
+	if Vhci::new(vhci::CONTROLLER).available() {
+		report.add_passed("vhci-hcd", "Writable".into(), start.elapsed().as_millis() as u64);
+		return;
+	}
+	const EFFECT: &str = "PlayStation, Switch and Steam controllers do not work in streams without it.";
+	let msg = if kernel_module_loaded("vhci_hcd") {
+		format!(
+			"  Cannot write to {}/attach and detach\n  \
+			 {EFFECT}\n  \
+			 The vhci-hcd module is loaded, so this is a permissions problem.\n  \
+			 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
+			 And that Moonshine runs with the 'moonshine' group.",
+			vhci::CONTROLLER
+		)
+	} else {
+		format!(
+			"  The vhci-hcd kernel module is not loaded.\n  \
+			 {EFFECT}\n  \
+			 Load it now: `sudo modprobe vhci-hcd`\n  \
+			 Persistent: the moonshine package ships a modules-load.d drop-in\n  \
+			 (moonshine.conf) that loads it at boot."
+		)
+	};
+	report.add_warn("vhci-hcd", msg, start.elapsed().as_millis() as u64);
 }
 
 fn check_input_group(report: &mut HealthReport) {

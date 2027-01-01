@@ -253,8 +253,6 @@ pub async fn run_test_sandbox(
 pub enum TestPadKind {
 	Xbox,
 	DualSense,
-	/// A wired DualSense, on vhci-hcd.
-	DualSenseUsb,
 	DualShock4,
 	SwitchPro,
 	SteamController,
@@ -270,7 +268,7 @@ pub struct TestGamepad {
 
 #[doc(hidden)]
 impl TestGamepad {
-	/// An Xbox pad or, with `playstation`, a DualSense. Both are uhid pads with a `hidraw` node.
+	/// An Xbox pad or, with `playstation`, a DualSense, which needs vhci-hcd.
 	pub fn new(session_name: &str, index: u8, playstation: bool) -> Result<Self, String> {
 		let kind = if playstation {
 			TestPadKind::DualSense
@@ -292,22 +290,21 @@ impl TestGamepad {
 		let on_feedback = move |f: Feedback| {
 			let _ = sender.send(format!("{f:?}"));
 		};
-		let usb = kind == TestPadKind::DualSenseUsb;
 		let kind = match kind {
 			TestPadKind::Xbox => ProfileKind::XboxOne,
-			TestPadKind::DualSense | TestPadKind::DualSenseUsb => ProfileKind::DualSense,
+			TestPadKind::DualSense => ProfileKind::DualSense,
 			TestPadKind::DualShock4 => ProfileKind::DualShock4,
 			TestPadKind::SwitchPro => ProfileKind::SwitchPro,
 			TestPadKind::SteamController => ProfileKind::SteamController,
 		};
 		let mac = [0x00, 0x11, 0x22, 0x33, index, 0x00];
-		let pad = if usb {
+		let pad = if kind.is_wired() {
 			let vhci = Vhci::new(vhci::CONTROLLER);
-			UsbPad::new(vhci, &tag, mac, on_feedback).map(Pad::Usb)
+			UsbPad::new(vhci, kind, &tag, mac, on_feedback).map(Pad::Usb)
 		} else {
 			let phys = format!("{tag}{index}");
 			let name = format!("{}{NAME_SUFFIX}", kind.name());
-			VirtualPad::new(kind, &name, &phys, mac, on_feedback).map(Pad::Uhid)
+			VirtualPad::new(&name, &phys, mac, on_feedback).map(Pad::Uhid)
 		}
 		.map_err(|e| e.to_string())?;
 		Ok(Self { pad, feedback })

@@ -3,7 +3,7 @@
 //! The driver (and SDL) first talk to the pad: USB commands (`0x80 xx`, answered with
 //! `0x81 xx`) and subcommands in output report 0x01 (answered with input report 0x21, which
 //! acknowledges the subcommand and carries the state). The pad then sends report 0x30 with
-//! three motion samples every 15 ms.
+//! three motion samples every 15 ms, or sooner when something changes.
 
 use std::time::Duration;
 

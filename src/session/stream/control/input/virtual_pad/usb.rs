@@ -1,8 +1,8 @@
-//! A wired DualSense: a USB device on the kernel's USB/IP driver (`vhci-hcd`), on this computer.
+//! The wired pads: USB devices on the kernel's USB/IP driver (`vhci-hcd`), on this computer.
 //!
-//! The kernel makes a HID device and a sound card for it, both under one USB device, as for a real
-//! pad. Wine finds the sound card that belongs to a pad that way. The reports are those of
-//! [`DualSense`], without the parts that only Bluetooth has.
+//! The kernel makes a USB device with a HID device for each, as for a real pad. Wine takes a pad's
+//! version from the USB device, and Sony's library ignores a DualShock 4 without one. A DualSense
+//! also has a sound card under its USB device: Wine finds the card that belongs to a pad that way.
 
 use std::net::Shutdown;
 use std::os::fd::AsFd;
@@ -13,25 +13,58 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::dualsense::DualSense;
+use super::dualshock4::DualShock4;
+use super::steam_controller::SteamController;
+use super::switch_pro::SwitchPro;
 use super::uhid::children;
-use super::{Feedback, PadState, Profile, Reaction, uhid, wait_for_nodes};
+use super::{Feedback, Inner, PadState, Profile, ProfileKind, Reaction, uhid, wait_for_nodes};
 use crate::usb::Nodes;
 use crate::usb::vhci::{Device, Vhci};
 
 mod descriptors;
 mod device;
 
+pub(super) use descriptors::DUALSENSE_HID_REPORT;
+use descriptors::Descriptors;
+use device::Outbox;
+
 /// How long the pad waits for the kernel to make its sound card.
 const CARD_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct Inner {
-	profile: DualSense,
-	state: PadState,
+/// How often a pad sends its state when nothing changes, if its profile does not say it.
+const REPORT_INTERVAL: Duration = Duration::from_millis(4);
+
+/// The reports and the descriptors of a wired pad, or `None` for a pad that is never wired.
+fn model(kind: ProfileKind, mac: [u8; 6]) -> Option<(Box<dyn Profile>, Descriptors)> {
+	let hid = |profile: Box<dyn Profile>, strings: &[&str]| {
+		let interval = REPORT_INTERVAL.as_millis() as u8;
+		let strings = strings.iter().map(|text| text.to_string()).collect();
+		let descriptors = Descriptors::hid(&profile.identity(), strings, interval);
+		(profile, descriptors)
+	};
+	Some(match kind {
+		ProfileKind::DualSense => (Box::new(DualSense::new(mac)), Descriptors::dualsense()),
+		ProfileKind::DualShock4 => hid(
+			Box::new(DualShock4::new(mac)),
+			&["Sony Computer Entertainment", "Wireless Controller"],
+		),
+		ProfileKind::SwitchPro => hid(Box::new(SwitchPro::new(mac)), &["Nintendo Co., Ltd.", "Pro Controller"]),
+		ProfileKind::SteamController => {
+			let pad = SteamController::new(mac);
+			let serial = pad.serial();
+			hid(Box::new(pad), &["Valve Software", "Steam Controller", &serial])
+		},
+		// A real wired one is not a HID device, and the kernel's driver for it has no trigger rumble.
+		ProfileKind::XboxOne => return None,
+	})
 }
 
 /// The pad behind the USB device's HID interface.
 struct Shared<F> {
 	inner: Arc<Mutex<Inner>>,
+	outbox: Arc<Outbox>,
+	/// When the pad sends its battery report again, if it has one.
+	next_battery: Mutex<Instant>,
 	on_feedback: F,
 }
 
@@ -39,14 +72,34 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 	inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Changes the state, and sends it if it is another one. Each change is a report of its own, so that a
+/// short press does not get lost.
+fn change(inner: &Mutex<Inner>, outbox: &Outbox, change: impl FnOnce(&mut PadState)) {
+	let inner = &mut *lock(inner);
+	let before = inner.state.clone();
+	change(&mut inner.state);
+	if inner.state != before {
+		outbox.change(inner.profile.input_report(&inner.state));
+	}
+}
+
 impl<F: Fn(Feedback)> Shared<F> {
-	fn input_report(&self) -> [u8; 64] {
+	fn input_report(&self) -> Vec<u8> {
 		let inner = &mut *lock(&self.inner);
-		inner.profile.usb_input_report(&inner.state)
+		if let Some(period) = inner.profile.battery_period() {
+			let mut next = self.next_battery.lock().unwrap_or_else(PoisonError::into_inner);
+			if Instant::now() >= *next
+				&& let Some(report) = inner.profile.battery_report(&inner.state)
+			{
+				*next = Instant::now() + period;
+				return report;
+			}
+		}
+		inner.profile.input_report(&inner.state)
 	}
 
 	fn feature_report(&self, number: u8) -> Option<Vec<u8>> {
-		lock(&self.inner).profile.feature(number)
+		lock(&self.inner).profile.feature_report(number)
 	}
 
 	fn output_report(&self, report: &[u8]) {
@@ -58,6 +111,9 @@ impl<F: Fn(Feedback)> Shared<F> {
 		for feedback in reaction.feedback {
 			(self.on_feedback)(feedback);
 		}
+		for reply in reaction.replies {
+			self.outbox.reply(reply);
+		}
 	}
 }
 
@@ -68,13 +124,18 @@ struct Session {
 }
 
 impl Session {
-	fn start(socket: UnixStream, pad: Shared<impl Fn(Feedback) + Send + 'static>) -> std::io::Result<Self> {
+	fn start(
+		socket: UnixStream,
+		pad: Shared<impl Fn(Feedback) + Send + 'static>,
+		descriptors: Descriptors,
+		interval: Duration,
+	) -> std::io::Result<Self> {
 		let socket = Arc::new(socket);
 		let thread = std::thread::Builder::new().name("usb-pad".to_string()).spawn({
 			let socket = socket.clone();
 			move || {
-				if let Err(e) = device::serve(&socket, &pad) {
-					tracing::debug!("The USB DualSense stopped: {e}");
+				if let Err(e) = device::serve(&socket, &pad, &descriptors, interval) {
+					tracing::debug!("The USB pad stopped: {e}");
 				}
 				// The driver then removes the device, instead of waiting for answers.
 				let _ = socket.shutdown(Shutdown::Both);
@@ -113,40 +174,49 @@ impl Drop for Plug {
 	}
 }
 
-/// A virtual wired DualSense. Dropping it removes the device.
+/// A virtual wired pad. Dropping it removes the device.
 pub(crate) struct UsbPad {
 	inner: Arc<Mutex<Inner>>,
+	outbox: Arc<Outbox>,
 	nodes: Vec<String>,
 	sound_card: Option<String>,
 	_plug: Plug,
 }
 
 impl UsbPad {
-	/// Plugs a pad in, and waits for its nodes and its sound card: this blocks for up to a few
-	/// seconds. `tag` is the tag of the session's devices, `mac` the pad's address (see
+	/// Plugs a pad in, and waits for its nodes and a DualSense's sound card: this blocks for up to
+	/// a few seconds. `tag` is the tag of the session's devices, `mac` the pad's address (see
 	/// [`super::VirtualPad::new`]). `on_feedback` runs on the pad's thread.
 	pub fn new(
 		vhci: Vhci,
+		kind: ProfileKind,
 		tag: &str,
 		mac: [u8; 6],
 		on_feedback: impl Fn(Feedback) + Send + 'static,
 	) -> std::io::Result<Self> {
+		let (profile, descriptors) =
+			model(kind, mac).ok_or_else(|| std::io::Error::other("this pad cannot be a USB device"))?;
+		let interval = profile.period().unwrap_or(REPORT_INTERVAL);
+		let outbox = Arc::new(Outbox::new()?);
 		let inner = Arc::new(Mutex::new(Inner {
-			profile: DualSense::new(mac),
+			profile,
 			state: PadState::default(),
 		}));
 		let (kernel, ours) = UnixStream::pair()?;
 		let hid = Shared {
 			inner: inner.clone(),
+			outbox: outbox.clone(),
+			next_battery: Mutex::new(Instant::now()),
 			on_feedback,
 		};
-		let session = Session::start(ours, hid)?;
+		let speed = descriptors.speed;
+		let session = Session::start(ours, hid, descriptors, interval)?;
 
 		// The sandbox looks at a node once, when it is ready: it must know the pad before that.
 		let mut place = None;
 		let device = Device {
 			devid: device::DEVICE_ID,
-			speed: device::SPEED,
+			speed,
 		};
 		let port = vhci.attach(kernel.as_fd(), device, |path| {
 			place = Some((path.to_path_buf(), Nodes::new(tag, path)));
@@ -162,26 +232,28 @@ impl UsbPad {
 			_nodes: owner,
 		};
 
-		let nodes = wait_for_nodes(|| nodes_under(&path), true);
+		let nodes = wait_for_nodes(|| nodes_under(&path), kind.has_input_nodes());
 		if nodes.is_empty() {
 			return Err(std::io::Error::other("the kernel made no nodes for the pad"));
 		}
-		let sound_card = wait_for_card(&path);
-		if sound_card.is_none() {
+		let has_card = kind == ProfileKind::DualSense;
+		let sound_card = has_card.then(|| wait_for_card(&path)).flatten();
+		if has_card && sound_card.is_none() {
 			tracing::warn!("The USB DualSense has no sound card, so games may not find its haptics.");
 		}
-		tracing::debug!(port, ?nodes, ?sound_card, "USB DualSense plugged in.");
+		tracing::debug!(port, ?kind, ?nodes, ?sound_card, "USB pad plugged in.");
 		Ok(Self {
 			inner,
+			outbox,
 			nodes,
 			sound_card,
 			_plug: plug,
 		})
 	}
 
-	/// Change the state. The kernel gets it with the next report, within 4 ms.
+	/// Change the state and send it.
 	pub fn update(&self, change: impl FnOnce(&mut PadState)) {
-		change(&mut lock(&self.inner).state);
+		self::change(&self.inner, &self.outbox, change);
 	}
 
 	/// The `hidraw` node, and the event and joystick nodes.
@@ -189,7 +261,7 @@ impl UsbPad {
 		&self.nodes
 	}
 
-	/// The sysfs path of the pad's sound card, without `/sys`.
+	/// The sysfs path of a DualSense's sound card, without `/sys`.
 	pub fn sound_card(&self) -> Option<&str> {
 		self.sound_card.as_deref()
 	}
@@ -240,14 +312,22 @@ fn wait_for_card(device: &Path) -> Option<String> {
 mod tests {
 	use super::*;
 
+	const MAC: [u8; 6] = [0, 0x11, 0x22, 0x33, 2, 0];
+
+	pub(super) fn descriptors(kind: ProfileKind) -> Descriptors {
+		model(kind, MAC).unwrap().1
+	}
+
 	/// A pad without a device, and its feedback.
-	pub(super) fn shared() -> (Shared<impl Fn(Feedback) + Send>, std::sync::mpsc::Receiver<Feedback>) {
+	pub(super) fn shared(kind: ProfileKind) -> (Shared<impl Fn(Feedback) + Send>, std::sync::mpsc::Receiver<Feedback>) {
 		let (sender, feedback) = std::sync::mpsc::channel();
 		let pad = Shared {
 			inner: Arc::new(Mutex::new(Inner {
-				profile: DualSense::new([0, 0x11, 0x22, 0x33, 2, 0]),
+				profile: model(kind, MAC).unwrap().0,
 				state: PadState::default(),
 			})),
+			outbox: Arc::new(Outbox::new().unwrap()),
+			next_battery: Mutex::new(Instant::now()),
 			on_feedback: move |f| {
 				let _ = sender.send(f);
 			},
@@ -275,7 +355,7 @@ mod tests {
 	fn a_pad_is_plugged_in_and_unplugged() {
 		let (dir, vhci, device) = driver();
 		let tag = "moonshine/usb-pad-test/";
-		let pad = UsbPad::new(vhci, tag, [0, 0x11, 0x22, 0x33, 2, 0], |_| {}).unwrap();
+		let pad = UsbPad::new(vhci, ProfileKind::DualSense, tag, MAC, |_| {}).unwrap();
 		assert_eq!(
 			pad.nodes(),
 			["/dev/hidraw4", "/dev/input/event7", "/dev/input/js1"].map(String::from)
@@ -293,8 +373,14 @@ mod tests {
 	}
 
 	#[test]
+	fn the_battery_goes_between_the_states() {
+		let (hid, _feedback) = shared(ProfileKind::SteamController);
+		assert_eq!([(); 3].map(|()| hid.input_report()[0]), [0x43, 0x42, 0x42]);
+	}
+
+	#[test]
 	fn reports_go_through_the_profile() {
-		let (hid, feedback) = shared();
+		let (hid, feedback) = shared(ProfileKind::DualSense);
 		lock(&hid.inner).state.left_trigger = 0x40;
 		let report = hid.input_report();
 		assert_eq!((report[0], report[5]), (0x01, 0x40));

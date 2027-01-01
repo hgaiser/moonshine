@@ -1,19 +1,17 @@
-//! Virtual gamepads on uhid: the kernel's HID driver for the emulated pad (`hid-playstation`,
+//! Virtual gamepads: the kernel's HID driver for the emulated pad (`hid-playstation`,
 //! `hid-nintendo`, `hid-microsoft`) makes the input devices, and SDL and Steam can talk to the
 //! `hidraw` node as they talk to a real pad. The Steam Controller has no kernel driver: only its
 //! `hidraw` node exists.
 //!
-//! A [`VirtualPad`] owns one uhid device and one thread. The thread answers the driver's requests
-//! (feature reports, the Switch handshake), turns output reports into [`Feedback`], and sends the
-//! pad's state again at the interval a real pad would, for profiles that need that.
+//! All but the Xbox pad are wired ones, on USB: see [`usb`]. The Xbox pad is a Bluetooth one, on uhid,
+//! as the kernel's driver for the wired one has no trigger rumble: a [`VirtualPad`] owns one uhid
+//! device and one thread, which answers the driver's requests and turns output reports into
+//! [`Feedback`].
 
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::pad_sound;
-
-mod crc;
 mod dualsense;
 mod dualshock4;
 mod steam_controller;
@@ -94,14 +92,9 @@ impl ProfileKind {
 		!matches!(self, Self::SteamController)
 	}
 
-	fn profile(self, mac: [u8; 6]) -> Box<dyn Profile> {
-		match self {
-			Self::DualSense => Box::new(dualsense::DualSense::new(mac)),
-			Self::DualShock4 => Box::new(dualshock4::DualShock4::new(mac)),
-			Self::SwitchPro => Box::new(switch_pro::SwitchPro::new(mac)),
-			Self::SteamController => Box::new(steam_controller::SteamController::new(mac)),
-			Self::XboxOne => Box::new(xbox_one::XboxOne::new()),
-		}
+	/// Whether the pad is a wired one ([`usb::UsbPad`]), and not a Bluetooth one ([`VirtualPad`]).
+	pub fn is_wired(self) -> bool {
+		!matches!(self, Self::XboxOne)
 	}
 }
 
@@ -233,13 +226,8 @@ pub(crate) enum Feedback {
 		command: u8,
 		triples: Vec<[u8; 3]>,
 	},
-	/// Sound for a DualSense's actuators or speaker, at 48 kHz.
-	Sound {
-		stream: pad_sound::Stream,
-		frames: Vec<pad_sound::Frame>,
-	},
 	/// A DualSense's volumes, sound route and microphone light, as its output report has them (see
-	/// [`pad_sound::PadSound::control`]).
+	/// [`super::pad_sound::PadSound::control`]).
 	SoundControl([u8; 8]),
 	/// A DualSense adaptive trigger effect, as the DualSense report has it.
 	TriggerEffect {
@@ -288,10 +276,10 @@ trait Profile: Send {
 	/// Handle an output report (or a report that the driver sets). Replies carry `state`.
 	fn output_report(&mut self, report: &[u8], state: &PadState, reaction: &mut Reaction);
 
-	/// How often a real pad sends its state when nothing changes, if programs rely on that.
+	/// How often a wired pad sends its state when nothing changes, if programs rely on that.
 	fn period(&self) -> Option<Duration>;
 
-	/// How often the pad sends its battery report, for pads that send it on their own (programs
+	/// How often a wired pad sends its battery report, for pads that send it on their own (programs
 	/// that open the pad later would otherwise never get it). A multiple of [`Self::period`].
 	fn battery_period(&self) -> Option<Duration> {
 		None
@@ -331,28 +319,26 @@ impl Shared {
 	}
 }
 
-/// A virtual pad. Dropping it removes the device.
+/// A virtual Bluetooth pad: the Xbox pad. Dropping it removes the device.
 pub(crate) struct VirtualPad {
 	shared: Arc<Shared>,
 	phys: String,
-	input_nodes: bool,
 	/// Dropping this wakes and stops the thread.
 	stop: Option<OwnedFd>,
 	thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VirtualPad {
-	/// Create a pad. `mac` is the pad's address, in the order it is written (`00:11:..`). It
+	/// Create the pad. `mac` is the pad's address, in the order it is written (`00:11:..`). It
 	/// becomes the device's `uniq`. `on_feedback` runs on the pad's thread.
 	pub fn new(
-		kind: ProfileKind,
 		name: &str,
 		phys: &str,
 		mac: [u8; 6],
 		on_feedback: impl Fn(Feedback) + Send + 'static,
 	) -> std::io::Result<Self> {
+		let profile = Box::new(xbox_one::XboxOne::new());
 		let fd = uhid::open()?;
-		let profile = kind.profile(mac);
 		let identity = profile.identity();
 		let uniq = mac.map(|b| format!("{b:02x}")).join(":");
 		uhid::write(
@@ -369,8 +355,6 @@ impl VirtualPad {
 			}),
 		)?;
 
-		let period = profile.period();
-		let battery_period = profile.battery_period();
 		let state = PadState::default();
 		let shared = Arc::new(Shared {
 			fd,
@@ -379,13 +363,12 @@ impl VirtualPad {
 		let (stop_rx, stop_tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
 		let thread = std::thread::Builder::new().name("virtual-pad".into()).spawn({
 			let shared = shared.clone();
-			move || run(&shared, &stop_rx, period, battery_period, &on_feedback)
+			move || run(&shared, &stop_rx, &on_feedback)
 		})?;
 
 		Ok(Self {
 			shared,
 			phys: phys.to_string(),
-			input_nodes: kind.has_input_nodes(),
 			stop: Some(stop_tx),
 			thread: Some(thread),
 		})
@@ -410,7 +393,7 @@ impl VirtualPad {
 	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
 	/// event and joystick nodes. It blocks for up to a few seconds.
 	pub fn nodes(&self) -> Vec<String> {
-		wait_for_nodes(|| uhid::nodes(&self.phys), self.input_nodes)
+		wait_for_nodes(|| uhid::nodes(&self.phys), true)
 	}
 }
 
@@ -440,28 +423,13 @@ impl Drop for VirtualPad {
 	}
 }
 
-/// The pad's thread: answer the kernel and send the state at the pad's interval.
-fn run(
-	shared: &Shared,
-	stop: &OwnedFd,
-	period: Option<Duration>,
-	battery_period: Option<Duration>,
-	on_feedback: &dyn Fn(Feedback),
-) {
-	use rustix::event::{PollFd, PollFlags, Timespec, poll};
+/// The pad's thread: answer the kernel.
+fn run(shared: &Shared, stop: &OwnedFd, on_feedback: &dyn Fn(Feedback)) {
+	use rustix::event::{PollFd, PollFlags, poll};
 
-	let mut next_report = period.map(|p| Instant::now() + p);
-	let mut next_battery = battery_period.map(|_| Instant::now());
 	loop {
-		let timeout = next_report.map(|at| {
-			let left = at.saturating_duration_since(Instant::now());
-			Timespec {
-				tv_sec: left.as_secs() as _,
-				tv_nsec: left.subsec_nanos() as _,
-			}
-		});
 		let mut fds = [PollFd::new(&shared.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
-		match poll(&mut fds, timeout.as_ref()) {
+		match poll(&mut fds, None) {
 			Ok(_) | Err(rustix::io::Errno::INTR) => {},
 			Err(e) => {
 				tracing::warn!("Failed to wait for uhid events: {e}");
@@ -486,21 +454,6 @@ fn run(
 					},
 				}
 			}
-		}
-		if let (Some(at), Some(period)) = (next_report, period)
-			&& Instant::now() >= at
-		{
-			let mut inner = shared.lock();
-			shared.send_state(&mut inner);
-			if let (Some(at), Some(battery_period)) = (next_battery, battery_period)
-				&& Instant::now() >= at
-				&& let Some(report) = inner.profile.battery_report(&inner.state)
-			{
-				shared.write(&uhid::input2(&report));
-				next_battery = Some(Instant::now() + battery_period);
-			}
-			drop(inner);
-			next_report = Some(at.max(Instant::now() - period) + period);
 		}
 	}
 }

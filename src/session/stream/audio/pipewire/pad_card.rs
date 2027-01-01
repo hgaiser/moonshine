@@ -98,8 +98,9 @@ fn run(
 	let sink = sink(&core, number, sysfs_path, sound)?;
 	// The card's own clock, as a real card has: one graph cycle, thus one block, each 1 ms.
 	let clock = main_loop.loop_().add_timer({
-		let stream = sink.0.clone();
+		let (stream, sound) = (sink.0.clone(), sound.clone());
 		move |_| {
+			sound.tick();
 			// It fails while no application plays: the stream does not run.
 			let _ = stream.trigger_process();
 		}

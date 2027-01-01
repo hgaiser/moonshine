@@ -185,7 +185,7 @@ in
       "uhid"
       # Moonshine's uinput proxy for applications in the sandbox.
       "cuse"
-      # The virtual DualSense, a USB device, and USB forwarding.
+      # The wired virtual gamepads, which are USB devices, and USB forwarding.
       "vhci-hcd"
     ];
 

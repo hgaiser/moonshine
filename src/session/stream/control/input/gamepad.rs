@@ -70,17 +70,6 @@ pub enum MotionProfile {
 	SteamController,
 }
 
-/// How the virtual DualSense is connected.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DualSenseConnection {
-	/// A wired DualSense, on the kernel's USB/IP driver (`vhci-hcd`).
-	#[default]
-	Usb,
-	/// A Bluetooth DualSense, on uhid.
-	Bluetooth,
-}
-
 /// Configuration for gamepad input handling.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,15 +84,10 @@ pub struct GamepadConfig {
 	/// a real Xbox pad), PlayStation pads a DualSense, Nintendo pads a Switch Pro Controller and
 	/// Steam pads a Steam Controller (Moonlight 6.2 and later report a Steam Deck's own controller as
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
-	pub motion_profile: MotionProfile,
-
-	/// How a virtual DualSense is connected: `"usb"` (the default), a wired pad with its USB sound
-	/// card, or `"bluetooth"`. Some games and Protons do not know the Bluetooth one.
 	///
-	/// `"usb"` needs the kernel module `vhci-hcd`, and write access to its files, as USB
-	/// forwarding does (`[usb]`), and a client that plays the DualSense's haptics: some games send
-	/// only those to a wired pad, and no rumble. Without them, the pad is a Bluetooth one.
-	pub dualsense: DualSenseConnection,
+	/// All but the Xbox pad are wired pads. They need the kernel module `vhci-hcd`, and write access to
+	/// its files.
+	pub motion_profile: MotionProfile,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
@@ -120,24 +104,6 @@ impl GamepadConfig {
 	pub(super) fn profile_for(&self, info: &GamepadInfo) -> super::virtual_pad::ProfileKind {
 		self.profile_override
 			.unwrap_or_else(|| info.profile(self.motion_profile))
-	}
-
-	/// Whether `info` would get a wired DualSense, but its client does not play the haptics. A game
-	/// may play only the haptics on a wired one, and no rumble: the user would feel nothing.
-	fn lacks_haptics(&self, info: &GamepadInfo) -> bool {
-		self.profile_for(info) == ProfileKind::DualSense
-			&& self.dualsense == DualSenseConnection::Usb
-			&& !info.has_haptics()
-	}
-
-	/// How a virtual DualSense for `info` is connected: a client that does not play the haptics
-	/// never gets a wired one.
-	pub(super) fn connection_for(&self, info: &GamepadInfo) -> DualSenseConnection {
-		if info.has_haptics() {
-			self.dualsense
-		} else {
-			DualSenseConnection::Bluetooth
-		}
 	}
 }
 
@@ -541,23 +507,18 @@ impl GamepadBattery {
 pub(crate) struct Gamepad {
 	/// The virtual pad that buttons, sticks, triggers, touchpad and motion go to.
 	pad: Pad,
-	/// The pad stands in for a wired DualSense, as its client did not play the haptics.
-	lacks_haptics: bool,
 	/// The next touch contact number (7 bits).
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
 	touch_layout: TouchLayout,
-	/// The pad's number among the session's pads.
-	number: u8,
-	/// A DualSense's sound, and its card, once the client has a pad that plays it.
-	sound: Option<(Arc<PadSound>, PadSoundConfig)>,
-	card: Option<PadCard>,
+	/// A DualSense's sound, and its card.
+	sound: Option<Arc<PadSound>>,
+	_card: Option<PadCard>,
 }
 
 /// How the virtual pad is made.
 pub(crate) enum Pad {
 	Uhid(VirtualPad),
-	/// A wired DualSense.
 	Usb(UsbPad),
 }
 
@@ -643,10 +604,6 @@ impl Gamepad {
 	) -> Result<Self, ()> {
 		let kind = config.profile_for(info);
 		let mac = [0x00, 0x11, 0x22, 0x33, number, 0x00];
-		let phys = format!("{device_tag}{number}");
-		// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
-		// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
-		let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
 
 		let id = u16::from(info.index);
 		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
@@ -656,16 +613,23 @@ impl Gamepad {
 			.filter(|_| kind == ProfileKind::DualSense)
 			.map(|config| {
 				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
-				(Arc::new(sound), config)
+				sound.set_haptics(info.has_haptics());
+				(Arc::new(sound), config.socket)
 			});
 		let on_feedback = {
 			let feedback_tx = feedback_tx.clone();
 			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
 			move |feedback| {
 				let feedback = match (feedback, &sound) {
-					(Feedback::Sound { stream, frames }, Some(sound)) => return sound.play(stream, &frames),
+					(
+						Feedback::Rumble {
+							low_frequency,
+							high_frequency,
+						},
+						Some(sound),
+					) => return sound.rumble([low_frequency, high_frequency]),
 					(Feedback::SoundControl(fields), Some(sound)) => return sound.control(fields),
-					(Feedback::Sound { .. } | Feedback::SoundControl(_), None) => return,
+					(Feedback::SoundControl(_), None) => return,
 					(feedback, _) => feedback,
 				};
 				let wanted = match feedback {
@@ -684,37 +648,34 @@ impl Gamepad {
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
 			}
 		};
-		let vhci = Vhci::new(vhci::CONTROLLER);
-		let lacks_haptics = config.lacks_haptics(info);
-		if lacks_haptics {
-			tracing::info!(
-				index = info.index,
-				profile = ?kind,
-				"The client does not play the DualSense's haptics, so its pad is not a wired DualSense: some games would not rumble."
-			);
-		}
-		let wired = if kind != ProfileKind::DualSense || config.connection_for(info) != DualSenseConnection::Usb {
-			None
-		} else if !vhci.available() {
-			tracing::info!(
-				"The virtual DualSense is a Bluetooth one: a wired one needs the kernel module vhci-hcd, and write access to its files."
-			);
-			None
-		} else {
-			let (tag, on_feedback) = (device_tag.to_string(), on_feedback.clone());
-			tokio::task::spawn_blocking(move || UsbPad::new(vhci, &tag, mac, on_feedback))
+		let pad = if kind.is_wired() {
+			let vhci = Vhci::new(vhci::CONTROLLER);
+			if !vhci.available() {
+				tracing::warn!(
+					profile = ?kind,
+					"The virtual gamepad needs the kernel module vhci-hcd, and write access to its files: run `moonshine healthcheck`."
+				);
+				return Err(());
+			}
+			let tag = device_tag.to_string();
+			tokio::task::spawn_blocking(move || UsbPad::new(vhci, kind, &tag, mac, on_feedback))
 				.await
 				.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-				.map_err(|e| tracing::warn!("Failed to create a wired DualSense, using a Bluetooth one: {e}"))
+				.map(Pad::Usb)
+		} else {
+			// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
+			// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
+			let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
+			let phys = format!("{device_tag}{number}");
+			VirtualPad::new(&name, &phys, mac, on_feedback).map(Pad::Uhid)
+		}
+		.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a gamepad: {e}"))?;
+		// Also for a client that does not play the haptics: they become its rumble.
+		let card = sound.as_ref().and_then(|(sound, socket)| {
+			PadCard::new(socket, number, pad.sound_card(), sound.clone())
+				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
 				.ok()
-		};
-		let pad = match wired {
-			Some(pad) => Pad::Usb(pad),
-			None => Pad::Uhid(
-				VirtualPad::new(kind, &name, &phys, mac, on_feedback)
-					.map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?,
-			),
-		};
+		});
 		tracing::info!(
 			index = info.index,
 			client_kind = ?info.kind,
@@ -738,37 +699,19 @@ impl Gamepad {
 		}
 
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
-		let mut gamepad = Self {
+		Ok(Self {
 			pad,
-			lacks_haptics,
-			number,
 			next_touch_id: 0,
 			touch_layout,
-			sound,
-			card: None,
-		};
-		gamepad.set_capabilities(info);
-		Ok(gamepad)
+			sound: sound.map(|(sound, _)| sound),
+			_card: card,
+		})
 	}
 
-	/// Whether the pad stands in for a wired DualSense, and its client now plays the haptics. When
-	/// the haptics go, the pad stays, as games do not expect it to go.
-	pub fn gains_haptics(&self, info: &GamepadInfo) -> bool {
-		self.lacks_haptics && info.has_haptics()
-	}
-
-	/// The client announced the pad, or announced it again because its sound came or went. A card
-	/// stays as long as the pad, as games do not expect it to go.
-	pub fn set_capabilities(&mut self, info: &GamepadInfo) {
-		let Some((sound, config)) = &self.sound else {
-			return;
-		};
-		let haptics = info.has_haptics();
-		sound.set_haptics(haptics);
-		if haptics && self.card.is_none() {
-			self.card = PadCard::new(&config.socket, self.number, self.pad.sound_card(), sound.clone())
-				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
-				.ok();
+	/// The client announced the pad again, because its sound came or went.
+	pub fn set_capabilities(&self, info: &GamepadInfo) {
+		if let Some(sound) = &self.sound {
+			sound.set_haptics(info.has_haptics());
 		}
 	}
 
@@ -841,7 +784,7 @@ impl Gamepad {
 
 	/// What the client says about the pad's sound.
 	pub fn sound_message(&self, message: &PadSoundMessage) {
-		if let Some((sound, _)) = &self.sound {
+		if let Some(sound) = &self.sound {
 			match message {
 				PadSoundMessage::Status { flags, .. } => sound.set_status(*flags),
 				PadSoundMessage::Microphone { samples, .. } => sound.record(samples),
@@ -902,7 +845,7 @@ fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
 			left,
 			right,
 		}),
-		Feedback::Sound { .. } | Feedback::SoundControl(_) => unreachable!("a pad's sound has its own way"),
+		Feedback::SoundControl(_) => unreachable!("a pad's sound has its own way"),
 		// Controller u16, length u8, the report padded to 12 bytes.
 		Feedback::SteamHaptic(report) => {
 			let mut body = Vec::with_capacity(15);
@@ -967,14 +910,6 @@ mod tests {
 		assert!(ControllerIdentity::from_bytes(&[16, 0, 0, 0, 0, 0]).is_err());
 	}
 
-	#[test]
-	fn the_dualsense_is_a_wired_pad_by_default() {
-		let config: GamepadConfig = toml::from_str("").unwrap();
-		assert_eq!(config.dualsense, DualSenseConnection::Usb);
-		let config: GamepadConfig = toml::from_str("dualsense = \"bluetooth\"").unwrap();
-		assert_eq!(config.dualsense, DualSenseConnection::Bluetooth);
-	}
-
 	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
 		let mut bytes = vec![0, kind];
 		bytes.extend_from_slice(&capabilities.to_le_bytes());
@@ -1017,47 +952,6 @@ mod tests {
 		assert_eq!(
 			info(0x03, GYRO).profile(MotionProfile::Dualsense),
 			ProfileKind::SwitchPro
-		);
-	}
-
-	/// The pad for a PlayStation controller, with and without the haptics.
-	fn playstation_pads(config: &str) -> [(ProfileKind, DualSenseConnection); 2] {
-		let config: GamepadConfig = toml::from_str(config).unwrap();
-		[0x80FB, 0x00FB].map(|capabilities| {
-			let info = info(0x02, capabilities);
-			(config.profile_for(&info), config.connection_for(&info))
-		})
-	}
-
-	#[test]
-	fn a_client_without_haptics_gets_a_bluetooth_dualsense() {
-		assert_eq!(
-			playstation_pads(""),
-			[
-				(ProfileKind::DualSense, DualSenseConnection::Usb),
-				(ProfileKind::DualSense, DualSenseConnection::Bluetooth),
-			]
-		);
-	}
-
-	#[test]
-	fn a_bluetooth_dualsense_does_not_depend_on_the_haptics() {
-		assert_eq!(
-			playstation_pads("dualsense = \"bluetooth\""),
-			[(ProfileKind::DualSense, DualSenseConnection::Bluetooth); 2]
-		);
-	}
-
-	#[test]
-	fn a_dualsense_the_client_picked_stays_one_without_haptics() {
-		let config = GamepadConfig {
-			profile_override: Some(ProfileKind::DualSense),
-			..Default::default()
-		};
-		assert_eq!(config.profile_for(&info(0x02, 0x00FB)), ProfileKind::DualSense);
-		assert_eq!(
-			config.connection_for(&info(0x02, 0x00FB)),
-			DualSenseConnection::Bluetooth
 		);
 	}
 

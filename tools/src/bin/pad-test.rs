@@ -4,6 +4,8 @@
 //! ```sh
 //! moonshine-pad-test --kind switch-pro --gyro 0,90,0 --seconds 30
 //! ```
+//!
+//! All kinds but `xbox` need write access to the files of vhci-hcd.
 
 use std::time::{Duration, Instant};
 
@@ -14,8 +16,6 @@ use moonshine::sandbox::{TestGamepad, TestPadKind};
 enum Kind {
 	Xbox,
 	Dualsense,
-	/// A wired DualSense, on vhci-hcd (needs write access to its files).
-	DualsenseUsb,
 	Dualshock4,
 	SwitchPro,
 	SteamController,
@@ -111,7 +111,6 @@ fn main() -> std::process::ExitCode {
 	let kind = match args.kind {
 		Kind::Xbox => TestPadKind::Xbox,
 		Kind::Dualsense => TestPadKind::DualSense,
-		Kind::DualsenseUsb => TestPadKind::DualSenseUsb,
 		Kind::Dualshock4 => TestPadKind::DualShock4,
 		Kind::SwitchPro => TestPadKind::SwitchPro,
 		Kind::SteamController => TestPadKind::SteamController,

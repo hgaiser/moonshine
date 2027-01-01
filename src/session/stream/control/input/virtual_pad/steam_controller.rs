@@ -171,7 +171,7 @@ impl SteamController {
 	/// accepts serials that start with "FX" (others, such as "MS22330000", it replaces with one
 	/// ID for every pad of the same kind). It still calls the board serial invalid, which does not
 	/// stop it from using the pad.
-	fn serial(&self) -> String {
+	pub fn serial(&self) -> String {
 		format!(
 			"FX{:02X}{:02X}{:02X}{:02X}",
 			self.mac[2], self.mac[3], self.mac[4], self.mac[5]
@@ -364,7 +364,7 @@ impl Profile for SteamController {
 	}
 
 	fn period(&self) -> Option<Duration> {
-		Some(Duration::from_millis(10))
+		Some(Duration::from_millis(4))
 	}
 
 	fn battery_period(&self) -> Option<Duration> {

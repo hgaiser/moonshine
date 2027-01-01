@@ -14,8 +14,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
   - [Use the gyro of a Steam Deck](#use-the-gyro-of-a-steam-deck)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
-  - [Get rumble on a DualSense with GE-Proton](#get-rumble-on-a-dualsense-with-ge-proton)
-  - [Use a Bluetooth virtual DualSense](#use-a-bluetooth-virtual-dualsense)
+  - [Use PlayStation, Switch and Steam controllers](#use-playstation-switch-and-steam-controllers)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
@@ -212,42 +211,21 @@ The sandbox has some effects on applications:
 - AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
 
-### Get rumble on a DualSense with GE-Proton
+### Use PlayStation, Switch and Steam controllers
 
 #### How to
 
-If a DualSense does not rumble in a game that runs with GE-Proton, your client probably does not play the DualSense's haptics. Set this environment variable for the game, for example in its Steam launch options:
+These controllers become wired pads in the stream. That needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, the games see no controller, and Moonshine writes that in its log. `moonshine healthcheck` tells what is missing. An Xbox controller does not need this.
 
-```
-PROTON_DUALSENSE_BT_AS_USB=0 %command%
-```
-
-A client that plays the haptics does not need this: it gets the wired DualSense.
-
-#### Details
-
-A game can use a wired DualSense in two ways: it sends ordinary rumble, or it plays the haptics as sound. Some games, such as God of War Ragnarök, do only the second. Most clients cannot play that sound, and the pad would then not vibrate at all. So Moonshine makes a Bluetooth DualSense for a client that does not announce the haptics, and the games send it ordinary rumble.
-
-But GE-Proton shows a Bluetooth DualSense to games as a wired one, so these games do not rumble on it either. The variable turns that off. Some games only know a wired DualSense, so set it only for the games that need it.
-
-### Use a Bluetooth virtual DualSense
-
-#### How to
-
-For a client that plays the DualSense's haptics, Moonshine's virtual DualSense is a wired pad. If a game does not work with it, use a Bluetooth one. Set this in the configuration file, and restart Moonshine:
-
-```toml
-[stream.control.gamepad]
-dualsense = "bluetooth"
-```
-
-The wired pad needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, Moonshine makes the Bluetooth pad, and writes that in its log.
+Most kernels have 8 ports for these pads, which USB forwarding shares.
 
 #### Details
 
 `vhci-hcd` is the kernel's USB/IP driver. Moonshine emulates the USB device and attaches it on the same computer, with no network. The kernel then makes the same devices as for a real pad: a USB HID device and a USB sound card. Wine and Proton look for the sound card that has the same USB parent as the pad, so Moonshine gives its own card for the pad the USB card's place in sysfs. The game plays to Moonshine's card, not to the USB one.
 
 The USB sound card only has to exist, so it refuses to play or record. The rule `72-moonshine-isolation.rules` tells the desktop's sound server to ignore it.
+
+Many games play the DualSense's haptics as sound, and some send nothing else to a wired pad. For a client that cannot play that sound, Moonshine turns it into ordinary rumble.
 
 ### Use another Steam account in the stream
 
