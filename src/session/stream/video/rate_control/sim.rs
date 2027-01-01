@@ -587,6 +587,54 @@ fn a_raised_bitrate_gives_the_encoder_what_a_launch_at_it_would() {
 }
 
 #[test]
+fn more_parity_on_a_path_at_the_ceiling_keeps_the_bitrate() {
+	let start = Instant::now();
+	let mut cfg = config(50_000);
+	cfg.budget.host_fec_percent = 20;
+	cfg.budget.launch_fec_percent = 20;
+	cfg.fec = FecPolicy::Auto(20);
+	let mut controller = RateController::new(cfg, start);
+	let launch_encoder = controller.plan().encoder_bps;
+
+	// A clean interval after the hold drops auto FEC from 20 % to 5 %, lowering ceiling_bps.
+	let clean = FecReport {
+		data_shards: 9500,
+		parity_shards: 0,
+		missing_shards: 0,
+		unrecovered_blocks: 0,
+	};
+	controller.fec_report(&clean, start + Duration::from_secs(6));
+	assert_eq!(controller.plan().fec_percent, 5);
+	// Arrival reports clamp the estimate at the 5 % ceiling.
+	controller.estimate_bps = Some(controller.ceiling_bps());
+
+	// Raising FEC to 15 % (still within the 20 % launch budget) keeps the launch encoder bitrate.
+	let burst = FecReport {
+		data_shards: 2370,
+		parity_shards: 4,
+		missing_shards: 10,
+		unrecovered_blocks: 1,
+	};
+	controller.fec_report(&burst, start + Duration::from_secs(10));
+	assert_eq!(controller.plan().fec_percent, 15);
+	assert_eq!(controller.plan().link, LinkState::Full);
+	assert_eq!(controller.plan().encoder_bps, launch_encoder);
+
+	// Raising FEC above the 20 % launch share (to 25 %) trims the encoder only to fit the launch wire rate.
+	controller.fec_report(&burst, start + Duration::from_secs(11));
+	assert_eq!(controller.plan().fec_percent, 25);
+	assert_eq!(controller.plan().link, LinkState::Full);
+	let expected = f64::from(launch_encoder) * 1.20 / 1.25;
+	assert!((f64::from(controller.plan().encoder_bps) - expected).abs() < 2.0);
+
+	// On a limited path, more parity does not lift the estimate to the ceiling.
+	controller.estimate_bps = Some(controller.ceiling_bps() * 0.6);
+	controller.fec_report(&burst, start + Duration::from_secs(12));
+	assert_eq!(controller.plan().fec_percent, 35);
+	assert_eq!(controller.plan().link, LinkState::Limited);
+}
+
+#[test]
 fn a_decrease_always_lowers_the_estimate() {
 	let observation = |received_bps: Option<f64>, sent_bps: Option<f64>| Observation {
 		usage: Usage::Overuse,

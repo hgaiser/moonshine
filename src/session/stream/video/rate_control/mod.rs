@@ -477,7 +477,16 @@ impl RateController {
 				report.data_shards + report.parity_shards,
 				report.unrecovered_blocks
 			);
+			// Without this, clamping the estimate to a lower FEC's ceiling makes more parity
+			// look like a slower path and cuts the bitrate until the estimate grows back; if the
+			// higher wire rate overflows the path, arrival reports will lower it.
+			let full = self
+				.estimate_bps
+				.is_some_and(|estimate| estimate >= self.ceiling_bps() * 0.999);
 			self.fec_percent = percent;
+			if full {
+				self.estimate_bps = Some(self.ceiling_bps());
+			}
 		}
 		self.replan(now)
 	}
