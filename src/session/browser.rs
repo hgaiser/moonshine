@@ -232,12 +232,14 @@ impl ActiveSession {
 		bitrate: usize,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<BrowserStream, String> {
-		let decodable = if self.ten_bit { codecs_10bit } else { codecs };
-		if !decodable.contains(&self.video_format) {
+		let running = &self.resume.video;
+		let (video_format, ten_bit) = (running.video_format, running.dynamic_range == VideoDynamicRange::Hdr);
+		let decodable = if ten_bit { codecs_10bit } else { codecs };
+		if !decodable.contains(&video_format) {
 			return Err(format!(
 				"The session streams {}{:?}, which this browser cannot decode. Stop the session and start it from the browser.",
-				if self.ten_bit { "10-bit HDR " } else { "" },
-				self.video_format
+				if ten_bit { "10-bit HDR " } else { "" },
+				video_format
 			));
 		}
 
@@ -282,13 +284,13 @@ impl ActiveSession {
 
 		tracing::info!("A browser attached to the session.");
 		Ok(BrowserStream {
-			video_format: self.video_format,
+			video_format,
 			width: self.context.resolution.0,
 			height: self.context.resolution.1,
 			fps: self.context.refresh_rate,
 			bitrate,
-			hdr: self.ten_bit,
-			audio_layout: self.audio_layout.clone(),
+			hdr: ten_bit,
+			audio_layout: self.resume.audio.audio_config.stream_config.clone(),
 			audio_sample_rate: 48_000,
 			video,
 			audio,

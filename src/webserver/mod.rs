@@ -43,7 +43,6 @@ use self::launch_request::{LaunchRequest, ResumeRequest};
 use self::pairing::handle_pair_request;
 use self::routes::{Access, Route};
 
-use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::handshake::GUEST_HANDSHAKE;
 use crate::session::manager::{GuestChoices, Join};
@@ -1326,51 +1325,6 @@ impl Webserver {
 		let GuestChoices {
 			media, second_screen, ..
 		} = request.choices;
-
-		let layout = |channels: AudioChannels| match channels {
-			AudioChannels::Stereo => "stereo",
-			AudioChannels::Surround51 => "5.1",
-			AudioChannels::Surround71 => "7.1",
-			AudioChannels::Surround714 => "7.1.4",
-		};
-		// The running encoders stay as they are, so a client that wants another audio layout or
-		// dynamic range could not decode the stream. (A browser can start a session that differs
-		// from what this client asks for.) A device without picture and sound decodes neither.
-		if let Some(status) = self
-			.session_manager
-			.status()
-			.await
-			.filter(|_| media == GuestMedia::Full)
-		{
-			if let Some(channels) = request
-				.audio_channels
-				.filter(|channels| *channels != status.context.audio_channels)
-			{
-				let message = format!(
-					"The running session has {} audio, and this client asks for {}. Stop the session first, or change the client's audio setting.",
-					layout(status.context.audio_channels),
-					layout(channels),
-				);
-				tracing::warn!("{message}");
-				self.session_manager
-					.resume_refused(peer_cert_fingerprint.as_deref())
-					.await;
-				return xml_error(400, &message);
-			}
-			let hdr = (request.hdr).map(|hdr| hdr && status.context.application.stream_limits.hdr);
-			if let Some(hdr) = hdr.filter(|hdr| *hdr != status.context.hdr) {
-				let message = format!(
-					"The running session streams {}, and this client asks for {}. Stop the session first, or change the client's HDR setting.",
-					if status.context.hdr { "HDR" } else { "SDR" },
-					if hdr { "HDR" } else { "SDR" },
-				);
-				tracing::warn!("{message}");
-				self.session_manager
-					.resume_refused(peer_cert_fingerprint.as_deref())
-					.await;
-				return xml_error(400, &message);
-			}
-		}
 
 		// Another device than the owner's, while the owner's streams: it joins the game.
 		match self.join(&peer_cert_fingerprint, &request.keys, request.choices).await {

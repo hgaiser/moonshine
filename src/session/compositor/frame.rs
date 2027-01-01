@@ -87,6 +87,16 @@ impl HdrMetadata {
 		}
 	}
 
+	/// The brightest light of the content, in nits: what it declares, within its mastering display.
+	pub fn peak_nits(&self) -> f32 {
+		let mastering = (self.max_luminance > 0).then_some(self.max_luminance as f32 / 10_000.0);
+		let content = (self.max_cll > 0).then_some(f32::from(self.max_cll));
+		match (mastering, content) {
+			(Some(mastering), Some(content)) => mastering.min(content),
+			(peak, None) | (None, peak) => peak.unwrap_or(1000.0),
+		}
+	}
+
 	/// The metadata of HDR content that declares none, in a session whose apps were told to
 	/// target `display` (the client's measured display, see `CompositorContext`): such content
 	/// was made for that display, so its range is the mastering range and its light levels.
@@ -149,6 +159,23 @@ pub(crate) fn hdr_metadata(colour: &ferriscope::ColourMetadata, fallback: HdrMet
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_peak_is_the_lower_of_what_is_declared() {
+		let peak = |nits: u32, max_cll| {
+			HdrMetadata {
+				max_luminance: nits * 10_000,
+				max_cll,
+				..HdrMetadata::fallback()
+			}
+			.peak_nits()
+		};
+		assert_eq!(peak(1000, 0), 1000.0);
+		assert_eq!(peak(1000, 600), 600.0);
+		assert_eq!(peak(1000, 10_000), 1000.0);
+		assert_eq!(peak(0, 600), 600.0);
+		assert_eq!(peak(0, 0), 1000.0);
+	}
 
 	#[test]
 	fn frame_colour_maps_to_the_encoder_colour_space_and_metadata() {

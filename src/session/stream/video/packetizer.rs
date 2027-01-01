@@ -190,6 +190,11 @@ impl Packetizer {
 		}
 	}
 
+	/// Encrypt the packets from now on, or no more.
+	pub fn set_encrypt(&mut self, encrypt: bool) {
+		self.encrypt = encrypt;
+	}
+
 	/// Update the cipher if the encryption key has rotated.
 	/// Called eagerly at the start of each `packetize()` call.
 	fn maybe_update_cipher(&mut self) {

@@ -11,8 +11,6 @@ use tokio::sync::watch;
 use super::manager::{GuestChoices, SessionShutdownReason};
 use super::{ActiveSession, GuestDevice, SessionKeyData, SessionKeysSender};
 use crate::clients::Permissions;
-use crate::extensions::HdrFormat;
-use crate::network_link::is_jumbo;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::client_ids::ClientIds;
@@ -99,19 +97,13 @@ impl GuestHandshake {
 	}
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ResumeAnnounceError {
-	NoStagedResume,
-	Mismatch(String),
-}
-
 #[derive(Default)]
 enum PendingResume {
 	#[default]
 	None,
 	Staged(SessionKeyData),
-	/// The client announced streams that fit, with this video packet size.
-	Announced(SessionKeyData, usize),
+	/// The client announced its streams.
+	Announced(SessionKeyData, Box<(VideoStreamContext, AudioStreamContext)>),
 }
 
 /// Tracks the running stream parameters and any resuming client's keys held between
@@ -139,18 +131,23 @@ impl ResumeState {
 		self.pending = PendingResume::None;
 	}
 
-	fn announce(&mut self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Result<(), ResumeAnnounceError> {
+	fn announce(&mut self, video: VideoStreamContext, audio: AudioStreamContext) -> Result<(), ()> {
 		let keys = match mem::take(&mut self.pending) {
 			PendingResume::Staged(keys) => keys,
 			other => {
 				self.pending = other;
-				return Err(ResumeAnnounceError::NoStagedResume);
+				return Err(());
 			},
 		};
-		if let Some(mismatch) = self.mismatch(video, audio) {
-			return Err(ResumeAnnounceError::Mismatch(mismatch));
-		}
-		self.pending = PendingResume::Announced(keys, video.packet_size);
+		// The capture keeps its size and rate, and the encoder follows them.
+		let video = VideoStreamContext {
+			width: self.video.width,
+			height: self.video.height,
+			fps: self.video.fps,
+			fps_millihz: self.video.fps_millihz,
+			..video
+		};
+		self.pending = PendingResume::Announced(keys, Box::new((video, audio)));
 		Ok(())
 	}
 
@@ -169,11 +166,11 @@ impl ResumeState {
 		}
 	}
 
-	/// The keys of the announced client, whose video packet size is the running one from now on.
+	/// The keys of the announced client, whose streams are the running ones from now on.
 	fn take_announced(&mut self) -> Option<SessionKeyData> {
 		match mem::take(&mut self.pending) {
-			PendingResume::Announced(keys, packet_size) => {
-				self.video.packet_size = packet_size;
+			PendingResume::Announced(keys, streams) => {
+				(self.video, self.audio) = *streams;
 				Some(keys)
 			},
 			other => {
@@ -181,66 +178,6 @@ impl ResumeState {
 				None
 			},
 		}
-	}
-
-	/// Why a resuming Moonlight client cannot use the running streams, if it cannot. The encoders
-	/// and packetizers keep the settings they started with, and another client (or a browser)
-	/// may have started them. Only the size of the video packets can change, as a client's network
-	/// does, but not from or to jumbo packets: those need a link that carries them.
-	fn mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
-		let (running, running_audio) = (&self.video, &self.audio);
-		let differences = [
-			(running.video_format != video.video_format)
-				.then(|| format!("codec {:?} (asked: {:?})", running.video_format, video.video_format)),
-			(running.dynamic_range != video.dynamic_range).then(|| {
-				format!(
-					"dynamic range {:?} (asked: {:?})",
-					running.dynamic_range, video.dynamic_range
-				)
-			}),
-			// Dolby Vision and HDR10+ are HDR10 for a client that does not know them.
-			(running.hdr_format != video.hdr_format
-				&& (running.hdr_format, video.hdr_format) != (HdrFormat::DolbyVision, HdrFormat::Pq))
-				.then(|| format!("HDR format {:?} (asked: {:?})", running.hdr_format, video.hdr_format)),
-			(running.packed_444 != video.packed_444)
-				.then(|| format!("packed 4:4:4 {} (asked: {})", running.packed_444, video.packed_444)),
-			(running.chroma_sampling_type != video.chroma_sampling_type).then(|| {
-				format!(
-					"chroma {:?} (asked: {:?})",
-					running.chroma_sampling_type, video.chroma_sampling_type
-				)
-			}),
-			(running.packet_size != video.packet_size
-				&& (is_jumbo(running.packet_size) || is_jumbo(video.packet_size)))
-			.then(|| format!("packet size {} (asked: {})", running.packet_size, video.packet_size)),
-			(running.encrypt_video != video.encrypt_video).then(|| {
-				format!(
-					"video encryption {} (asked: {})",
-					running.encrypt_video, video.encrypt_video
-				)
-			}),
-			(running_audio.encrypt_audio != audio.encrypt_audio).then(|| {
-				format!(
-					"audio encryption {} (asked: {})",
-					running_audio.encrypt_audio, audio.encrypt_audio
-				)
-			}),
-			(running_audio.codec != audio.codec)
-				.then(|| format!("audio codec {} (asked: {})", running_audio.codec, audio.codec)),
-			(running_audio.audio_config.channels != audio.audio_config.channels
-				|| running_audio.audio_config.high_quality != audio.audio_config.high_quality)
-				.then(|| {
-					format!(
-						"audio {:?} (high quality {}) (asked: {:?}, high quality {})",
-						running_audio.audio_config.channels,
-						running_audio.audio_config.high_quality,
-						audio.audio_config.channels,
-						audio.audio_config.high_quality
-					)
-				}),
-		];
-		let differences: Vec<String> = differences.into_iter().flatten().collect();
-		(!differences.is_empty()).then(|| differences.join(", "))
 	}
 }
 
@@ -272,7 +209,7 @@ impl ActiveSession {
 		if self.guest_handshake().is_some() {
 			self.announce_guest(video, audio, ciphers)
 		} else {
-			self.announce_resume(&video, &audio, ciphers)
+			self.announce_resume(video, audio, ciphers)
 		}
 	}
 
@@ -282,11 +219,6 @@ impl ActiveSession {
 		audio: AudioStreamContext,
 		ciphers: SessionCiphers,
 	) -> Result<(), ()> {
-		if let Some(mismatch) = self.guest_mismatch(&video, &audio) {
-			tracing::warn!("A guest cannot join: the running stream differs from what it asks for: {mismatch}.");
-			self.guest_handshake = None;
-			return Err(());
-		}
 		let guest = self.guest_handshake.as_mut().ok_or(())?;
 		guest.keys_tx.send_modify(|keys| keys.ciphers = ciphers);
 		guest.announced = Some((video, audio));
@@ -294,32 +226,51 @@ impl ActiveSession {
 		Ok(())
 	}
 
-	/// The streams of the session keep running and learn the client's address from its PINGs. PLAY
-	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers and its
-	/// video packet size. A client that asks for a stream that differs from the running one is refused.
+	/// The threads of the session's streams keep running and learn the client's address from its
+	/// PINGs. PLAY applies the keys of its `/resume` and the streams of its ANNOUNCE.
 	fn announce_resume(
 		&mut self,
-		video: &VideoStreamContext,
-		audio: &AudioStreamContext,
+		video: VideoStreamContext,
+		audio: AudioStreamContext,
 		ciphers: SessionCiphers,
 	) -> Result<(), ()> {
-		match self.resume.announce(video, audio) {
-			Ok(()) => {
-				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
-				self.resume.set_ciphers(ciphers);
-				Ok(())
-			},
-			Err(ResumeAnnounceError::NoStagedResume) => {
-				tracing::warn!("SetStreamContext rejected: no staged resume for active session");
-				Err(())
-			},
-			Err(ResumeAnnounceError::Mismatch(mismatch)) => {
-				tracing::warn!(
-					"A client cannot resume the session: the running stream differs from what it asks for: {mismatch}. Stop the session first."
-				);
-				Err(())
-			},
-		}
+		self.resume
+			.announce(video, audio)
+			.map_err(|()| tracing::warn!("SetStreamContext rejected: no staged resume for active session"))?;
+		tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
+		self.resume.set_ciphers(ciphers);
+		Ok(())
+	}
+
+	/// The recorder's tap on the running streams, when streams as `video` and `audio` say go on in
+	/// the same clip.
+	pub(super) fn tap_for(
+		&self,
+		video: &VideoStreamContext,
+		audio: &AudioStreamContext,
+	) -> Option<std::sync::Arc<crate::dvr::Tap>> {
+		let clip = |video: &VideoStreamContext, audio: &AudioStreamContext| {
+			(
+				(
+					video.video_format,
+					video.dynamic_range,
+					video.hdr_format,
+					video.packed_444,
+				),
+				(video.chroma_sampling_type, video.max_reference_frames),
+				(video.full_range, video.rec601, video.bitrate),
+				(
+					audio.codec,
+					audio.audio_config.channels,
+					audio.audio_config.high_quality,
+				),
+				audio.packet_duration_ms,
+			)
+		};
+		let running = &self.resume;
+		(clip(&running.video, &running.audio) == clip(video, audio))
+			.then(|| running.video.dvr.clone())
+			.flatten()
 	}
 
 	/// The PLAY of a client that announced its streams. `keys` go to the running streams.
@@ -347,17 +298,13 @@ impl ActiveSession {
 	}
 
 	fn play_resume(&mut self, keys_tx: &SessionKeysSender) -> Result<(), ()> {
-		let running_size = self.resume.video.packet_size;
 		let Some(keys) = self.resume.take_announced() else {
 			tracing::warn!("StartSession rejected: no announced resume for active session");
 			return Err(());
 		};
-		let packet_size = self.resume.video.packet_size;
-		if packet_size != running_size {
-			tracing::info!("The resuming client takes video packets of {packet_size} bytes (was {running_size}).");
-		}
-		self.controls.video.set_packet_size(packet_size);
+		self.controls.video.set_context(self.resume.video.clone());
 		keys_tx.send_replace(keys);
+		self.audio_port.resume(&self.resume.audio)?;
 		// A Moonlight client takes the session over from a browser.
 		self.attach_gamestream();
 		// The reconnecting client is a fresh Moonlight session that expects frame numbers to start
@@ -367,33 +314,6 @@ impl ActiveSession {
 		self.reset_video_stream();
 		tracing::info!("Resuming active session: applying resume keys and resetting video frame counter.");
 		Ok(())
-	}
-
-	/// Whether a guest can join with these streams, and why not. A guest gets its own encoders on
-	/// the session's capture and sound, so only what those fix has to match: the dynamic range,
-	/// the audio layout and the codec of the sound.
-	fn guest_mismatch(&self, video: &VideoStreamContext, audio: &AudioStreamContext) -> Option<String> {
-		let (running, running_audio) = (&self.resume.video, &self.resume.audio);
-		let differences = [
-			(running.dynamic_range != video.dynamic_range).then(|| {
-				format!(
-					"dynamic range {:?} (asked: {:?})",
-					running.dynamic_range, video.dynamic_range
-				)
-			}),
-			(running_audio.codec != audio.codec)
-				.then(|| format!("audio codec {} (asked: {})", running_audio.codec, audio.codec)),
-			(running_audio.audio_config.channels != audio.audio_config.channels
-				|| running_audio.audio_config.high_quality != audio.audio_config.high_quality)
-				.then(|| {
-					format!(
-						"audio {:?} (asked: {:?})",
-						running_audio.audio_config.channels, audio.audio_config.channels
-					)
-				}),
-		];
-		let differences: Vec<String> = differences.into_iter().flatten().collect();
-		(!differences.is_empty()).then(|| differences.join(", "))
 	}
 }
 
@@ -430,121 +350,22 @@ mod tests {
 	}
 
 	#[test]
-	fn announce_without_staged_resume_returns_no_staged_resume() -> Result<(), &'static str> {
+	fn a_resume_takes_the_streams_it_announced_at_play() {
 		let (video, audio) = stream_contexts(VideoFormat::Av1);
-		let (mismatched_video, mismatched_audio) = stream_contexts(VideoFormat::H264);
-		let mut resume = ResumeState::new(video.clone(), audio.clone());
-		assert_eq!(
-			resume.announce(&mismatched_video, &mismatched_audio),
-			Err(ResumeAnnounceError::NoStagedResume)
-		);
-
-		resume.stage(keys(1));
-		resume
-			.announce(&video, &audio)
-			.map_err(|_| "first announce should succeed")?;
-		assert_eq!(
-			resume.announce(&mismatched_video, &mismatched_audio),
-			Err(ResumeAnnounceError::NoStagedResume)
-		);
-		assert_eq!(
-			resume
-				.take_announced()
-				.ok_or("announced resume should remain intact")?
-				.remote_input_key_id,
-			1
-		);
-		Ok(())
-	}
-
-	#[test]
-	fn announce_mismatch_clears_staged_resume() {
-		let (video, audio) = stream_contexts(VideoFormat::Av1);
-		let (mismatched_video, mismatched_audio) = stream_contexts(VideoFormat::H264);
-		let mut resume = ResumeState::new(video.clone(), audio.clone());
-		resume.stage(keys(1));
-		assert!(matches!(
-			resume.announce(&mismatched_video, &mismatched_audio),
-			Err(ResumeAnnounceError::Mismatch(msg)) if msg.contains("codec")
-		));
-		assert!(resume.take_announced().is_none());
-		assert_eq!(
-			resume.announce(&video, &audio),
-			Err(ResumeAnnounceError::NoStagedResume)
-		);
-	}
-
-	#[test]
-	fn resume_requires_announce_before_play() -> Result<(), &'static str> {
-		let (video, audio) = stream_contexts(VideoFormat::Av1);
-		let mut resume = ResumeState::new(video.clone(), audio.clone());
+		let (mut next_video, next_audio) = stream_contexts(VideoFormat::H264);
+		next_video.width = 1280;
+		let mut resume = ResumeState::new(video, audio);
+		// Not without a `/resume`.
+		assert!(resume.announce(next_video.clone(), next_audio.clone()).is_err());
 		resume.stage(keys(1));
 		assert!(resume.take_announced().is_none());
-
-		resume.announce(&video, &audio).map_err(|_| "announce should succeed")?;
-		assert_eq!(
-			resume
-				.take_announced()
-				.ok_or("expected announced keys")?
-				.remote_input_key_id,
-			1
-		);
+		assert!(resume.announce(next_video, next_audio).is_ok());
+		// The running stream keeps its format until PLAY.
+		assert_eq!(resume.video.video_format, VideoFormat::Av1);
+		assert_eq!(resume.take_announced().unwrap().remote_input_key_id, 1);
+		assert_eq!(resume.video.video_format, VideoFormat::H264);
+		// The capture keeps its size.
+		assert_eq!(resume.video.width, 1920);
 		assert!(resume.take_announced().is_none());
-		Ok(())
-	}
-
-	#[test]
-	fn a_resume_can_change_the_packet_size() {
-		let (video, audio) = stream_contexts(VideoFormat::Hevc);
-		let asks = |packet_size| VideoStreamContext {
-			packet_size,
-			..video.clone()
-		};
-		let mut resume = ResumeState::new(asks(992), audio.clone());
-		for size in [1360, 992, 992] {
-			let before = resume.video.packet_size;
-			resume.stage(keys(1));
-			assert_eq!(resume.announce(&asks(size), &audio), Ok(()));
-			// The running stream keeps its size until PLAY.
-			assert_eq!(resume.video.packet_size, before);
-			assert!(resume.take_announced().is_some());
-			assert_eq!(resume.video.packet_size, size);
-		}
-	}
-
-	#[test]
-	fn a_resume_that_stops_before_play_keeps_the_packet_size() {
-		let (video, audio) = stream_contexts(VideoFormat::Hevc);
-		let asked = VideoStreamContext {
-			packet_size: 992,
-			..video.clone()
-		};
-		let mut resume = ResumeState::new(video, audio.clone());
-		resume.stage(keys(1));
-		assert_eq!(resume.announce(&asked, &audio), Ok(()));
-		resume.clear();
-		assert!(resume.take_announced().is_none());
-		assert_eq!(resume.video.packet_size, 1392);
-	}
-
-	#[test]
-	fn a_resume_cannot_change_from_or_to_jumbo_packets() {
-		let (video, audio) = stream_contexts(VideoFormat::PyroWave);
-		let asks = |packet_size| VideoStreamContext {
-			packet_size,
-			..video.clone()
-		};
-		for (running, asked) in [(1392, 8192), (8192, 1392), (8192, 4096)] {
-			let mut resume = ResumeState::new(asks(running), audio.clone());
-			resume.stage(keys(1));
-			assert!(matches!(
-				resume.announce(&asks(asked), &audio),
-				Err(ResumeAnnounceError::Mismatch(message)) if message.contains("packet size")
-			));
-			assert_eq!(resume.video.packet_size, running);
-		}
-		let mut resume = ResumeState::new(asks(8192), audio.clone());
-		resume.stage(keys(1));
-		assert_eq!(resume.announce(&asks(8192), &audio), Ok(()));
 	}
 }

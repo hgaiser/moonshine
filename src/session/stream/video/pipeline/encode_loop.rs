@@ -19,7 +19,7 @@ use super::light::{Light, LightMeter, LightSource};
 use super::slow_game::SlowGame;
 use super::{
 	ConsumerMessage, FrameContext, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipelineInner, always_hdr,
-	drm_fourcc_to_input, dynamic_hdr, fence, frame_colors, injects_hdr, is_hdr, session_colors,
+	drm_fourcc_to_input, dynamic_hdr, fence, frame_colors, injects_hdr, is_hdr, sdr_source, session_colors,
 };
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
 use crate::session::manager::SessionShutdownReason;
@@ -106,12 +106,6 @@ impl FrameNumbers {
 		self.answered = Some((first, self.next));
 	}
 
-	/// The next submitted frame is the client's frame 1.
-	fn restart(&mut self) {
-		self.base = self.next;
-		self.answered = None;
-	}
-
 	/// A new encoder numbers its frames from 0; the client's numbers carry on.
 	fn new_encoder(&mut self) {
 		self.base = self.base.wrapping_sub(self.next);
@@ -122,7 +116,8 @@ impl FrameNumbers {
 
 pub(super) struct EncodeLoop<'a> {
 	pipeline: &'a VideoPipelineInner,
-	ctx: &'a VideoStreamContext,
+	/// What the client and the host agreed on. A resuming client brings its own.
+	ctx: Arc<VideoStreamContext>,
 	live: &'a LiveVideo,
 	context: VideoContext,
 	requests: Requests,
@@ -131,8 +126,6 @@ pub(super) struct EncodeLoop<'a> {
 	encoder: StreamEncoder,
 	/// The encoder's bitrate when the rate controller or the client changed it from the launch's.
 	encoder_bps: Option<u32>,
-	/// The size of the client's video packets, which bounds PyroWave's frames.
-	packet_size: usize,
 	/// The shape the encoder was made for, and the one the client asked for. The encoder is made
 	/// again with the first frame of the size asked for.
 	shape: Shape,
@@ -145,6 +138,8 @@ pub(super) struct EncodeLoop<'a> {
 	recovery_due: bool,
 	/// Whether the encoder holds a frame, to encode again.
 	has_encoded: bool,
+	/// No encoder could be made for the client, so the stream rests.
+	no_encoder: bool,
 	/// Whether the client was away at the last turn.
 	away: bool,
 
@@ -166,6 +161,8 @@ pub(super) struct EncodeLoop<'a> {
 	light_meter: Option<LightMeter>,
 
 	last_frame_at: Instant,
+	/// The last picture, for the encoder of a client that resumes on a static screen.
+	last_frame: Option<Arc<ferriscope::Frame>>,
 	/// When the last warning of dropped frames was.
 	last_drop_warning: Option<Instant>,
 }
@@ -179,36 +176,26 @@ impl<'a> EncodeLoop<'a> {
 		encoded: EncodedFrames,
 		hdr_state_tx: watch::Sender<HdrModeState>,
 	) -> Self {
-		let ctx = &pipeline.context;
-		let shape = Shape::of(ctx);
+		let ctx = pipeline.context.clone();
+		let shape = Shape::of(&ctx);
 		let frame_interval = interval(shape.fps_millihz);
 		let now = Instant::now();
-		let light_meter = dynamic_hdr(ctx).and_then(|kind| match LightMeter::new(context.clone()) {
-			Ok(meter) => {
-				tracing::info!("Measuring each HDR picture for {kind:?}.");
-				Some(meter)
-			},
-			Err(e) => {
-				tracing::warn!("Cannot measure the light of the pictures ({e}); {kind:?} goes without.");
-				None
-			},
-		});
+		let light_meter = light_meter(&ctx, &context);
 		Self {
 			pipeline,
-			ctx,
 			live: &pipeline.live,
 			context,
 			requests,
 			encoded,
 			encoder,
 			encoder_bps: None,
-			packet_size: ctx.packet_size,
 			shape,
 			wanted: shape,
 			numbers: FrameNumbers::default(),
 			key_frame_due: false,
 			recovery_due: false,
 			has_encoded: false,
+			no_encoder: false,
 			away: false,
 			frame_interval,
 			content_rate: ContentRate::new(shape.fps_millihz, now),
@@ -219,9 +206,11 @@ impl<'a> EncodeLoop<'a> {
 				enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
 				metadata: None,
 			},
+			ctx,
 			hdr_state_tx,
 			light_meter,
 			last_frame_at: now,
+			last_frame: None,
 			last_drop_warning: None,
 		}
 	}
@@ -233,18 +222,17 @@ impl<'a> EncodeLoop<'a> {
 		while !stop.is_shutdown_triggered() {
 			self.key_frame_due = false;
 			self.follow_presence();
-			self.take_resets();
+			self.take_resets()?;
 			self.take_key_frame_requests();
 			self.take_reference_requests();
 			self.apply_changes();
 
-			let repeat_at = (self.slow_game.due()).filter(|_| self.live.timing.repeats() && !self.away);
+			let repeat_at = (self.slow_game.due()).filter(|_| self.live.timing.repeats() && !self.rests());
 			let wait = repeat_at.map_or(self.frame_interval, |at| {
 				at.saturating_duration_since(Instant::now()).min(self.frame_interval)
 			});
 			match frames.recv_timeout(wait) {
-				// While the client is away, the captures are dropped before the encoder.
-				Ok(_) if self.away => {},
+				Ok(frame) if self.rests() => self.last_frame = Some(frame),
 				Ok(frame) => {
 					if self.encode(frame)?.is_break() {
 						tracing::debug!("Packet consumer gone; stopping encoding loop.");
@@ -265,6 +253,11 @@ impl<'a> EncodeLoop<'a> {
 			tracing::warn!("Failed to flush encoder: {e}");
 		}
 		Ok(())
+	}
+
+	/// Whether the captures are dropped before the encoder.
+	fn rests(&self) -> bool {
+		self.away || self.no_encoder
 	}
 
 	fn request_key_frame(&mut self) {
@@ -294,7 +287,12 @@ impl<'a> EncodeLoop<'a> {
 	/// first frame's index as a huge jump from its expected 1, counted as ~100% frame loss within
 	/// its sampling window, which immediately trips CONN_STATUS_POOR ("Your network connection
 	/// isn't performing well"). So the frame and RTP sequence counters restart, with an IDR.
-	fn take_resets(&mut self) {
+	///
+	/// The client gets an encoder of its own, as it may ask for another codec or colour than the
+	/// one before it.
+	///
+	/// Without an encoder for it, the stream rests until another client resumes: the game goes on.
+	fn take_resets(&mut self) -> Result<(), String> {
 		let mut reset = None;
 		loop {
 			match self.requests.resets.try_recv() {
@@ -305,21 +303,51 @@ impl<'a> EncodeLoop<'a> {
 			}
 		}
 		let Some(reset) = reset else {
-			return;
+			return Ok(());
 		};
 		tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 		// The counters live on the consumer task; reset them in order.
 		let _ = self
 			.encoded
 			.messages
-			.blocking_send(ConsumerMessage::ResetCounters(reset));
-		if reset.packet_size != self.packet_size {
-			self.packet_size = reset.packet_size;
-			self.pipeline.limit_frames(&mut self.encoder, reset.packet_size);
+			.blocking_send(ConsumerMessage::ResetCounters(reset.clone()));
+		self.ctx = reset.context;
+		let started = Instant::now();
+		// The frames of the encoder before go to the consumer first.
+		if let Err(e) = self.encoder.flush() {
+			tracing::warn!("Failed to flush encoder: {e}");
 		}
-		self.numbers.restart();
+		let encoder = self
+			.pipeline
+			.new_encoder(&self.ctx, self.context.clone(), self.shape, self.pipeline.scale_from);
+		self.encoder = match encoder {
+			Ok(encoder) => encoder,
+			Err(e) => {
+				tracing::error!("The resumed client gets no video: {e}");
+				self.no_encoder = true;
+				return Ok(());
+			},
+		};
+		self.no_encoder = false;
+		self.encoder_bps = None;
+		self.light_meter = light_meter(&self.ctx, &self.context);
+		self.hdr_fallback = HdrMetadata::fallback_for(self.ctx.display_luminance);
+		tracing::info!(
+			"Encoding {:?} {:?} {:?} for the resumed client, made in {:?}.",
+			self.ctx.video_format,
+			self.ctx.chroma_sampling_type,
+			self.ctx.dynamic_range,
+			started.elapsed()
+		);
+		self.numbers = FrameNumbers::default();
+		self.has_encoded = false;
 		self.recovery_due = false;
 		self.request_key_frame();
+		// The last picture, as a static screen brings no new one.
+		if let Some(frame) = self.last_frame.take() {
+			let _ = self.encode(frame)?;
+		}
+		Ok(())
 	}
 
 	fn take_key_frame_requests(&mut self) {
@@ -486,7 +514,7 @@ impl<'a> EncodeLoop<'a> {
 			.filter(|at| *at <= Instant::now())
 			.and_then(|_| self.slow_game.repeat())
 			.filter(|_| self.encoded.in_flight() + 1 < MAX_FRAMES_IN_FLIGHT);
-		if (self.key_frame_due || self.recovery_due || beat.is_some()) && self.has_encoded && !self.away {
+		if (self.key_frame_due || self.recovery_due || beat.is_some()) && self.has_encoded && !self.rests() {
 			self.encode_again(beat)?;
 		}
 		if !self.key_frame_due && self.last_frame_at.elapsed() > Duration::from_secs(5) {
@@ -576,6 +604,8 @@ impl<'a> EncodeLoop<'a> {
 	/// Encode a captured frame. A frame that cannot be used is dropped. Breaks when the consumer is
 	/// gone.
 	fn encode(&mut self, frame: Arc<ferriscope::Frame>) -> Result<ControlFlow<()>, String> {
+		// The one before goes back to the compositor now, as on a display.
+		self.last_frame = Some(frame.clone());
 		self.live.counters.captured(frame.info.sequence);
 		self.budget_frame(Instant::now());
 		if !self.admits_frame() {
@@ -601,8 +631,9 @@ impl<'a> EncodeLoop<'a> {
 		let size = (dmabuf.dmabuf.width(), dmabuf.dmabuf.height());
 		self.follow_shape(size)?;
 		let content = color_space(&frame.info.colour);
-		self.follow_colors(content, format, size)?;
-		self.report_hdr(hdr_metadata(&frame.info.colour, self.hdr_fallback));
+		let metadata = hdr_metadata(&frame.info.colour, self.hdr_fallback);
+		self.follow_colors(content, format, size, metadata.map(|metadata| metadata.peak_nits()))?;
+		self.report_hdr(metadata);
 		let configured_at = Instant::now();
 
 		// Submits the colour conversion and the encode without blocking.
@@ -729,9 +760,9 @@ impl<'a> EncodeLoop<'a> {
 			height: stream_height,
 			fps_millihz: self.wanted.fps_millihz,
 		};
-		self.encoder =
-			self.pipeline
-				.new_encoder(self.context.clone(), next, Some((width, height)), self.packet_size)?;
+		self.encoder = self
+			.pipeline
+			.new_encoder(&self.ctx, self.context.clone(), next, Some((width, height)))?;
 		// Made at the launch's bitrate; then at the one the stream runs at.
 		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
 			self.set_bitrate(bitrate);
@@ -757,7 +788,7 @@ impl<'a> EncodeLoop<'a> {
 	/// Tell the encoder what a frame is, and what the stream says about it.
 	///
 	/// Both can change between frames (the render path, or HDR content starting and stopping), and
-	/// the encoder only does work when they do. In an HDR session, SDR frames are encoded as BT.709
+	/// the encoder only does work when they do. In an HDR stream, SDR frames are encoded as BT.709
 	/// (or BT.601) and HDR frames as BT.2020+PQ, with dynamic VUI switching in the encoder. scRGB's and SDR's
 	/// reference whites are pixelforge's per-source defaults (80 and 203 nits).
 	fn follow_colors(
@@ -765,20 +796,24 @@ impl<'a> EncodeLoop<'a> {
 		content: FrameColorSpace,
 		format: RgbFormat,
 		frame_size: (u32, u32),
+		peak_nits: Option<f32>,
 	) -> Result<(), String> {
-		let ctx = self.ctx;
+		let ctx = &self.ctx;
 		let (source, color) = match ctx.dynamic_range {
-			VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601),
+			VideoDynamicRange::Sdr => {
+				let (_, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
+				(sdr_source(content), color)
+			},
 			VideoDynamicRange::Hdr => {
 				frame_colors(content, ctx.hdr_format, ctx.full_range, ctx.rec601, always_hdr(ctx))
 			},
 		};
 		let was_hdr = is_hdr(&self.encoder);
+		let mut rgb = self.pipeline.rgb_source(format, source, Some(frame_size));
+		// An SDR stream's HDR frames are tone mapped from it. Nothing else needs it.
+		rgb.peak_nits = peak_nits.filter(|_| ctx.dynamic_range == VideoDynamicRange::Sdr);
 		self.encoder
-			.reconfigure(
-				Source::Rgb(self.pipeline.rgb_source(format, source, Some(frame_size))),
-				color,
-			)
+			.reconfigure(Source::Rgb(rgb), color)
 			.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
 		if is_hdr(&self.encoder) != was_hdr {
 			tracing::debug!(
@@ -792,12 +827,9 @@ impl<'a> EncodeLoop<'a> {
 	/// Forward a change of the HDR mode to the control stream: whether the frame is encoded as
 	/// BT.2020+PQ or as SDR, and its metadata.
 	fn report_hdr(&mut self, metadata: Option<HdrMetadata>) {
-		if self.ctx.dynamic_range != VideoDynamicRange::Hdr {
-			return;
-		}
 		let state = HdrModeState {
 			enabled: is_hdr(&self.encoder),
-			metadata,
+			metadata: metadata.filter(|_| self.ctx.dynamic_range == VideoDynamicRange::Hdr),
 		};
 		if state == self.hdr_state {
 			return;
@@ -843,6 +875,21 @@ impl<'a> EncodeLoop<'a> {
 	}
 }
 
+/// Measures the pictures, for the HDR formats that tell the screen about each of them.
+fn light_meter(ctx: &VideoStreamContext, context: &VideoContext) -> Option<LightMeter> {
+	let kind = dynamic_hdr(ctx)?;
+	match LightMeter::new(context.clone()) {
+		Ok(meter) => {
+			tracing::info!("Measuring each HDR picture for {kind:?}.");
+			Some(meter)
+		},
+		Err(e) => {
+			tracing::warn!("Cannot measure the light of the pictures ({e}); {kind:?} goes without.");
+			None
+		},
+	}
+}
+
 /// The time between two frames at a rate in millihertz.
 fn interval(fps_millihz: u32) -> Duration {
 	Duration::from_secs_f64(1000.0 / f64::from(fps_millihz.max(1)))
@@ -858,7 +905,7 @@ mod tests {
 			next: 100,
 			..Default::default()
 		};
-		numbers.restart();
+		numbers.base = 100;
 		assert_eq!(numbers.display_order(1), 100);
 		assert_eq!(numbers.display_order(25), 124);
 		assert_eq!(numbers.display_order(0), 100);

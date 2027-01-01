@@ -15,7 +15,7 @@ use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Route
 use crate::session::stream::{StartSignal, StartWaiter};
 use tee::AudioTee;
 
-use self::encoder::AudioEncoder;
+use self::encoder::{AudioEncoder, ClientMix, Format};
 use self::microphone::Microphone;
 pub(crate) use self::microphone::{MicrophoneHandle, MicrophonePacket};
 pub(crate) use self::pcm::AudioCodec;
@@ -658,12 +658,13 @@ impl AudioStream {
 			context.audio_config.channels as u8,
 			capture as u8,
 		);
+		let (formats, formats_rx) = crossbeam_channel::unbounded();
 		let port = AudioPort {
+			formats,
 			nights,
 			socket: socket.clone(),
 			routes,
 			tee,
-			owner_context: context.clone(),
 			owner_address: address.watch(),
 			microphones,
 			_speakers: speakers,
@@ -698,22 +699,22 @@ impl AudioStream {
 
 		// Spawn audio encoder — gated behind start.
 		AudioEncoder::spawn(
-			SINK_SAMPLE_RATE,
-			context.packet_duration_ms,
-			context.codec,
-			&context.audio_config.stream_config,
+			Format::new(
+				SINK_SAMPLE_RATE,
+				&context,
+				ClientMix {
+					night: owner_night,
+					dvr: context.dvr.clone(),
+				},
+			)?,
+			formats_rx,
 			frame_rx,
 			frame_recycle_tx,
 			keys_rx,
-			context.encrypt_audio,
 			handle.plain.clone(),
 			packet_tx,
 			self.stop.clone(),
 			start.waiter(),
-			encoder::ClientMix {
-				night: owner_night,
-				dvr: context.dvr.clone(),
-			},
 		)?;
 
 		Ok((start, handle, port))
@@ -736,8 +737,8 @@ pub(crate) struct AudioPort {
 	socket: Arc<UdpSocket>,
 	routes: PingRoutes,
 	tee: AudioTee,
-	/// The owner's stream: the sound comes in its layout and packet duration.
-	owner_context: AudioStreamContext,
+	/// Takes the format of a client that resumes the owner's stream.
+	formats: crossbeam_channel::Sender<Format>,
 	/// Where the owner's sound goes.
 	owner_address: watch::Receiver<Option<std::net::SocketAddr>>,
 	/// The clients whose microphones the session takes, when it takes any.
@@ -847,9 +848,31 @@ impl AudioPort {
 		self.microphones.as_ref().is_some_and(|senders| senders.busy(id))
 	}
 
-	/// Start a guest's encoder and sender, on the session's sound. A guest gets the owner's layout
-	/// and packet duration, which the audio clock ticks for; its encryption is its own. They
-	/// wait for the returned start signal.
+	/// Stream what a client that resumes the owner's stream asked for. Its keys must be set first.
+	pub fn resume(&self, context: &AudioStreamContext) -> Result<(), ()> {
+		let before = self.nights.get(OWNER_SLOT);
+		let night = self.nights.add(
+			OWNER_SLOT,
+			before
+				.as_ref()
+				.is_some_and(|before| before.night.load(Ordering::Relaxed)),
+			before.is_some_and(|before| before.headphones.load(Ordering::Relaxed)),
+			context.audio_config.channels as u8,
+			self.capture_channels as u8,
+		);
+		tracing::info!(
+			"Sending {} audio in {:?} for the resumed client (the session captures {:?}).",
+			context.codec,
+			context.audio_config.channels,
+			self.capture_channels
+		);
+		let dvr = context.dvr.clone();
+		let format = Format::new(SINK_SAMPLE_RATE, context, ClientMix { night, dvr })?;
+		self.formats.send(format).map_err(|_| ())
+	}
+
+	/// Start a guest's encoder and sender, on the session's sound. They wait for the returned
+	/// start signal.
 	pub fn start_guest(
 		&self,
 		context: &AudioStreamContext,
@@ -857,7 +880,6 @@ impl AudioPort {
 		slot: u32,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<StartSignal, ()> {
-		let owner = &self.owner_context;
 		let start = StartSignal::new();
 		let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(64);
 		let address = self.routes.add(keys_rx.clone(), false);
@@ -875,7 +897,7 @@ impl AudioPort {
 			slot,
 			false,
 			false,
-			owner.audio_config.channels as u8,
+			context.audio_config.channels as u8,
 			self.capture_channels as u8,
 		);
 		let (nights, ended) = (self.nights.clone(), stop.clone());
@@ -884,19 +906,15 @@ impl AudioPort {
 			nights.remove(slot);
 		});
 		AudioEncoder::spawn(
-			SINK_SAMPLE_RATE,
-			owner.packet_duration_ms,
-			owner.codec,
-			&owner.audio_config.stream_config,
+			Format::new(SINK_SAMPLE_RATE, context, ClientMix { night, dvr: None })?,
+			crossbeam_channel::never(),
 			frame_rx,
 			frame_recycle_tx,
 			keys_rx,
-			context.encrypt_audio,
 			Arc::new(AtomicBool::new(false)),
 			packet_tx,
 			stop,
 			start.waiter(),
-			encoder::ClientMix { night, dvr: None },
 		)?;
 		Ok(start)
 	}

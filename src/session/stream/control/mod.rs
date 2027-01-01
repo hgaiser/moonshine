@@ -665,6 +665,8 @@ fn owner_connected(
 	features.connected();
 	guest_links.set_owner_connected(true);
 	owner.video.set_away(false);
+	// Its bitrate is the one it asked for.
+	owner.stream.reset();
 }
 
 /// How long a client may be silent before its connection ends: long enough for a device that changes

@@ -158,6 +158,15 @@ fn frame_colors(
 	}
 }
 
+/// What a frame of an SDR stream holds: an HDR game's frames are tone mapped.
+fn sdr_source(frame: FrameColorSpace) -> ColorSpec {
+	match frame {
+		FrameColorSpace::Srgb => ColorSpec::Srgb,
+		FrameColorSpace::Bt2020Pq => ColorSpec::Bt2020Pq,
+		FrameColorSpace::ScrgbLinear => ColorSpec::Bt709Linear,
+	}
+}
+
 /// Whether an HDR stream stays HDR for SDR frames: a Dolby Vision decoder needs its data with every
 /// frame, and a packed 4:4:4 stream does not say what its samples are.
 fn always_hdr(ctx: &VideoStreamContext) -> bool {
@@ -430,7 +439,7 @@ async fn run_packet_consumer(
 	in_flight: Arc<AtomicUsize>,
 	idr_tx: broadcast::Sender<()>,
 	mut packetizer: Packetizer,
-	ctx: VideoStreamContext,
+	mut ctx: Arc<VideoStreamContext>,
 	live: Arc<LiveVideo>,
 	config: VideoStreamConfig,
 	sink: watch::Receiver<VideoSink>,
@@ -458,7 +467,11 @@ async fn run_packet_consumer(
 				frame_number = 0;
 				sequence_number = 0;
 				reset_epoch = reset.epoch;
-				packet_size = reset.packet_size;
+				ctx = reset.context;
+				packet_size = ctx.packet_size;
+				packetizer.set_encrypt(ctx.encrypt_video);
+				dynamic_metadata = dynamic_hdr(&ctx).map(DynamicMetadata::new);
+				stats_tx.started(StreamInfo::from(&*ctx));
 				continue;
 			},
 			ConsumerMessage::Frame(frame_context, future) => (frame_context, future),
@@ -749,7 +762,7 @@ impl VideoPipeline {
 		let inner = VideoPipelineInner {
 			gpu,
 			config,
-			context,
+			context: Arc::new(context),
 			live,
 			keys_rx,
 			scale_from,
@@ -797,7 +810,8 @@ impl Drop for StreamStoppedOnDrop {
 struct VideoPipelineInner {
 	gpu: GpuContext,
 	config: VideoStreamConfig,
-	context: VideoStreamContext,
+	/// The launch's. A resuming client brings its own.
+	context: Arc<VideoStreamContext>,
 	live: Arc<LiveVideo>,
 	keys_rx: SessionKeysReceiver,
 	/// For a stream at its own size (a guest's): the size the frames are expected at. The
@@ -853,7 +867,7 @@ impl VideoPipelineInner {
 		// Stats readers learn the stream's parameters before its first frame, and that it ended
 		// once its last frame is sent, however the loop exits. The session doesn't finish stopping
 		// until this thread is done, so the next stream starts after this one has stopped.
-		stats_tx.started(StreamInfo::from(&self.context));
+		stats_tx.started(StreamInfo::from(&*self.context));
 		let _stopped = StreamStoppedOnDrop(stats_tx.clone());
 
 		// Start the capture and encoding loop.
@@ -936,10 +950,10 @@ impl VideoPipelineInner {
 			.video_context()
 			.map_err(|e| format!("Failed to create video context: {e}"))?;
 		let encoder = self.new_encoder(
+			&self.context,
 			context.clone(),
 			Shape::of(&self.context),
 			self.scale_from,
-			self.context.packet_size,
 		)?;
 		Ok((context, encoder))
 	}
@@ -954,24 +968,22 @@ impl VideoPipelineInner {
 		}
 	}
 
-	/// An encoder for a stream of `shape`, at the launch's bitrate, for frames of
-	/// `source_size` when it scales, that go out in packets of `packet_size`. It is made for the
+	/// An encoder for a stream of `shape` as `ctx` says, at its bitrate, for frames of
+	/// `source_size` when it scales. It is made for the
 	/// highest bitrate the client may set, as its bitrate can never go over that one.
 	fn new_encoder(
 		&self,
+		ctx: &VideoStreamContext,
 		context: VideoContext,
 		shape: Shape,
 		source_size: Option<(u32, u32)>,
-		packet_size: usize,
 	) -> Result<StreamEncoder, String> {
-		let ctx = &self.context;
-
 		// Convert our video format to pixelforge's codec.
 		let codec = match ctx.video_format {
 			VideoFormat::H264 => Codec::H264,
 			VideoFormat::Hevc => Codec::H265,
 			VideoFormat::Av1 => Codec::AV1,
-			VideoFormat::PyroWave => return self.create_pyrowave(context, shape, source_size, packet_size),
+			VideoFormat::PyroWave => return self.create_pyrowave(ctx, context, shape, source_size),
 		};
 
 		// Convert pixel format.
@@ -1067,12 +1079,11 @@ impl VideoPipelineInner {
 	/// frame's format or colour changes.
 	fn create_pyrowave(
 		&self,
+		ctx: &VideoStreamContext,
 		context: VideoContext,
 		shape: Shape,
 		source_size: Option<(u32, u32)>,
-		packet_size: usize,
 	) -> Result<StreamEncoder, String> {
-		let ctx = &self.context;
 		if !context.supports_pyrowave() {
 			return Err("This GPU cannot run PyroWave".to_string());
 		}
@@ -1092,20 +1103,10 @@ impl VideoPipelineInner {
 			Source::Rgb(self.rgb_source(RgbFormat::BGRx, source, source_size)),
 			color,
 		);
-		if let Some(limit) = pyrowave_frame_limit(ctx, packet_size, self.live.fec_percentage()) {
+		if let Some(limit) = pyrowave_frame_limit(ctx, ctx.packet_size, self.live.fec_percentage()) {
 			stream.limit_frame_bytes(limit);
 		}
 		Ok(StreamEncoder::PyroWave(stream))
-	}
-
-	/// Keep the encoder's frames within what packets of `packet_size` carry, from its next frame on.
-	/// Only PyroWave's come near that.
-	fn limit_frames(&self, encoder: &mut StreamEncoder, packet_size: usize) {
-		if let StreamEncoder::PyroWave(stream) = encoder
-			&& let Some(limit) = pyrowave_frame_limit(&self.context, packet_size, self.live.fec_percentage())
-		{
-			stream.limit_frame_bytes(limit);
-		}
 	}
 }
 
@@ -1228,7 +1229,7 @@ mod tests {
 			in_flight.clone(),
 			broadcast::channel(1).0,
 			Packetizer::new(false, keys),
-			ctx,
+			Arc::new(ctx.clone()),
 			Arc::new(LiveVideo::new(20)),
 			VideoStreamConfig::default(),
 			sink_rx,
@@ -1260,7 +1261,13 @@ mod tests {
 			};
 			ConsumerMessage::Frame(context, PendingPacket::Ready(Box::new(packet)))
 		};
-		let reset = |epoch, packet_size| ConsumerMessage::ResetCounters(StreamReset { epoch, packet_size });
+		let reset = |epoch, packet_size| {
+			let context = Arc::new(VideoStreamContext {
+				packet_size,
+				..ctx.clone()
+			});
+			ConsumerMessage::ResetCounters(StreamReset { epoch, context })
+		};
 		// Queued at once, so the frames before a reset are still waiting when it comes.
 		for message in [
 			frame(),

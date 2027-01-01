@@ -12,7 +12,6 @@ use crate::session::stream::RtpHeader;
 use crate::session::stream::StartWaiter;
 use crate::session::stream::cipher::{Aead, AeadCache, TAG_SIZE, stream_nonce};
 
-use crate::session::stream::audio::OpusStreamConfig;
 use crate::session::stream::audio::night::NightMode;
 
 /// What a client's sound gets before it is encoded: night mode and headphone surround.
@@ -23,18 +22,25 @@ pub(crate) struct ClientMix {
 	pub dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
+/// What a stream's packets hold: made for its client, and again for one that resumes.
+pub(crate) struct Format {
+	source: PayloadSource,
+	rtp_clock: AudioRtpClock,
+	encrypt: bool,
+	processing: Processing,
+}
+
 /// A client's mix, with the stream's channels.
 struct Processing {
 	night: NightMode,
 	channels: usize,
-	/// The capture's channels, when they are not the stream's, and the switch and renderer of
-	/// headphone surround.
-	surround: Option<Surround>,
+	/// Where the capture's channels are not the stream's.
+	remix: Option<Remix>,
 	dvr: Option<Arc<crate::dvr::Tap>>,
 }
 
-/// 7.1 capture for a stereo stream.
-struct Surround {
+/// The capture's channels, and the switch and renderer of headphone surround.
+struct Remix {
 	settings: Arc<super::StreamAudio>,
 	binaural: super::headphones::Binaural,
 	scratch: Vec<f32>,
@@ -42,14 +48,15 @@ struct Surround {
 
 impl Processing {
 	fn apply(&mut self, buf: &mut Vec<f32>) {
-		// A stereo stream of 7.1 capture: for headphones, or mixed down.
-		if let Some(surround) = &mut self.surround {
-			if surround.settings.headphones.load(std::sync::atomic::Ordering::Relaxed) {
-				surround.binaural.render(buf, &mut surround.scratch);
+		if let Some(remix) = &mut self.remix {
+			let capture = usize::from(remix.settings.capture_channels);
+			// 7.1 capture of a stereo stream can be rendered for headphones.
+			if (capture, self.channels) == (8, 2) && remix.settings.headphones.load(Ordering::Relaxed) {
+				remix.binaural.render(buf, &mut remix.scratch);
 			} else {
-				super::headphones::downmix(buf, &mut surround.scratch);
+				super::headphones::remix(buf, capture, self.channels, &mut remix.scratch);
 			}
-			std::mem::swap(buf, &mut surround.scratch);
+			std::mem::swap(buf, &mut remix.scratch);
 		}
 		self.night.process(buf, self.channels);
 	}
@@ -136,10 +143,15 @@ struct AudioFecHeader {
 	pub ssrc: u32,
 }
 
-/// Where the packet payloads come from: an Opus encoder, one packet per sink frame, or PCM cut
-/// into packets of a fixed size.
+/// Where the packet payloads come from: an Opus encoder or PCM, both cut into packets of a fixed
+/// size, whatever the sink's frames hold.
 enum PayloadSource {
-	Opus(opus::MSEncoder),
+	Opus {
+		encoder: opus::MSEncoder,
+		/// The samples of a packet, in all channels.
+		packet_samples: usize,
+		pending: Vec<f32>,
+	},
 	Pcm(PcmPacketizer),
 }
 
@@ -153,10 +165,32 @@ impl PayloadSource {
 		processing: &mut Processing,
 	) -> Option<usize> {
 		loop {
-			if let Self::Pcm(packetizer) = self
-				&& let Some(size) = packetizer.next_packet(out)
-			{
-				return Some(size);
+			match self {
+				Self::Pcm(packetizer) => {
+					if let Some(size) = packetizer.next_packet(out) {
+						return Some(size);
+					}
+				},
+				Self::Opus {
+					encoder,
+					packet_samples,
+					pending,
+				} => {
+					if pending.len() >= *packet_samples {
+						let encoded = encoder.encode_float(&pending[..*packet_samples], out);
+						pending.drain(..*packet_samples);
+						match encoded {
+							Ok(size) => return Some(size),
+							Err(e) => {
+								tracing::warn!("Failed to encode audio: {e}");
+								let _ = encoder
+									.reset_state()
+									.map_err(|e| tracing::warn!("Failed to reset Opus encoder state: {e}"));
+							},
+						}
+						continue;
+					}
+				},
 			}
 			let mut frame = match frame_rx.recv() {
 				Ok(frame) => frame,
@@ -166,158 +200,111 @@ impl PayloadSource {
 				},
 			};
 			processing.apply(&mut frame.buf);
-			let encoded = match self {
-				Self::Opus(encoder) => match encoder.encode_float(&frame.buf, out) {
-					Ok(encoded_size) => Some(encoded_size),
-					Err(e) => {
-						tracing::warn!("Failed to encode audio: {e}");
-						let _ = encoder
-							.reset_state()
-							.map_err(|e| tracing::warn!("Failed to reset Opus encoder state: {e}"));
-						None
-					},
-				},
-				Self::Pcm(packetizer) => {
-					packetizer.push(&frame.buf);
-					None
-				},
-			};
+			match self {
+				Self::Opus { pending, .. } => pending.extend_from_slice(&frame.buf),
+				Self::Pcm(packetizer) => packetizer.push(&frame.buf),
+			}
 			// Return the frame for recycling.
 			let _ = frame_recycle_tx.try_send(AudioFrame {
 				buf: frame.buf,
 				capture_ts_ms: 0,
 			});
-			if encoded.is_some() {
-				return encoded;
-			}
 		}
+	}
+}
+
+impl Format {
+	/// The format of a stream as `context` says.
+	pub fn new(sample_rate: u32, context: &super::AudioStreamContext, mix: ClientMix) -> Result<Self, ()> {
+		let codec = context.codec;
+		let stream_config = &context.audio_config.stream_config;
+		let channels = stream_config.channels as usize;
+		let processing = Processing {
+			remix: (usize::from(mix.night.capture_channels) != channels).then(|| Remix {
+				settings: mix.night.clone(),
+				binaural: Default::default(),
+				scratch: Vec::new(),
+			}),
+			night: NightMode::new(mix.night),
+			channels,
+			// A PCM stream is not clipped with its sound.
+			dvr: mix.dvr.filter(|_| matches!(codec, AudioCodec::Opus)),
+		};
+		let source = match codec {
+			AudioCodec::Pcm(framing) => {
+				tracing::debug!(
+					"Sending {codec} audio, {} channels, {} sample frames a packet.",
+					stream_config.channels,
+					framing.frames_per_packet(stream_config.channels)
+				);
+				PayloadSource::Pcm(PcmPacketizer::new(framing, stream_config.channels))
+			},
+			AudioCodec::Opus => {
+				tracing::debug!(
+					"Creating audio encoder with sample rate {sample_rate}, {} channels ({} streams, {} coupled).",
+					stream_config.channels,
+					stream_config.streams,
+					stream_config.coupled_streams,
+				);
+				let mut encoder = opus::MSEncoder::new(
+					sample_rate,
+					stream_config.streams,
+					stream_config.coupled_streams,
+					&stream_config.mapping[..channels],
+					opus::Application::LowDelay,
+				)
+				.map_err(|e| tracing::warn!("Failed to create audio encoder: {e}"))?;
+				// Moonlight expects a constant bitrate.
+				encoder
+					.set_vbr(false)
+					.map_err(|e| tracing::warn!("Failed to disable variable bitrate: {e}"))?;
+				encoder
+					.set_bitrate(opus::Bitrate::Bits(stream_config.bitrate as i32))
+					.map_err(|e| tracing::warn!("Failed to set audio bitrate: {e}"))?;
+				PayloadSource::Opus {
+					encoder,
+					packet_samples: (u64::from(sample_rate) * u64::from(context.packet_us()) / 1_000_000) as usize
+						* channels,
+					pending: Vec::new(),
+				}
+			},
+		};
+		Ok(Self {
+			source,
+			rtp_clock: AudioRtpClock::for_codec(codec, context.packet_duration_ms, stream_config.channels),
+			encrypt: context.encrypt_audio,
+			processing,
+		})
 	}
 }
 
 pub(crate) struct AudioEncoder {}
 
 impl AudioEncoder {
+	/// `formats` brings the format of a client that resumes the stream.
 	#[allow(clippy::too_many_arguments)]
 	pub fn spawn(
-		sample_rate: u32,
-		packet_duration_ms: u32,
-		codec: AudioCodec,
-		stream_config: &OpusStreamConfig,
+		format: Format,
+		formats: crossbeam_channel::Receiver<Format>,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		keys_rx: SessionKeysReceiver,
-		encrypt: bool,
 		plain: Arc<AtomicBool>,
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
-		mix: ClientMix,
 	) -> Result<(), ()> {
 		tracing::debug!("Starting audio encoder.");
-		let processing = Processing {
-			surround: (mix.night.capture_channels == 8 && stream_config.channels as usize == 2).then(|| Surround {
-				settings: mix.night.clone(),
-				binaural: Default::default(),
-				scratch: Vec::new(),
-			}),
-			night: NightMode::new(mix.night),
-			channels: stream_config.channels as usize,
-			// A PCM stream is not clipped with its sound.
-			dvr: mix.dvr.filter(|_| matches!(codec, AudioCodec::Opus)),
-		};
 		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
 			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
-		let rtp_clock = AudioRtpClock::for_codec(codec, packet_duration_ms, stream_config.channels);
-		if let AudioCodec::Pcm(framing) = codec {
-			tracing::debug!(
-				"Sending {codec} audio, {} channels, {} sample frames a packet.",
-				stream_config.channels,
-				framing.frames_per_packet(stream_config.channels)
-			);
-			let source = PayloadSource::Pcm(PcmPacketizer::new(framing, stream_config.channels));
-			return Self::spawn_thread(
-				frame_rx,
-				frame_recycle_tx,
-				rtp_clock,
-				fec_encoder,
-				source,
-				keys_rx,
-				encrypt,
-				plain,
-				packet_tx,
-				stop,
-				start,
-				processing,
-			);
-		}
-		tracing::debug!(
-			"Creating audio encoder with sample rate {}, {} channels ({} streams, {} coupled).",
-			sample_rate,
-			stream_config.channels,
-			stream_config.streams,
-			stream_config.coupled_streams,
-		);
-
-		let mut encoder = opus::MSEncoder::new(
-			sample_rate,
-			stream_config.streams,
-			stream_config.coupled_streams,
-			&stream_config.mapping[..stream_config.channels as usize],
-			opus::Application::LowDelay,
-		)
-		.map_err(|e| tracing::warn!("Failed to create audio encoder: {e}"))?;
-
-		// Moonlight expects a constant bitrate.
-		encoder
-			.set_vbr(false)
-			.map_err(|e| tracing::warn!("Failed to disable variable bitrate: {e}"))?;
-		encoder
-			.set_bitrate(opus::Bitrate::Bits(stream_config.bitrate as i32))
-			.map_err(|e| tracing::warn!("Failed to set audio bitrate: {e}"))?;
-
-		Self::spawn_thread(
-			frame_rx,
-			frame_recycle_tx,
-			rtp_clock,
-			fec_encoder,
-			PayloadSource::Opus(encoder),
-			keys_rx,
-			encrypt,
-			plain,
-			packet_tx,
-			stop,
-			start,
-			processing,
-		)
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn spawn_thread(
-		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
-		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		rtp_clock: AudioRtpClock,
-		fec_encoder: ReedSolomon,
-		source: PayloadSource,
-		keys_rx: SessionKeysReceiver,
-		encrypt: bool,
-		plain: Arc<AtomicBool>,
-		packet_tx: mpsc::Sender<Vec<u8>>,
-		stop: ShutdownManager<SessionShutdownReason>,
-		start: StartWaiter,
-		processing: Processing,
-	) -> Result<(), ()> {
-		let inner = AudioEncoderInner { processing };
 		std::thread::Builder::new()
 			.name("audio-encode".to_string())
 			.spawn(move || {
-				inner.run(
+				AudioEncoderInner { format, formats }.run(
 					frame_rx,
 					frame_recycle_tx,
-					rtp_clock,
 					fec_encoder,
-					source,
 					keys_rx,
-					encrypt,
 					plain,
 					packet_tx,
 					stop,
@@ -354,8 +341,8 @@ fn seal_audio(aead: &Aead, key_id: u32, header: &[u8; 12], opus: &[u8]) -> Optio
 }
 
 struct AudioEncoderInner {
-	/// The client's mix.
-	processing: Processing,
+	format: Format,
+	formats: crossbeam_channel::Receiver<Format>,
 }
 
 impl AudioEncoderInner {
@@ -364,11 +351,8 @@ impl AudioEncoderInner {
 		mut self,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		mut rtp_clock: AudioRtpClock,
 		mut fec_encoder: ReedSolomon,
-		mut source: PayloadSource,
 		keys_rx: SessionKeysReceiver,
-		encrypt: bool,
 		plain: Arc<AtomicBool>,
 		packet_tx: mpsc::Sender<Vec<u8>>,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -427,10 +411,29 @@ impl AudioEncoderInner {
 		}
 
 		while !stop.is_shutdown_triggered() {
+			// A resuming client's format starts with a whole FEC block. The sequence number only
+			// goes up, as it is part of the nonce.
+			if let Ok(format) = self.formats.try_recv() {
+				self.format = format;
+				let partial = sequence_number as usize % NR_DATA_SHARDS;
+				if partial != 0 {
+					sequence_number = sequence_number.wrapping_add((NR_DATA_SHARDS - partial) as u16);
+					if sequence_number == 0 {
+						rollover = rollover.wrapping_add(1);
+					}
+					fec_encoder.reset_force();
+				}
+			}
+			let Format {
+				source,
+				rtp_clock,
+				encrypt,
+				processing,
+			} = &mut self.format;
 			// Read current keys from watch channel.
 			let keys = keys_rx.borrow().clone();
 			// A browser gets plain Opus, over a connection that is encrypted already.
-			let encrypt = encrypt && !plain.load(Ordering::Relaxed);
+			let encrypt = *encrypt && !plain.load(Ordering::Relaxed);
 			// A client that asked for AEAD audio (`x-rl-audio.aead:1`) gets it when audio is encrypted.
 			let sealed = encrypt && keys.ciphers.audio_aead;
 			let limit = if sealed {
@@ -440,15 +443,11 @@ impl AudioEncoderInner {
 			};
 
 			// Timestamp advances only after a packet has been successfully encoded.
-			let Some(encoded_size) = source.next(
-				&frame_rx,
-				&frame_recycle_tx,
-				&mut encoded_audio[..limit],
-				&mut self.processing,
-			) else {
+			let Some(encoded_size) = source.next(&frame_rx, &frame_recycle_tx, &mut encoded_audio[..limit], processing)
+			else {
 				break;
 			};
-			if let Some(tap) = &self.processing.dvr {
+			if let Some(tap) = &processing.dvr {
 				tap.audio(std::time::Instant::now(), &encoded_audio[..encoded_size]);
 			}
 
@@ -689,7 +688,7 @@ mod tests {
 		let mut sizes = Vec::new();
 		let mut processing = Processing {
 			night: NightMode::new(Arc::new(crate::session::stream::audio::StreamAudio::stereo(false))),
-			surround: None,
+			remix: None,
 			channels: 2,
 			dvr: None,
 		};

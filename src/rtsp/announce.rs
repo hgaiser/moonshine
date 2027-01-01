@@ -133,11 +133,12 @@ impl Announce {
 			},
 			audio_packet_ms: required(sdp, "x-nv-aqos.packetDuration")?,
 			audio_qos: required::<String>(sdp, "x-nv-aqos.qosTrafficType")? != "0",
-			surround: (optional(sdp, "x-nv-audio.surround.enable").unwrap_or(0u8) != 0).then(|| {
-				(
+			surround: optional(sdp, "x-nv-audio.surround.enable").map(|enable: u8| match enable {
+				0 => (AudioChannels::Stereo, 0x3),
+				_ => (
 					AudioChannels::from_wire_or_stereo(optional(sdp, "x-nv-audio.surround.numChannels").unwrap_or(2)),
 					optional(sdp, "x-nv-audio.surround.channelMask").unwrap_or(0x3),
-				)
+				),
 			}),
 			high_quality_audio: optional(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1u8) != 0,
 			audio,

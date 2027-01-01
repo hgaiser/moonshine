@@ -401,7 +401,20 @@ impl SessionManager {
 					.send_if_modified(|keys| std::mem::replace(&mut keys.ciphers, ciphers) != ciphers);
 				Ok(())
 			},
-			SessionState::Active(active) => active.announce(video, audio, ciphers),
+			SessionState::Active(active) => {
+				if active.guest_handshake().is_none()
+					&& let Some(dvr) = &inner.dvr
+				{
+					match active.tap_for(&video, &audio) {
+						Some(tap) => {
+							video.dvr = Some(tap.clone());
+							audio.dvr = Some(tap);
+						},
+						None => dvr.tap_streams(&active.context().application.title, &mut video, &mut audio),
+					}
+				}
+				active.announce(video, audio, ciphers)
+			},
 			SessionState::Initialized(_) | SessionState::Changing => {
 				tracing::warn!("SetStreamContext rejected: session not yet launched");
 				Err(())

@@ -125,22 +125,66 @@ impl Binaural {
 	}
 }
 
-/// Mix 8-channel `input` down to stereo `output`: each side's front, and the centre, rear and
-/// side speakers at -3 dB.
-pub(crate) fn downmix(input: &[f32], output: &mut Vec<f32>) {
+/// How loud channel `from` of a capture of `capture` channels is in channel `to` of a stream of
+/// `stream` channels. The layouts share their first channels; a speaker that the stream does not
+/// have goes to the nearest ones it has, and one that the capture does not have stays silent.
+fn gain(from: usize, to: usize, stream: usize) -> f32 {
+	const SHARED: f32 = 0.707;
+	if from < stream {
+		return if from == to { 1.0 } else { 0.0 };
+	}
+	let side = from % 2;
+	match from {
+		// The centre, in stereo; the bass is left out there.
+		2 if to < 2 => SHARED,
+		2 | 3 => 0.0,
+		// The sides and the speakers above go to the rear, or to the front in stereo.
+		_ if stream == 2 && to == side => SHARED,
+		6 | 7 | 10 | 11 if stream > 2 && to == 4 + side => SHARED,
+		8 | 9 if stream > 2 && to == side => SHARED,
+		_ => 0.0,
+	}
+}
+
+/// Mix `input` in `capture` channels to `output` in `stream` channels.
+pub(crate) fn remix(input: &[f32], capture: usize, stream: usize, output: &mut Vec<f32>) {
 	output.clear();
-	for frame in input.as_chunks::<8>().0 {
-		let shared = 0.707 * frame[2];
-		let left = frame[0] + shared + 0.707 * (frame[4] + frame[6]);
-		let right = frame[1] + shared + 0.707 * (frame[5] + frame[7]);
-		output.push(left.clamp(-1.0, 1.0));
-		output.push(right.clamp(-1.0, 1.0));
+	for frame in input.chunks_exact(capture) {
+		output.extend((0..stream).map(|to| {
+			(frame.iter().enumerate())
+				.map(|(from, sample)| sample * gain(from, to, stream))
+				.sum::<f32>()
+				.clamp(-1.0, 1.0)
+		}));
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn every_layout_mixes_to_every_other() {
+		for capture in [2, 6, 8, 12] {
+			for stream in [2, 6, 8, 12] {
+				let mut out = Vec::new();
+				let input: Vec<f32> = (0..capture).map(|c| 0.01 * (c + 1) as f32).collect();
+				remix(&input, capture, stream, &mut out);
+				assert_eq!(out.len(), stream);
+				if stream >= capture {
+					assert_eq!(out[..capture], input);
+					assert!(out[capture..].iter().all(|s| *s == 0.0));
+				}
+				// Nothing but the bass is lost.
+				for speaker in (0..capture).filter(|c| *c != 3) {
+					let mut one = vec![0.0; capture];
+					one[speaker] = 0.5;
+					remix(&one, capture, stream, &mut out);
+					assert!(out.iter().any(|s| *s > 0.3), "{speaker}: {capture} to {stream}");
+				}
+			}
+		}
+	}
 
 	/// A 1 kHz tone on `speaker` alone, for a tenth of a second.
 	fn tone_on(speaker: usize) -> Vec<f32> {
@@ -178,7 +222,7 @@ mod tests {
 		let lag = onset(&out, 1) - onset(&out, 0);
 		assert!((28..=34).contains(&lag), "{lag}");
 		// The usual downmix puts it on the left alone.
-		downmix(&tone_on(6), &mut out);
+		remix(&tone_on(6), 8, 2, &mut out);
 		assert_eq!(energy(&out, 1), 0.0);
 	}
 

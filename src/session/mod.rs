@@ -25,7 +25,6 @@ use crate::session::stream::control::input::pad_sound::PadSoundConfig;
 use crate::session::stream::control::{InputHandler, KeepAlive};
 use crate::session::stream::video::ClientRole;
 use crate::session::stream::video::StatsSender;
-use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoPort;
 use crate::session::stream::video::VideoStream;
 use crate::session::stream::video::VideoStreamContext;
@@ -373,10 +372,7 @@ impl LaunchedSession {
 			tracing::error!("Session keys not initialized");
 		})?;
 
-		let video_format = video_ctx.video_format;
 		let capture_timing = video_ctx.capture_timing;
-		let audio_layout = audio_ctx.audio_config.stream_config.clone();
-		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
 		let resume = ResumeState::new(video_ctx.clone(), audio_ctx.clone());
 		let dvr = video_ctx.dvr.as_ref().and_then(|tap| tap.dvr());
 
@@ -436,9 +432,6 @@ impl LaunchedSession {
 			_application: application,
 			video_handle: video_handle_for_resume,
 			sleep_inhibitor,
-			video_format,
-			audio_layout,
-			ten_bit,
 			resume,
 			guest_handshake: None,
 			controls,
@@ -478,12 +471,6 @@ pub(crate) struct ActiveSession {
 	/// Held while the session is active to keep the host awake; dropped on teardown.
 	#[allow(dead_code)]
 	sleep_inhibitor: Option<SleepInhibitor>,
-	/// The codec of the session's encoder. A client must decode it to join.
-	video_format: VideoFormat,
-	/// The Opus layout of the session's audio. A client must decode it to join.
-	audio_layout: crate::session::stream::audio::OpusStreamConfig,
-	/// Whether the encoder makes 10-bit HDR video. A client must decode it to join.
-	ten_bit: bool,
 	/// The handshake of a client that takes the session over.
 	resume: ResumeState,
 	/// The handshake of a device that joins beside the owner.

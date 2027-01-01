@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -605,13 +605,17 @@ impl VideoStreamContext {
 }
 
 /// A restart of a client's frame numbers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct StreamReset {
 	/// Tells the frames after the restart from the ones before it.
 	pub epoch: u32,
-	/// The video packet size from the restart on.
-	pub packet_size: usize,
+	/// What the client and the host agreed on, from the restart on.
+	pub context: Arc<VideoStreamContext>,
 }
+
+/// The stream's context: a resuming client's replaces it, and the next reset brings it to the
+/// stream's threads.
+type SharedContext = Arc<Mutex<Arc<VideoStreamContext>>>;
 
 /// What a client says about the reference frames, for the encode loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,8 +638,9 @@ pub(crate) struct VideoStreamHandle {
 	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
-	/// The video packet size, which the packet handler reads at each reset.
-	packet_size: Arc<AtomicUsize>,
+	/// What the client and the host agreed on, which the packet handler reads at each reset.
+	context: SharedContext,
+	config: VideoStreamConfig,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
@@ -646,8 +651,6 @@ pub(crate) struct VideoStreamHandle {
 	live: Arc<LiveVideo>,
 	/// Fills the video's gaps with keep-awake datagrams.
 	keep_awake: watch::Sender<Option<std::time::Duration>>,
-	/// What the rate controller starts from.
-	rate_config: rate_control::RateConfig,
 	/// Whether audio packets go out twice, which the rate controller decides.
 	audio_repeats: Arc<AtomicBool>,
 	/// The bitrate as `/serverinfo` and `/bitrate` show and set it.
@@ -703,9 +706,10 @@ impl VideoStreamHandle {
 		self.resume_pending.store(true, Ordering::Release);
 	}
 
-	/// Set the video packet size, from the next reset on: frames before it keep the old one.
-	pub fn set_packet_size(&self, packet_size: usize) {
-		self.packet_size.store(packet_size, Ordering::Relaxed);
+	/// Stream what a resuming client asked for, from the next reset on: frames before it keep the
+	/// old context.
+	pub fn set_context(&self, context: VideoStreamContext) {
+		*self.context.lock().unwrap() = Arc::new(context);
 	}
 
 	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
@@ -734,7 +738,7 @@ impl VideoStreamHandle {
 
 	/// What the rate controller starts from.
 	pub fn rate_config(&self) -> rate_control::RateConfig {
-		self.rate_config
+		rate_config(&self.context.lock().unwrap(), &self.config)
 	}
 
 	/// Whether audio packets go out twice, for the audio sender.
@@ -1005,7 +1009,7 @@ impl VideoPort {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
-		let packet_size = Arc::new(AtomicUsize::new(context.packet_size));
+		let shared: SharedContext = Arc::new(Mutex::new(Arc::new(context.clone())));
 
 		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
 		// channel never holds more than the in-flight limit.
@@ -1016,24 +1020,7 @@ impl VideoPort {
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
 		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
-		let fec_percent = match context.fec_choice {
-			client_fec::FecChoice::Fixed(percent) => percent,
-			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
-		};
-		let live = Arc::new(LiveVideo::new(fec_percent));
-		// PyroWave keeps its own share.
-		let fec_auto =
-			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
-		let rate_config = rate_control::RateConfig {
-			budget: context.budget(fec_percent, config.fec_percentage),
-			fec: if fec_auto {
-				rate_control::FecPolicy::Auto(fec_percent)
-			} else {
-				rate_control::FecPolicy::Fixed(fec_percent)
-			},
-			adaptive: config.adaptive_bitrate,
-			audio_repeat_bps: context.audio_repeat_bps,
-		};
+		let live = Arc::new(LiveVideo::new(launch_fec_percent(&context, &config)));
 
 		let address = self.routes.add(keys_rx.clone(), owner);
 
@@ -1045,22 +1032,19 @@ impl VideoPort {
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
-			packet_size.clone(),
+			shared.clone(),
 			stop.clone(),
 			sink_rx.clone(),
 			send_log.clone(),
 			live.clone(),
-			context.encrypt_video,
 			keep_awake_rx,
-			// PyroWave has a pace of its own.
-			pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave),
 		);
 
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
 			frames,
 			self.gpu.clone(),
-			config,
+			config.clone(),
 			context,
 			live.clone(),
 			keys_rx,
@@ -1084,18 +1068,47 @@ impl VideoPort {
 			idr_tx,
 			reference_tx,
 			resume_pending,
-			packet_size,
+			context: shared,
+			config,
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
 			live,
 			keep_awake,
-			rate_config,
 			audio_repeats: Default::default(),
 			http_bitrate: http_bitrate::HttpBitrate::new(),
 			guest_hdr_mode,
 		})
 	}
+}
+
+fn launch_fec_percent(context: &VideoStreamContext, config: &VideoStreamConfig) -> u8 {
+	match context.fec_choice {
+		client_fec::FecChoice::Fixed(percent) => percent,
+		client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
+	}
+}
+
+/// What the rate controller of a stream starts from.
+fn rate_config(context: &VideoStreamContext, config: &VideoStreamConfig) -> rate_control::RateConfig {
+	let fec_percent = launch_fec_percent(context, config);
+	// PyroWave keeps its own share.
+	let fec_auto = context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
+	rate_control::RateConfig {
+		budget: context.budget(fec_percent, config.fec_percentage),
+		fec: if fec_auto {
+			rate_control::FecPolicy::Auto(fec_percent)
+		} else {
+			rate_control::FecPolicy::Fixed(fec_percent)
+		},
+		adaptive: config.adaptive_bitrate,
+		audio_repeat_bps: context.audio_repeat_bps,
+	}
+}
+
+/// The pace of a stream's packets. PyroWave has a pace of its own.
+fn pacer(context: &VideoStreamContext) -> pacing::Pacer {
+	pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave)
 }
 
 /// Read the PINGs on the video port and give each to its client's sender.
@@ -1133,16 +1146,17 @@ fn spawn_handle_video_packets(
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<StreamReset>,
 	resume_pending: Arc<AtomicBool>,
-	packet_size: Arc<AtomicUsize>,
+	context: SharedContext,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
 	live: Arc<LiveVideo>,
-	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
-	mut pacer: pacing::Pacer,
 ) {
 	tokio::spawn(async move {
+		let agreed = || context.lock().unwrap().clone();
+		let mut encrypted = agreed().encrypt_video;
+		let mut pacer = pacer(&agreed());
 		if !start.wait(&stop_session_manager).await {
 			return;
 		}
@@ -1191,7 +1205,7 @@ fn spawn_handle_video_packets(
 						reset_epoch += 1;
 						let _ = reset_tx.send(StreamReset {
 							epoch: reset_epoch,
-							packet_size: packet_size.load(Ordering::Relaxed),
+							context: agreed(),
 						});
 					}
 				},
@@ -1298,10 +1312,16 @@ fn spawn_handle_video_packets(
 					// Fire a resume's reset now that frames reach the client's current address.
 					if resume_pending.swap(false, Ordering::Acquire) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
+						let context = agreed();
+						encrypted = context.encrypt_video;
+						pacer = self::pacer(&context);
+						if context.jumbo_packets {
+							socket.refuse_fragments();
+						}
 						reset_epoch += 1;
 						let _ = reset_tx.send(StreamReset {
 							epoch: reset_epoch,
-							packet_size: packet_size.load(Ordering::Relaxed),
+							context: agreed(),
 						});
 					}
 				},
@@ -1315,6 +1335,7 @@ fn spawn_handle_video_packets(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::sync::atomic::AtomicUsize;
 
 	fn test_keys() -> SessionKeysReceiver {
 		watch::channel(crate::session::SessionKeyData::new(vec![0; 16], 1)).1
@@ -1334,14 +1355,12 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
-			Arc::new(AtomicUsize::new(1392)),
+			Arc::new(Mutex::new(Arc::new(VideoStreamContext::default()))),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			Default::default(),
-			false,
 			watch::channel(None).1,
-			pacing::Pacer::new(None, true),
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1365,14 +1384,12 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
-			Arc::new(AtomicUsize::new(1392)),
+			Arc::new(Mutex::new(Arc::new(VideoStreamContext::default()))),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
 			Default::default(),
-			false,
 			watch::channel(None).1,
-			pacing::Pacer::new(None, true),
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));

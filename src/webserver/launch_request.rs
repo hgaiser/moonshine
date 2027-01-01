@@ -73,9 +73,6 @@ impl LaunchRequest {
 /// A `/resume`, or a `/launch` that joins the running game.
 pub(super) struct ResumeRequest {
 	pub keys: SessionKeyData,
-	/// The audio layout and dynamic range it can play, when it says so.
-	pub audio_channels: Option<AudioChannels>,
-	pub hdr: Option<bool>,
 	/// What it picked, for when it joins as a guest.
 	pub choices: GuestChoices,
 }
@@ -91,8 +88,6 @@ impl ResumeRequest {
 		let (key, key_id) = input_key(&mut params, "resume")?;
 		Ok(Self {
 			keys: SessionKeyData::new(key, key_id),
-			audio_channels: number(&params, "surroundAudioInfo").map(channels),
-			hdr: number(&params, "hdrMode").map(|mode| mode != 0),
 			choices: GuestChoices {
 				media: GuestMedia::of(flag(&params, "input_only"), flag(&params, "rlMicOnly")),
 				gamepad: gamepad_choice(params.get("rlGamepad").map(String::as_str)),
@@ -203,11 +198,10 @@ mod tests {
 	#[test]
 	fn a_resume_says_what_it_joins_with() {
 		let resume = ResumeRequest::parse(params("rikey=00&rikeyid=1")).unwrap();
-		assert_eq!((resume.audio_channels, resume.hdr), (None, None));
 		assert_eq!(resume.choices.media, GuestMedia::Full);
-		let query = params("rikey=00&rikeyid=1&input_only=1&rlMicOnly=1&hdrMode=1");
+		let query = params("rikey=00&rikeyid=1&input_only=1&rlMicOnly=1");
 		assert!(ResumeRequest::joins(&query));
 		let resume = ResumeRequest::parse(query).unwrap();
-		assert_eq!((resume.choices.media, resume.hdr), (GuestMedia::MicOnly, Some(true)));
+		assert_eq!(resume.choices.media, GuestMedia::MicOnly);
 	}
 }
