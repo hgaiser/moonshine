@@ -42,7 +42,7 @@ jobs:
             deps: true
           - name: Cargo Machete
             run: cargo install cargo-machete && cargo machete
-            deps: true
+            deps: false
 
     steps:
       - uses: actions/checkout@v7
