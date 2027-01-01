@@ -3,20 +3,19 @@
 //! A frame normally leaves in one burst, at the speed of the host's link. A client on a slower
 //! link then depends on a switch that can hold the burst. A client that knows its wired link's
 //! speed (`x-ss-video[0].pyrowaveLinkMbps`) or a pace that it measured
-//! (`x-ss-video[0].pyrowavePaceMbps`, for PyroWave) gets each frame in groups of one millisecond
-//! at that pace. This costs no time on arrival, as the client's link carries it no faster.
+//! (`x-ss-video[0].pyrowavePaceMbps`, for PyroWave) gets each frame in small groups at that
+//! pace. This costs no time on arrival, as the client's link carries it no faster.
 //!
-//! A client that loses frames gets a pace too, in smaller groups (see `loss_pace`).
+//! A client that loses frames gets a pace too (see `loss_pace`).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use tokio::io::unix::AsyncFd;
 
-/// The packets that leave together.
-const GROUP: Duration = Duration::from_millis(1);
-/// The same at the pace after lost frames: a small buffer on the way must hold them.
-const LOSS_GROUP: Duration = Duration::from_micros(250);
+/// The packets that leave together: a small buffer on the way must hold them. A USB 2.0 network
+/// adapter drops the rest of a group of more than about 16 KB, whatever the pace.
+const GROUP: Duration = Duration::from_micros(250);
 /// The share of a link's speed the pace takes.
 const LINK_SHARE: f64 = 0.95;
 /// A pace stays this far above the stream's bitrate, so the frames cannot queue up.
@@ -74,13 +73,14 @@ impl Pacer {
 	/// at once.
 	pub fn group(&mut self, size: usize, loss_pace: Option<u64>, least: u64) -> Option<usize> {
 		let link = self.link.map(|link| link.max(least));
-		let (pace, group) = match (link, loss_pace.filter(|_| self.after_loss)) {
-			(link, Some(pace)) if link.is_none_or(|link| pace < link) => (pace, LOSS_GROUP),
-			(Some(link), _) => (link, GROUP),
-			(None, _) => return None,
+		let loss_pace = loss_pace.filter(|_| self.after_loss);
+		let pace = match (link, loss_pace) {
+			(Some(link), Some(pace)) => link.min(pace),
+			(Some(pace), None) | (None, Some(pace)) => pace,
+			(None, None) => return None,
 		};
 		self.bits_per_second = pace;
-		let bytes = pace / 8 * group.as_micros() as u64 / 1_000_000;
+		let bytes = pace / 8 * GROUP.as_micros() as u64 / 1_000_000;
 		Some((bytes as usize / (size + HEADERS)).max(1))
 	}
 
@@ -176,17 +176,20 @@ mod tests {
 		// The slower pace counts.
 		assert_eq!(
 			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000), 0),
-			Some(8)
+			Some(2)
 		);
+		// The link's own pace has small groups too: 228 Mb/s is a USB 2.0 adapter's.
+		assert_eq!(Pacer::new(Some(228_000_000), true).group(1440, None, 0), Some(4));
+		assert_eq!(Pacer::new(Some(228_000_000), true).group(1408, None, 0), Some(4));
 	}
 
 	#[tokio::test]
-	async fn groups_leave_a_millisecond_apart() {
+	async fn groups_leave_at_the_pace() {
 		let mut pacer = Pacer::new(Some(1_000_000_000), true);
 		let group = pacer.group(1440, None, 0).unwrap();
-		assert_eq!(group, 83);
+		assert_eq!(group, 20);
 		let start = Instant::now();
-		for _ in 0..11 {
+		for _ in 0..41 {
 			pacer.wait(group, 1440).await;
 		}
 		let took = start.elapsed();
