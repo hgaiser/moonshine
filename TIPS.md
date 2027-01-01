@@ -50,7 +50,7 @@ Add a `pre_command` that shuts down a desktop Steam and waits (up to 30 seconds)
 ```toml
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "steam://open/bigpicture"]
 steam_integration = true
 pre_command = [
     ["/usr/bin/bash", "-c", "if pgrep -x steam >/dev/null; then /usr/bin/steam -shutdown &>/dev/null; for i in $(seq 1 30); do ! pgrep -x steam >/dev/null && break; sleep 1; done; fi"],
@@ -236,7 +236,7 @@ Give the application a profile:
 ```toml
 [[application]]
 title = "Steam (Alice)"
-command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "steam://open/bigpicture"]
 steam_integration = true
 profile = "alice"
 ```
@@ -249,7 +249,7 @@ To list the profile's own games, add a Steam scanner with the same profile:
 [[application_scanner]]
 type = "steam"
 library = "~/.local/share/Steam"
-command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
 profile = "alice"
 ```
 
@@ -537,7 +537,7 @@ Send the output of the application to the systemd journal. By default, Moonshine
 ```toml
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "steam://open/bigpicture"]
 steam_integration = true
 stdout = "journal"
 stderr = "journal"

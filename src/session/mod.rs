@@ -52,6 +52,7 @@ pub(crate) mod handshake;
 pub mod inhibit;
 pub mod manager;
 pub(crate) mod quick_suspend;
+mod steam_menu;
 pub mod stream;
 
 /// Timeout in seconds for the HTTP launch endpoint to wait for the session to launch.

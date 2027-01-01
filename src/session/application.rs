@@ -211,6 +211,7 @@ impl ApplicationConfig {
 
 use crate::sandbox::{SandboxConfig, SandboxedApplication};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::steam_menu::SteamMenu;
 
 const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
@@ -245,11 +246,12 @@ pub(crate) struct ApplicationContext {
 pub(crate) struct Application {
 	config: ApplicationConfig,
 	_sandbox: Box<SandboxedApplication>,
+	_steam_menu: Option<SteamMenu>,
 }
 
 impl Application {
 	pub async fn spawn(
-		config: ApplicationConfig,
+		mut config: ApplicationConfig,
 		context: ApplicationContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
@@ -271,6 +273,14 @@ impl Application {
 		if profile_home.is_none() {
 			warn_about_host_steam(&config.command).await;
 		}
+
+		// Without Steam integration, the menu has Steam's own "Exit Steam".
+		let steam_menu = if config.steam_integration {
+			let home = profile_home.clone().or_else(dirs::home_dir).unwrap_or_default();
+			SteamMenu::start(&mut config.command, &home)
+		} else {
+			None
+		};
 
 		let mut all_envs = base_environment().await;
 		all_envs.extend(envs);
@@ -299,6 +309,7 @@ impl Application {
 		Ok(Self {
 			config,
 			_sandbox: Box::new(sandbox),
+			_steam_menu: steam_menu,
 		})
 	}
 }

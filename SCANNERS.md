@@ -27,7 +27,7 @@ Each application runs in its own isolated streaming session. Add one `[[applicat
 ```toml
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "steam://open/bigpicture"]
 boxart = "/path/to/steam.png"
 steam_integration = true
 pre_command = [
@@ -42,7 +42,7 @@ post_command = [
 - `command`: The command to run. The first entry is the executable, the rest are arguments.
 - `boxart` (optional): Path to a cover image.
 - `working_directory` (optional): The directory to start the application (and its `pre_command` and `post_command`) in. `~` and environment variables are expanded. The directory must exist. Defaults to your home directory.
-- `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
+- `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. It also changes "Switch to Desktop" in Steam's power menu to "Stop Streaming", which closes Steam and ends the stream. Leave it off for everything else. Off by default.
 - `pre_command` (optional): Commands to run before the application starts. They run in order, outside the sandbox, and the session waits until they finish (at most 90 seconds each). If one fails, the application does not start.
 - `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them.
 - `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop.
@@ -64,7 +64,7 @@ Finds all installed Steam games, and the non-Steam games that you added to Steam
 [[application_scanner]]
 type = "steam"
 library = "$HOME/.local/share/Steam"
-command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
 
 - The box art of a non-Steam game is the artwork that you set in Steam, when available. Set `include_shortcuts = false` to leave these games out.
