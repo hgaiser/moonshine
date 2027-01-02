@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 mod device_helper;
 mod devices;
+mod fuse;
 mod host_commands;
 mod hostdev;
 mod init;
@@ -109,11 +110,16 @@ impl SandboxConfig {
 ///
 /// A program that uses Moonshine as a library and turns the sandbox on must call it too.
 pub fn run_helper_if_requested() {
-	let mut args = std::env::args_os().skip(1);
+	let mut args = std::env::args_os();
+	let program = args.next().unwrap_or_default();
+	let mut args = args.map(|a| a.to_string_lossy().into_owned());
+	if fuse::is_fusermount(&program) {
+		std::process::exit(fuse::run(&args.collect::<Vec<_>>()));
+	}
 	let Some(first) = args.next() else {
 		return;
 	};
-	let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+	let rest: Vec<String> = args.collect();
 	if first == INIT_ARG {
 		std::process::exit(init::run(&rest));
 	}

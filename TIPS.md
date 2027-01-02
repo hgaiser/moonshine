@@ -208,7 +208,7 @@ Moonshine needs bubblewrap (`bwrap`), and bubblewrap needs unprivileged user nam
 The sandbox has some effects on applications:
 
 - Programs that need setuid or file capabilities do not work in it, because bubblewrap sets `NO_NEW_PRIVS`. Examples are `sudo`, `pkexec`, snap applications, and the capabilities of `gamescope`. Pre and post commands run outside the sandbox, so they can use `sudo` and `pkexec`.
-- AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
+- Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. If that is slow for a large AppImage, extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
 
 ### Use PlayStation, Switch and Steam controllers

@@ -42,7 +42,7 @@ use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::manager::SessionShutdownReason;
 
 /// Where the init (Moonshine's own binary) is mounted in the sandbox.
-const INIT_PATH: &str = "/run/.moonshine-init";
+pub(super) const INIT_PATH: &str = "/run/.moonshine-init";
 
 /// How much longer than the init's own budget (the stop timeout) Moonshine waits for the sandbox
 /// to stop, before it sends SIGKILL to the init.
@@ -243,8 +243,8 @@ impl SandboxedApplication {
 
 		let mut command = tokio::process::Command::new(&bwrap);
 		command.args(&args).env_clear();
-		// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
-		// AppImage runtime extracts the image instead. The application's environment can override it.
+		// Newer AppImage runtimes only mount with a setuid fusermount, which the sandbox does not have.
+		// With this, they extract the image instead. The application's environment can override it.
 		command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
 		// The sandbox has no udev database, so gilrs (Rust) finds no pad through udev. With this
 		// it watches `/dev/input` with inotify, as SDL does with `/run/host/container-manager`.

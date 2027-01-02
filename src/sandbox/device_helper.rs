@@ -48,6 +48,7 @@ pub(super) fn run(args: &[String]) -> i32 {
 		let _ = send(&socket, "error expected the PID of the sandbox's init");
 		return 1;
 	};
+	let fusermounts = super::fuse::installed();
 	let helper = match DeviceHelper::enter(pid) {
 		Ok(helper) => helper,
 		Err(e) => {
@@ -55,6 +56,9 @@ pub(super) fn run(args: &[String]) -> i32 {
 			return 1;
 		},
 	};
+	if let Err(e) = super::fuse::start(&fusermounts, &helper.host_proc) {
+		eprintln!("moonshine sandbox-devices: FUSE does not work in the sandbox: {e}");
+	}
 	if send(&socket, READY).is_err() {
 		return 1;
 	}
@@ -289,13 +293,13 @@ impl DeviceHelper {
 
 	/// One process for each mount namespace in the sandbox, other than the sandbox's own.
 	fn nested_namespaces(&self) -> Vec<i32> {
-		let own = self.namespace_id(self.init_pid);
+		let own = namespace_id(&self.host_proc, &self.init_pid.to_string());
 		let mut children = self.children();
 		let mut seen = HashSet::new();
 		let mut pids = Vec::new();
 		let mut stack = vec![self.init_pid];
 		while let Some(pid) = stack.pop() {
-			if let Some(id) = self.namespace_id(pid)
+			if let Some(id) = namespace_id(&self.host_proc, &pid.to_string())
 				&& Some(id) != own
 				&& seen.insert(id)
 			{
@@ -304,14 +308,6 @@ impl DeviceHelper {
 			stack.extend(children.remove(&pid).unwrap_or_default());
 		}
 		pids
-	}
-
-	fn namespace_id(&self, pid: i32) -> Option<u64> {
-		let path = cstring(&format!("{pid}/ns/mnt")).ok()?;
-		// SAFETY: valid pointers.
-		let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-		let result = unsafe { libc::fstatat(self.host_proc.as_raw_fd(), path.as_ptr(), &mut stat, 0) };
-		(result == 0).then_some(stat.st_ino)
 	}
 
 	/// The children of each process, by the parent in its `<pid>/stat`. Not `<pid>/task/<tid>/children`:
@@ -387,8 +383,17 @@ fn mount_node(tree: &OwnedFd, target: &CString) -> Result<(), String> {
 	Ok(())
 }
 
+/// The identity of a process's mount namespace. `process` is a PID or `self`.
+pub(super) fn namespace_id(host_proc: &OwnedFd, process: &str) -> Option<u64> {
+	let path = cstring(&format!("{process}/ns/mnt")).ok()?;
+	// SAFETY: valid pointers.
+	let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+	let result = unsafe { libc::fstatat(host_proc.as_raw_fd(), path.as_ptr(), &mut stat, 0) };
+	(result == 0).then_some(stat.st_ino)
+}
+
 /// Join the user namespace that owns a mount namespace, then the mount namespace.
-fn join(mount_ns: &OwnedFd) -> io::Result<()> {
+pub(super) fn join(mount_ns: &OwnedFd) -> io::Result<()> {
 	// SAFETY: a valid fd; the ioctl returns a new fd.
 	let owner = unsafe { libc::ioctl(mount_ns.as_raw_fd(), NS_GET_USERNS) };
 	check(owner)?;
@@ -404,7 +409,7 @@ fn setns(mount_ns: &OwnedFd) -> io::Result<()> {
 	check(unsafe { libc::setns(mount_ns.as_raw_fd(), libc::CLONE_NEWNS) })
 }
 
-fn check(result: libc::c_int) -> io::Result<()> {
+pub(super) fn check(result: libc::c_int) -> io::Result<()> {
 	if result < 0 {
 		Err(io::Error::last_os_error())
 	} else {
@@ -412,7 +417,7 @@ fn check(result: libc::c_int) -> io::Result<()> {
 	}
 }
 
-fn cstring(text: &str) -> Result<CString, String> {
+pub(super) fn cstring(text: &str) -> Result<CString, String> {
 	CString::new(text).map_err(|_| format!("{text:?} contains a NUL byte"))
 }
 
@@ -425,7 +430,7 @@ fn open(path: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
 	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn openat(dir: &OwnedFd, path: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(super) fn openat(dir: &OwnedFd, path: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
 	let path = CString::new(path).map_err(io::Error::other)?;
 	// SAFETY: valid fd and path.
 	let fd = unsafe { libc::openat(dir.as_raw_fd(), path.as_ptr(), flags | libc::O_CLOEXEC) };
@@ -443,7 +448,7 @@ fn parent_of(stat: &str) -> Option<i32> {
 
 /// Read a file relative to an fd. Not UTF-8 is fine: the kernel can cut a process's name in the
 /// middle of a character.
-fn read_at(dir: &OwnedFd, path: &str) -> io::Result<String> {
+pub(super) fn read_at(dir: &OwnedFd, path: &str) -> io::Result<String> {
 	let mut file = std::fs::File::from(openat(dir, path, libc::O_RDONLY)?);
 	let mut bytes = Vec::new();
 	io::Read::read_to_end(&mut file, &mut bytes)?;
