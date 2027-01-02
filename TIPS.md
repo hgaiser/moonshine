@@ -215,7 +215,7 @@ The sandbox has some effects on applications:
 
 #### How to
 
-These controllers become wired pads in the stream. That needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, the games see no controller, and Moonshine writes that in its log. `moonshine healthcheck` tells what is missing. An Xbox controller does not need this.
+These controllers become wired pads in the stream. That needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, such as in an unprivileged container, the controllers still work, but they are no USB devices: a DualSense has no sound card, so no haptics that games play as sound, and some games may not find the controller. Moonshine writes that in its log, and `moonshine healthcheck` tells what is missing. An Xbox controller does not need this.
 
 Most kernels have 8 ports for these pads, which USB forwarding shares.
 

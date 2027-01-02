@@ -34,6 +34,9 @@ const CARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a pad sends its state when nothing changes, if its profile does not say it.
 const REPORT_INTERVAL: Duration = Duration::from_millis(4);
 
+/// The version of HID in the pads' descriptors: 1.11.
+pub(super) const HID_VERSION: u32 = 0x0111;
+
 /// The reports and the descriptors of a wired pad, or `None` for a pad that is never wired.
 fn model(kind: ProfileKind, mac: [u8; 6]) -> Option<(Box<dyn Profile>, Descriptors)> {
 	let hid = |profile: Box<dyn Profile>, strings: &[&str]| {
@@ -57,6 +60,12 @@ fn model(kind: ProfileKind, mac: [u8; 6]) -> Option<(Box<dyn Profile>, Descripto
 		// A real wired one is not a HID device, and the kernel's driver for it has no trigger rumble.
 		ProfileKind::XboxOne => return None,
 	})
+}
+
+/// The reports of a wired pad, for a uhid device that stands in for the USB device. `None` for a pad
+/// that is never wired.
+pub(super) fn profile(kind: ProfileKind, mac: [u8; 6]) -> Option<Box<dyn Profile>> {
+	model(kind, mac).map(|(profile, _)| profile)
 }
 
 /// The pad behind the USB device's HID interface.
@@ -313,6 +322,28 @@ mod tests {
 	use super::*;
 
 	const MAC: [u8; 6] = [0, 0x11, 0x22, 0x33, 2, 0];
+
+	#[test]
+	fn uhid_stands_in_for_each_usb_pad() {
+		for kind in [
+			ProfileKind::DualSense,
+			ProfileKind::DualShock4,
+			ProfileKind::SwitchPro,
+			ProfileKind::SteamController,
+		] {
+			let (profile, descriptors) = model(kind, MAC).unwrap();
+			let identity = profile.identity();
+			// The drivers, SDL and Steam read the reports of a wired pad because of the bus.
+			assert_eq!(identity.bus, uhid::BUS_USB);
+			assert_eq!(identity.descriptor, descriptors.hid_report);
+			// The HID descriptor: its size, its type, then the version.
+			let version = HID_VERSION.to_le_bytes();
+			let hid = [9, 0x21, version[0], version[1]];
+			assert!(descriptors.configuration.windows(4).any(|bytes| bytes == hid));
+			assert!(super::profile(kind, MAC).is_some());
+		}
+		assert!(super::profile(ProfileKind::XboxOne, MAC).is_none());
+	}
 
 	pub(super) fn descriptors(kind: ProfileKind) -> Descriptors {
 		model(kind, MAC).unwrap().1

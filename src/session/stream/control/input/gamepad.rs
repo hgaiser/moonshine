@@ -86,7 +86,7 @@ pub struct GamepadConfig {
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
 	///
 	/// All but the Xbox pad are wired pads. They need the kernel module `vhci-hcd`, and write access to
-	/// its files.
+	/// its files. Without them, they are wired pads with no USB device, so with no sound card.
 	pub motion_profile: MotionProfile,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
@@ -648,28 +648,35 @@ impl Gamepad {
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
 			}
 		};
-		let pad = if kind.is_wired() {
-			let vhci = Vhci::new(vhci::CONTROLLER);
-			if !vhci.available() {
-				tracing::warn!(
-					profile = ?kind,
-					"The virtual gamepad needs the kernel module vhci-hcd, and write access to its files: run `moonshine healthcheck`."
-				);
-				return Err(());
-			}
-			let tag = device_tag.to_string();
+		let vhci = Vhci::new(vhci::CONTROLLER);
+		let usb = if !kind.is_wired() {
+			None
+		} else if !vhci.available() {
+			tracing::warn!(
+				profile = ?kind,
+				"The virtual gamepad has no USB device, so some games may miss it or its haptics. That needs the kernel module vhci-hcd, and write access to its files: run `moonshine healthcheck`."
+			);
+			None
+		} else {
+			let (tag, on_feedback) = (device_tag.to_string(), on_feedback.clone());
 			tokio::task::spawn_blocking(move || UsbPad::new(vhci, kind, &tag, mac, on_feedback))
 				.await
 				.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-				.map(Pad::Usb)
-		} else {
-			// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
-			// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
-			let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
-			let phys = format!("{device_tag}{number}");
-			VirtualPad::new(&name, &phys, mac, on_feedback).map(Pad::Uhid)
-		}
-		.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a gamepad: {e}"))?;
+				.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a USB gamepad, using uhid: {e}"))
+				.ok()
+		};
+		let pad = match usb {
+			Some(pad) => Pad::Usb(pad),
+			None => {
+				// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
+				// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
+				let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
+				let phys = format!("{device_tag}{number}");
+				VirtualPad::new(kind, &name, &phys, mac, on_feedback)
+					.map(Pad::Uhid)
+					.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a gamepad: {e}"))?
+			},
+		};
 		// Also for a client that does not play the haptics: they become its rumble.
 		let card = sound.as_ref().and_then(|(sound, socket)| {
 			PadCard::new(socket, number, pad.sound_card(), sound.clone())

@@ -1213,7 +1213,7 @@ fn check_vhci(report: &mut HealthReport) {
 		report.add_passed("vhci-hcd", "Writable".into(), start.elapsed().as_millis() as u64);
 		return;
 	}
-	const EFFECT: &str = "PlayStation, Switch and Steam controllers do not work in streams without it.";
+	const EFFECT: &str = "Without it, PlayStation, Switch and Steam controllers are no USB devices in streams: some games may miss them or their haptics.";
 	let msg = if kernel_module_loaded("vhci_hcd") {
 		format!(
 			"  Cannot write to {}/attach and detach\n  \
