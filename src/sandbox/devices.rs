@@ -34,6 +34,12 @@ const PADS_TIMEOUT: Duration = Duration::from_secs(2);
 /// A pad's nodes are complete when no other node came for this long.
 const PADS_SETTLE: Duration = Duration::from_millis(50);
 
+/// How long after a mount the nodes are scanned again, and how often. A container manager mounts a
+/// node first, and then allows the container to open it (Incus: about 1 ms later, in the device
+/// cgroup). Nothing reports the second step.
+const MOUNT_SETTLE: Duration = Duration::from_millis(1000);
+const MOUNT_RESCAN: Duration = Duration::from_millis(25);
+
 /// The start of the application, held until the client's pads are in the sandbox: some games only
 /// look for pads when they start. Dropping it means that the application does not start.
 pub(super) struct HeldStart {
@@ -147,7 +153,14 @@ struct Task {
 
 impl Task {
 	fn run(mut self, mut watch: Watch, stop: &OwnedFd, mut held: Option<HeldStart>) {
+		// In a container (LXC, Incus), a new node is a mount on an empty file. inotify reports only
+		// the file, before the mount makes it a device. The kernel reports each change of the mounts
+		// as an exceptional condition on this file. Open it before the first scan, to miss none.
+		let mounts = std::fs::File::open("/proc/self/mountinfo")
+			.inspect_err(|e| tracing::warn!("Failed to watch the mounts: {e}"))
+			.ok();
 		self.apply(watch.scan());
+		let mut rescan_until: Option<Instant> = None;
 		loop {
 			use rustix::event::{PollFd, PollFlags, poll};
 
@@ -157,10 +170,21 @@ impl Task {
 				let left = held.deadline.saturating_duration_since(Instant::now());
 				if ready { left.min(PADS_SETTLE) } else { left }
 			});
+			// Without a rescan, a timeout means that the application starts.
+			let rescan = rescan_until.is_some() && !ready && wait.is_none_or(|wait| wait > MOUNT_RESCAN);
+			let wait = if rescan { Some(MOUNT_RESCAN) } else { wait };
 			let wait = wait.and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
 
-			let mut fds = [PollFd::new(&watch.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+			let mut fds = vec![PollFd::new(&watch.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+			if let Some(mounts) = &mounts {
+				fds.push(PollFd::new(mounts, PollFlags::PRI));
+			}
 			match poll(&mut fds, wait.as_ref()) {
+				Ok(0) if rescan => {
+					self.apply(watch.scan());
+					rescan_until = rescan_until.filter(|until| Instant::now() < *until);
+					continue;
+				},
 				Ok(0) => {
 					if !ready {
 						tracing::info!(
@@ -182,7 +206,12 @@ impl Task {
 			if !fds[1].revents().is_empty() {
 				return;
 			}
+			let mounted = fds.get(2).is_some_and(|fd| !fd.revents().is_empty());
 			self.apply(watch.read());
+			if mounted {
+				self.apply(watch.scan());
+				rescan_until = Some(Instant::now() + MOUNT_SETTLE);
+			}
 		}
 	}
 
