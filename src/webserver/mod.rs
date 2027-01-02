@@ -1,7 +1,7 @@
 use std::{
 	collections::HashMap,
 	convert::Infallible,
-	net::{IpAddr, SocketAddr, ToSocketAddrs},
+	net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
 	str::FromStr,
 	sync::{
@@ -875,7 +875,12 @@ impl Webserver {
 			_ => "0",
 		};
 
-		let local_ip = local_address.map(|addr| addr.ip().to_string()).unwrap_or_default();
+		let local_ip = local_address
+			.map(|addr| {
+				let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+				serverinfo_local_ip(addr.ip(), &interfaces).to_string()
+			})
+			.unwrap_or_default();
 
 		// TODO: Check the use of some of these values, we leave most of them blank and Moonlight doesn't care.
 		let mut response = "<root status_code=\"200\">".to_string();
@@ -1831,6 +1836,19 @@ fn get_mac_address(address: IpAddr) -> Result<Option<String>, ()> {
 	Ok(None)
 }
 
+/// Report the accepted IP only for private IPv4 on a non-point-to-point interface;
+/// return `127.0.0.1` otherwise so Moonlight preserves the host's saved LAN IP.
+fn serverinfo_local_ip(accepted: IpAddr, interfaces: &[if_addrs::Interface]) -> Ipv4Addr {
+	match accepted {
+		IpAddr::V4(v4)
+			if v4.is_private() && interfaces.iter().any(|iface| iface.ip() == accepted && !iface.is_p2p()) =>
+		{
+			v4
+		},
+		_ => Ipv4Addr::LOCALHOST,
+	}
+}
+
 fn escape_xml(input: impl AsRef<str>) -> String {
 	input
 		.as_ref()
@@ -1839,4 +1857,52 @@ fn escape_xml(input: impl AsRef<str>) -> String {
 		.replace(">", "&gt;")
 		.replace("\"", "&quot;")
 		.replace("'", "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+	use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+	use if_addrs::{IfAddr, IfOperStatus, Ifv4Addr, Interface};
+
+	use super::serverinfo_local_ip;
+
+	fn v4_iface(ip: Ipv4Addr, is_p2p: bool) -> Interface {
+		Interface {
+			name: String::new(),
+			addr: IfAddr::V4(Ifv4Addr {
+				ip,
+				netmask: Ipv4Addr::new(255, 255, 255, 0),
+				prefixlen: 24,
+				broadcast: None,
+			}),
+			index: None,
+			oper_status: IfOperStatus::Up,
+			is_p2p,
+		}
+	}
+
+	#[test]
+	fn serverinfo_local_ip_keeps_only_private_non_p2p_ipv4() {
+		let lan = Ipv4Addr::new(192, 168, 1, 10);
+		let wg = Ipv4Addr::new(10, 200, 0, 1);
+		let cgnat = Ipv4Addr::new(100, 64, 0, 1);
+		let public = Ipv4Addr::new(203, 0, 113, 5);
+		let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+		let interfaces = [
+			v4_iface(lan, false),
+			v4_iface(wg, true),
+			v4_iface(cgnat, false),
+			v4_iface(public, false),
+		];
+
+		assert_eq!(serverinfo_local_ip(IpAddr::V4(lan), &interfaces), lan);
+		assert_eq!(serverinfo_local_ip(IpAddr::V4(wg), &interfaces), Ipv4Addr::LOCALHOST);
+		assert_eq!(serverinfo_local_ip(IpAddr::V4(cgnat), &interfaces), Ipv4Addr::LOCALHOST);
+		assert_eq!(
+			serverinfo_local_ip(IpAddr::V4(public), &interfaces),
+			Ipv4Addr::LOCALHOST
+		);
+		assert_eq!(serverinfo_local_ip(v6, &interfaces), Ipv4Addr::LOCALHOST);
+	}
 }
