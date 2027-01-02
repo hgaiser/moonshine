@@ -32,11 +32,12 @@ pub(crate) const FLAG_SKIPPED: u8 = 1;
 /// or a new numbering.
 pub(crate) const MAX_GAP_REPORTS: usize = 4;
 
-/// When each video datagram id was sent, in µs since the stream started (low 32 bits), and its
-/// size.
+/// When each video datagram id was sent, in µs since the stream started (low 32 bits), the burst
+/// it belongs to, and its size.
 pub(crate) struct SendLog {
 	start: Instant,
 	times: Box<[AtomicU32]>,
+	bursts: Box<[AtomicU32]>,
 	sizes: Box<[AtomicU16]>,
 }
 
@@ -50,6 +51,7 @@ impl SendLog {
 		Self {
 			start,
 			times: (0..=u16::MAX).map(|_| AtomicU32::new(0)).collect(),
+			bursts: (0..=u16::MAX).map(|_| AtomicU32::new(0)).collect(),
 			sizes: (0..=u16::MAX).map(|_| AtomicU16::new(0)).collect(),
 		}
 	}
@@ -63,9 +65,12 @@ impl SendLog {
 		}
 	}
 
-	/// Note that the datagram `id` of `size` bytes was sent now.
-	pub fn record(&self, id: u16, size: usize, now: Instant) {
+	/// Note that the datagram `id` of `size` bytes was sent now. The datagrams that the encoder
+	/// gave together are a burst, also when they leave one after the other; `burst` is when the
+	/// sender took it.
+	pub fn record(&self, id: u16, size: usize, now: Instant, burst: Instant) {
 		self.times[usize::from(id)].store(self.micros(now), Ordering::Relaxed);
+		self.bursts[usize::from(id)].store(self.micros(burst), Ordering::Relaxed);
 		self.sizes[usize::from(id)].store(size.min(usize::from(u16::MAX)) as u16, Ordering::Relaxed);
 	}
 
@@ -77,6 +82,11 @@ impl SendLog {
 	/// When the datagram `id` was last sent.
 	pub fn sent_at(&self, id: u16) -> u32 {
 		self.times[usize::from(id)].load(Ordering::Relaxed)
+	}
+
+	/// The burst of the datagram `id` that was last sent: when the sender took it.
+	pub fn burst(&self, id: u16) -> u32 {
+		self.bursts[usize::from(id)].load(Ordering::Relaxed)
 	}
 
 	/// The size of the datagram `id` that was last sent, in bytes.

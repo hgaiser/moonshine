@@ -1,11 +1,11 @@
 //! What the client's arrival reports say about the path: whether a queue grows, how fast video
 //! arrives and is sent, and what kind of loss there is.
 //!
-//! The delay test follows Google Congestion Control (draft-ietf-rmcat-gcc): the datagrams that
-//! share a send time (one frame, sent as one burst) are a group. For each two groups, the
-//! difference between the time between their arrivals and the time between their sends is the
-//! delay variation. A least-squares line through the smoothed sum of the variations gives the
-//! trend, and an adaptive threshold says when the trend shows a queue that grows ("overuse").
+//! The delay test follows Google Congestion Control (draft-ietf-rmcat-gcc): the datagrams of one
+//! burst (one frame) are a group, also when they are paced. For each two groups, the difference
+//! between the time between their last arrivals and the time between the sends of these datagrams
+//! is the delay variation. A least-squares line through the smoothed sum of the variations gives
+//! the trend, and an adaptive threshold says when the trend shows a queue that grows ("overuse").
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -96,9 +96,12 @@ impl Clock {
 	}
 }
 
-/// The datagrams of one send time.
+/// The datagrams of one burst. Paced datagrams are not compared with each other: they leave so
+/// close together that jitter would look like a queue that grows.
 #[derive(Clone, Copy, Debug)]
 struct Group {
+	burst: u32,
+	/// When the datagram that arrived last was sent.
 	send_us: i64,
 	/// When its last datagram arrived; `None` when none arrived.
 	arrival_us: Option<i64>,
@@ -345,6 +348,7 @@ impl Estimator {
 		for (id, arrival) in report.entries() {
 			let sent_at = log.sent_at(id);
 			let bytes: u32 = (0..report.stride).map(|i| log.size(id.wrapping_add(i))).sum();
+			let burst = log.burst(id);
 			let send_us = self.send_clock.at(sent_at);
 			self.sent.push_back((send_us, bytes));
 			first_send = Some(first_send.map_or(send_us, |first| first.min(send_us)));
@@ -354,7 +358,7 @@ impl Estimator {
 					lost += 1;
 					run_start.get_or_insert(sent_at);
 					run_lost += 1;
-					self.group(send_us, None, true, bytes);
+					self.group(burst, send_us, None, true, bytes);
 				},
 				Arrival::At(at) => {
 					close_run(&mut run_start, &mut run_lost, sent_at, &mut outage);
@@ -362,11 +366,11 @@ impl Estimator {
 					self.received.push_back((arrival_us, bytes));
 					first_arrival = Some(first_arrival.map_or(arrival_us, |first| first.min(arrival_us)));
 					last_arrival = Some(last_arrival.map_or(arrival_us, |last| last.max(arrival_us)));
-					self.group(send_us, Some(arrival_us), true, bytes);
+					self.group(burst, send_us, Some(arrival_us), true, bytes);
 				},
 				Arrival::Late => {
 					close_run(&mut run_start, &mut run_lost, sent_at, &mut outage);
-					self.group(send_us, None, false, bytes);
+					self.group(burst, send_us, None, false, bytes);
 				},
 			}
 		}
@@ -414,15 +418,16 @@ impl Estimator {
 		}
 	}
 
-	/// A datagram of `bytes` of the group sent at `send_us` arrived at `arrival_us` (`None`: it
-	/// did not, or `valid` is false: it arrived at an unknown time).
-	fn group(&mut self, send_us: i64, arrival_us: Option<i64>, valid: bool, bytes: u32) {
-		if self.open.is_some_and(|open| open.send_us != send_us)
+	/// A datagram of `bytes` of the group `burst`, sent at `send_us`, arrived at `arrival_us`
+	/// (`None`: it did not, or `valid` is false: it arrived at an unknown time).
+	fn group(&mut self, burst: u32, send_us: i64, arrival_us: Option<i64>, valid: bool, bytes: u32) {
+		if self.open.is_some_and(|open| open.burst != burst)
 			&& let Some(finished) = self.open.take()
 		{
 			self.finish(finished);
 		}
 		let open = self.open.get_or_insert(Group {
+			burst,
 			send_us,
 			arrival_us: None,
 			valid: true,
@@ -430,8 +435,11 @@ impl Estimator {
 		});
 		open.bytes += u64::from(bytes);
 		open.valid &= valid;
-		if let Some(arrival) = arrival_us {
-			open.arrival_us = Some(open.arrival_us.map_or(arrival, |last| last.max(arrival)));
+		if let Some(arrival) = arrival_us
+			&& open.arrival_us.is_none_or(|last| arrival >= last)
+		{
+			open.arrival_us = Some(arrival);
+			open.send_us = send_us;
 		}
 	}
 

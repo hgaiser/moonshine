@@ -1249,10 +1249,10 @@ fn spawn_handle_video_packets(
 								let now = std::time::Instant::now();
 								let shard_size = shards.shard_size();
 								let record = |bytes: &[u8]| {
-									let now = std::time::Instant::now();
+									let sent = std::time::Instant::now();
 									for shard in bytes.chunks(shard_size) {
 										if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
-											send_log.record(id, shard.len(), now);
+											send_log.record(id, shard.len(), sent, now);
 										}
 									}
 								};
