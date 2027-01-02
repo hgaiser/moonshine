@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Let a client resume its session with another video packet size, such as after a change between Wi-Fi and a VPN or mobile network. A change from or to jumbo packets is still refused.
 - Show the title bar, with its menu and search, of GTK 3 applications such as Lutris.
+- Fix the bitrate of Nightjar streams that fell to the lowest one and stayed there after a few lost frames, on a network with jitter such as a VPN or Wi-Fi.
 
 ## [v0.24.0] - 26-12-2026
 

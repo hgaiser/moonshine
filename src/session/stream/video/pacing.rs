@@ -85,7 +85,7 @@ impl Pacer {
 	}
 
 	/// When `count` packets of `size` bytes may leave, asked at `now`.
-	fn reserve(&mut self, count: usize, size: usize, now: Instant) -> Instant {
+	pub fn reserve(&mut self, count: usize, size: usize, now: Instant) -> Instant {
 		let at = self.free_at.max(now);
 		let bits = (count * (size + HEADERS) * 8) as f64;
 		self.free_at = at + Duration::from_secs_f64(bits / self.bits_per_second as f64);

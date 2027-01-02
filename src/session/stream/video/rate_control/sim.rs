@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::congestion::{FLAG_SKIPPED, MAX_ENTRIES, MAX_OFFSET, NOT_RECEIVED, TICK_US};
+use crate::session::stream::video::loss_pace::LossPace;
+use crate::session::stream::video::pacing::Pacer;
+use crate::session::stream::video::pipeline::MAX_FRAMES_IN_FLIGHT;
 
 const FPS: f64 = 60.0;
 const DATAGRAM: usize = 1440;
@@ -19,6 +22,8 @@ const PAYLOAD: usize = 1392;
 const NIC_BPS: f64 = 1e9;
 const REPORT_INTERVAL: f64 = 0.050;
 const FEEDBACK_DELAY: f64 = 0.001;
+/// How long other traffic on the way keeps its effect, in seconds.
+const HELD: f64 = 0.005;
 
 /// What the screen shows.
 #[derive(Clone, Copy)]
@@ -28,6 +33,8 @@ pub(super) enum Content {
 	Motion { key_size: f64, key_every: f64 },
 	/// A quiet screen: frames of this many bit/s, whatever the encoder allows.
 	Quiet(f64),
+	/// Motion that the encoder cannot bring below this many bit/s, as in a game in 4K.
+	Heavy(f64),
 }
 
 pub(super) struct Path {
@@ -43,6 +50,11 @@ pub(super) struct Path {
 	pub capacity_changes: Vec<(f64, f64)>,
 	/// Times without frames (start, length).
 	pub pauses: Vec<(f64, f64)>,
+	/// Other traffic on the way holds the packets back for up to this long, in seconds.
+	pub jitter: f64,
+	/// From this time on, the client loses a frame now and then, so that the host slows the
+	/// packets down (see `loss_pace`).
+	pub lost_frames_from: Option<f64>,
 }
 
 impl Path {
@@ -56,6 +68,8 @@ impl Path {
 			blackouts: Vec::new(),
 			capacity_changes: Vec::new(),
 			pauses: Vec::new(),
+			jitter: 0.0,
+			lost_frames_from: None,
 		}
 	}
 
@@ -88,6 +102,8 @@ pub(super) struct Sample {
 	pub audio_repeats: bool,
 	/// The queue delay of the frame's last datagram, in seconds.
 	pub queue: f64,
+	/// The frame was not encoded, as too many others waited for the sender.
+	pub dropped: bool,
 }
 
 /// The client's report builder.
@@ -208,6 +224,23 @@ pub(super) fn run(
 	let mut last_key = f64::MIN;
 	let mut samples = Vec::new();
 
+	// The packets that the host holds back after lost frames.
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_io()
+		.build()
+		.expect("a runtime for the pacer's timer");
+	let _runtime = runtime.enter();
+	let mut pacer = Pacer::new(None, true);
+	let mut loss_pace = LossPace::default();
+	let mut lost_frame = 0;
+	let mut next_lost_frame = path.lost_frames_from;
+	// When each frame that waits for the sender leaves.
+	let mut waiting: VecDeque<f64> = VecDeque::new();
+	let mut sender_free = 0.0f64;
+	// The delay that other traffic adds, and until when.
+	let (mut held, mut held_until) = (0.0, 0.0);
+	let mut last_arrival = 0.0f64;
+
 	let frames = (seconds * FPS) as usize;
 	for frame in 0..frames {
 		let t = frame as f64 / FPS;
@@ -240,9 +273,34 @@ pub(super) fn run(
 			(fec_data, fec_parity, fec_missing) = (0, 0, 0);
 		}
 		steer(t, &mut controller, at(t));
+		if next_lost_frame.is_some_and(|next| t >= next) {
+			// Three to start the pace; then fewer, but often enough to keep it.
+			for _ in 0..if lost_frame == 0 { 3 } else { 1 } {
+				lost_frame += 1;
+				loss_pace
+					.report(&lost_frame_report(lost_frame), at(t))
+					.expect("a valid report");
+			}
+			next_lost_frame = Some(t + 20.0);
+		}
+		let pace = loss_pace.pace(controller.stream_kbps(), at(t));
 
 		let plan = controller.plan();
 		if Path::within(&path.pauses, t) {
+			continue;
+		}
+		while waiting.front().is_some_and(|leaves| *leaves <= t) {
+			waiting.pop_front();
+		}
+		if waiting.len() >= MAX_FRAMES_IN_FLIGHT {
+			samples.push(Sample {
+				t,
+				encoder_bps: plan.encoder_bps,
+				fec_percent: plan.fec_percent,
+				audio_repeats: plan.audio_repeats,
+				queue: 0.0,
+				dropped: true,
+			});
 			continue;
 		}
 		let average_bits = f64::from(plan.encoder_bps) / FPS;
@@ -257,16 +315,30 @@ pub(super) fn run(
 				}
 			},
 			Content::Quiet(bps) => (bps / FPS).min(average_bits),
+			Content::Heavy(least) => (average_bits * (0.8 + 0.4 * random())).max(least / FPS),
 		};
 		let data = ((bits / 8.0) as usize).div_ceil(PAYLOAD).max(1);
 		let parity = (data * usize::from(plan.fec_percent)).div_ceil(100);
 		let capacity = path.capacity(t);
 		let mut queue = 0.0;
+		let group = pacer.group(DATAGRAM, pace, 0);
+		let first_leaves = t.max(sender_free);
+		waiting.push_back(first_leaves);
+		let mut leaves = first_leaves;
 		for index in 0..data + parity {
 			let id = next_id;
 			next_id = next_id.wrapping_add(1);
-			log.record(id, DATAGRAM, at(t));
-			let at_bottleneck = t + (index + 1) as f64 * DATAGRAM as f64 * 8.0 / NIC_BPS;
+			let mut in_burst = index;
+			if let Some(group) = group {
+				in_burst = index % group;
+				if in_burst == 0 {
+					let size = group.min(data + parity - index);
+					leaves = (pacer.reserve(size, DATAGRAM, at(leaves)) - start).as_secs_f64();
+				}
+				sender_free = leaves;
+			}
+			log.record(id, DATAGRAM, at(leaves), at(first_leaves));
+			let at_bottleneck = leaves + (in_burst + 1) as f64 * DATAGRAM as f64 * 8.0 / NIC_BPS;
 			let departure = at_bottleneck.max(bottleneck_free) + DATAGRAM as f64 * 8.0 / capacity;
 			let delay = departure - at_bottleneck;
 			let lost =
@@ -283,7 +355,13 @@ pub(super) fn run(
 			if lost {
 				fec_missing += 1;
 			} else {
-				arrivals.push_back((departure + path.propagation, id));
+				if departure >= held_until {
+					held = path.jitter * if path.jitter > 0.0 { random() } else { 0.0 };
+					held_until = departure + HELD;
+				}
+				// Packets do not overtake each other.
+				last_arrival = last_arrival.max(departure + path.propagation + held);
+				arrivals.push_back((last_arrival, id));
 			}
 		}
 		samples.push(Sample {
@@ -292,9 +370,20 @@ pub(super) fn run(
 			fec_percent: plan.fec_percent,
 			audio_repeats: plan.audio_repeats,
 			queue,
+			dropped: false,
 		});
 	}
 	samples
+}
+
+/// A client's report of a frame that it lost (0x5502).
+fn lost_frame_report(frame: u32) -> Vec<u8> {
+	let mut body = frame.to_be_bytes().to_vec();
+	for value in [900u16, 850, 30, 100, 20, 60, 10] {
+		body.extend_from_slice(&value.to_be_bytes());
+	}
+	body.extend_from_slice(&[20, 0, 1]);
+	body
 }
 
 /// A Moonlight-style launch: the client's bitrate holds the video, its FEC and the audio.
@@ -661,4 +750,49 @@ fn a_decrease_always_lowers_the_estimate() {
 	// A quiet stream with little loss keeps most of its estimate, but still lowers it.
 	let (target, _) = decrease_target(&observation(None, Some(1e6)), estimate, 0.95 * estimate);
 	assert_eq!(target, 0.95 * estimate);
+}
+
+/// A path to another site: 100 Mb/s, 14 ms, with other traffic on it.
+fn another_site(jitter: f64, lost_frames_from: Option<f64>) -> Path {
+	Path {
+		propagation: 0.014,
+		jitter,
+		lost_frames_from,
+		..Path::bottleneck(100e6)
+	}
+}
+
+#[test]
+fn slower_packets_on_a_path_with_jitter_lower_nothing() {
+	// The packets of a frame that leave one by one are no frames of their own: compared with each
+	// other, jitter would look like a queue.
+	for jitter in [0.002, 0.004, 0.008] {
+		let samples = run(config(12_000), &another_site(jitter, Some(5.0)), motion, 60.0, no_steer);
+		let low = min_kbps(&samples, 0.0, 60.0);
+		assert_eq!(low, ceiling(12_000), "with {:.0} ms of jitter", jitter * 1000.0);
+	}
+}
+
+#[test]
+fn slower_packets_still_show_a_full_path() {
+	let mut path = another_site(0.004, Some(5.0));
+	path.capacity_changes = vec![(20.0, 5e6), (40.0, 100e6)];
+	let samples = run(config(12_000), &path, motion, 70.0, no_steer);
+	let high = max_kbps(&samples, 22.0, 40.0);
+	assert!(high <= 5_000, "still at {high} kb/s");
+	let low = min_kbps(&samples, 22.0, 40.0);
+	assert!(low >= 2_000, "down to {low} kb/s on a 5 Mb/s path");
+	assert!(min_kbps(&samples, 60.0, 70.0) >= ceiling(12_000) * 95 / 100);
+}
+
+#[test]
+fn a_game_that_the_floor_is_too_low_for_gets_its_bitrate_back() {
+	// For ten seconds the path takes less than the encoder can go down to, so the packets wait on
+	// the host too.
+	let mut path = another_site(0.004, Some(5.0));
+	path.capacity_changes = vec![(20.0, 2e6), (30.0, 100e6)];
+	let samples = run(config(12_000), &path, |_| Content::Heavy(3e6), 90.0, no_steer);
+	assert!(between(&samples, 20.0, 31.0).any(|s| s.dropped));
+	assert!(min_kbps(&samples, 75.0, 90.0) >= ceiling(12_000) * 95 / 100);
+	assert!(between(&samples, 75.0, 90.0).all(|s| !s.dropped));
 }
