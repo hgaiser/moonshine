@@ -7,8 +7,9 @@
 //! 1. bwrap mounts the host's `/dev` at [`HOSTDEV`] in the sandbox, and the init waits for its go.
 //! 2. The device helper joins the user namespace that owns the sandbox's mount namespace (bwrap nests two
 //!    user namespaces; the outer one owns the mounts), then the mount namespace itself.
-//! 3. It makes K: a private copy of the sandbox's mount namespace that keeps [`HOSTDEV`]. Then it
-//!    unmounts [`HOSTDEV`] in the sandbox, and Moonshine lets the application start.
+//! 3. It makes K: a copy of the sandbox's mount namespace that keeps [`HOSTDEV`]. Then it unmounts
+//!    [`HOSTDEV`] in the sandbox, and Moonshine lets the application start. K still receives the
+//!    host's new mounts: in a container (LXC, Incus), each node that comes later is one.
 //! 4. `add <node>`: clone the node in K (`open_tree`), go back to the sandbox, create an empty
 //!    placeholder file, and attach the clone on it (`move_mount`). Repeat in each nested mount
 //!    namespace, such as pressure-vessel's: those copied the sandbox's mounts when they started, and
@@ -141,7 +142,7 @@ struct DeviceHelper {
 	host_proc: OwnedFd,
 	/// The sandbox's mount namespace.
 	sandbox_ns: OwnedFd,
-	/// K: a private copy of the sandbox's mount namespace that still has [`HOSTDEV`].
+	/// K: a copy of the sandbox's mount namespace that still has [`HOSTDEV`].
 	shadow_ns: OwnedFd,
 }
 
@@ -152,7 +153,10 @@ impl DeviceHelper {
 			.map_err(|e| format!("open the sandbox's mount namespace: {e}"))?;
 		join(&sandbox_ns).map_err(|e| format!("enter the sandbox: {e}"))?;
 
-		// K: a private copy, so that unmounting HOSTDEV in the sandbox does not remove it here.
+		// K: a copy, so that unmounting HOSTDEV in the sandbox does not remove it here. A slave, not
+		// private: bwrap's mounts are slaves of the host's, so a container manager's mount on a new
+		// node in the host's /dev also comes into K. Nothing goes from the sandbox to K: a slave
+		// does not send mounts.
 		// SAFETY: plain syscalls.
 		check(unsafe { libc::unshare(libc::CLONE_NEWNS) }).map_err(|e| format!("unshare: {e}"))?;
 		check(unsafe {
@@ -160,11 +164,11 @@ impl DeviceHelper {
 				std::ptr::null(),
 				c"/".as_ptr(),
 				std::ptr::null(),
-				libc::MS_REC | libc::MS_PRIVATE,
+				libc::MS_REC | libc::MS_SLAVE,
 				std::ptr::null(),
 			)
 		})
-		.map_err(|e| format!("make the copy private: {e}"))?;
+		.map_err(|e| format!("make the copy a slave: {e}"))?;
 		let shadow_ns = openat(&host_proc, "self/ns/mnt", libc::O_RDONLY).map_err(|e| format!("open the copy: {e}"))?;
 
 		// Hide the host's /dev from the application. Keep the empty folder: deleting a mount point
