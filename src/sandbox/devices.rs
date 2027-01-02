@@ -11,8 +11,9 @@
 //!
 //! A pad belongs to the session when its `phys` starts with the session's tag (see
 //! [`super::device_tag`]). The session's Xbox pads are uhid devices: their HID device carries
-//! the `phys`. The others are USB devices, which [`crate::usb`] knows by their place in sysfs. The
-//! devices that the application creates get theirs from the uinput proxy.
+//! the `phys`. The others are USB devices, which [`crate::usb`] knows by their place in sysfs, or
+//! uhid devices where USB devices are not possible. The devices that the application creates get
+//! theirs from the uinput proxy.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;

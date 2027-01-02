@@ -7,6 +7,10 @@
 //! as the kernel's driver for the wired one has no trigger rumble: a [`VirtualPad`] owns one uhid
 //! device and one thread, which answers the driver's requests and turns output reports into
 //! [`Feedback`].
+//!
+//! Where the USB driver cannot be used, such as in an unprivileged container, the wired pads are on
+//! uhid too. They keep their wired reports: the HID drivers, SDL and Steam go by the bus that the
+//! HID device names. Only what belongs to the USB device is missing, such as a sound card.
 
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
@@ -92,7 +96,7 @@ impl ProfileKind {
 		!matches!(self, Self::SteamController)
 	}
 
-	/// Whether the pad is a wired one ([`usb::UsbPad`]), and not a Bluetooth one ([`VirtualPad`]).
+	/// Whether the pad is a wired one, which should be a USB device ([`usb::UsbPad`]).
 	pub fn is_wired(self) -> bool {
 		!matches!(self, Self::XboxOne)
 	}
@@ -319,10 +323,12 @@ impl Shared {
 	}
 }
 
-/// A virtual Bluetooth pad: the Xbox pad. Dropping it removes the device.
+/// A virtual pad on uhid: the Xbox pad, or a wired pad without its USB device. Dropping it removes
+/// the device.
 pub(crate) struct VirtualPad {
 	shared: Arc<Shared>,
 	phys: String,
+	input_nodes: bool,
 	/// Dropping this wakes and stops the thread.
 	stop: Option<OwnedFd>,
 	thread: Option<std::thread::JoinHandle<()>>,
@@ -332,15 +338,23 @@ impl VirtualPad {
 	/// Create the pad. `mac` is the pad's address, in the order it is written (`00:11:..`). It
 	/// becomes the device's `uniq`. `on_feedback` runs on the pad's thread.
 	pub fn new(
+		kind: ProfileKind,
 		name: &str,
 		phys: &str,
 		mac: [u8; 6],
 		on_feedback: impl Fn(Feedback) + Send + 'static,
 	) -> std::io::Result<Self> {
-		let profile = Box::new(xbox_one::XboxOne::new());
+		let profile = usb::profile(kind, mac).unwrap_or_else(|| Box::new(xbox_one::XboxOne::new()));
 		let fd = uhid::open()?;
 		let identity = profile.identity();
 		let uniq = mac.map(|b| format!("{b:02x}")).join(":");
+		// For a USB device, the kernel takes the version of HID, not of the device. SDL picks the
+		// pad's button map by it.
+		let version = if identity.bus == uhid::BUS_USB {
+			usb::HID_VERSION
+		} else {
+			identity.version
+		};
 		uhid::write(
 			&fd,
 			&uhid::create2(&uhid::DeviceInfo {
@@ -350,7 +364,7 @@ impl VirtualPad {
 				bus: identity.bus,
 				vendor: identity.vendor,
 				product: identity.product,
-				version: identity.version,
+				version,
 				descriptor: identity.descriptor,
 			}),
 		)?;
@@ -369,6 +383,7 @@ impl VirtualPad {
 		Ok(Self {
 			shared,
 			phys: phys.to_string(),
+			input_nodes: kind.has_input_nodes(),
 			stop: Some(stop_tx),
 			thread: Some(thread),
 		})
@@ -393,7 +408,7 @@ impl VirtualPad {
 	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
 	/// event and joystick nodes. It blocks for up to a few seconds.
 	pub fn nodes(&self) -> Vec<String> {
-		wait_for_nodes(|| uhid::nodes(&self.phys), true)
+		wait_for_nodes(|| uhid::nodes(&self.phys), self.input_nodes)
 	}
 }
 
@@ -423,13 +438,22 @@ impl Drop for VirtualPad {
 	}
 }
 
-/// The pad's thread: answer the kernel.
+/// The pad's thread: answer the kernel, and send a wired pad's state at its interval.
 fn run(shared: &Shared, stop: &OwnedFd, on_feedback: &dyn Fn(Feedback)) {
-	use rustix::event::{PollFd, PollFlags, poll};
+	use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+	let (period, battery_period) = {
+		let inner = shared.lock();
+		(inner.profile.period(), inner.profile.battery_period())
+	};
+	let mut next_report = Instant::now();
+	let mut next_battery = Instant::now();
 	loop {
+		let timeout = period
+			.map(|_| next_report.saturating_duration_since(Instant::now()))
+			.and_then(|left| Timespec::try_from(left).ok());
 		let mut fds = [PollFd::new(&shared.fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
-		match poll(&mut fds, None) {
+		match poll(&mut fds, timeout.as_ref()) {
 			Ok(_) | Err(rustix::io::Errno::INTR) => {},
 			Err(e) => {
 				tracing::warn!("Failed to wait for uhid events: {e}");
@@ -454,6 +478,20 @@ fn run(shared: &Shared, stop: &OwnedFd, on_feedback: &dyn Fn(Feedback)) {
 					},
 				}
 			}
+		}
+		if let Some(period) = period
+			&& Instant::now() >= next_report
+		{
+			let inner = &mut *shared.lock();
+			shared.send_state(inner);
+			if let Some(battery_period) = battery_period
+				&& Instant::now() >= next_battery
+				&& let Some(report) = inner.profile.battery_report(&inner.state)
+			{
+				shared.write(&uhid::input2(&report));
+				next_battery = Instant::now() + battery_period;
+			}
+			next_report = Instant::now() + period;
 		}
 	}
 }

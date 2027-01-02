@@ -268,7 +268,7 @@ pub struct TestGamepad {
 
 #[doc(hidden)]
 impl TestGamepad {
-	/// An Xbox pad or, with `playstation`, a DualSense, which needs vhci-hcd.
+	/// An Xbox pad or, with `playstation`, a DualSense. Without vhci-hcd, that is on uhid too.
 	pub fn new(session_name: &str, index: u8, playstation: bool) -> Result<Self, String> {
 		let kind = if playstation {
 			TestPadKind::DualSense
@@ -298,13 +298,13 @@ impl TestGamepad {
 			TestPadKind::SteamController => ProfileKind::SteamController,
 		};
 		let mac = [0x00, 0x11, 0x22, 0x33, index, 0x00];
-		let pad = if kind.is_wired() {
-			let vhci = Vhci::new(vhci::CONTROLLER);
+		let vhci = Vhci::new(vhci::CONTROLLER);
+		let pad = if kind.is_wired() && vhci.available() {
 			UsbPad::new(vhci, kind, &tag, mac, on_feedback).map(Pad::Usb)
 		} else {
 			let phys = format!("{tag}{index}");
 			let name = format!("{}{NAME_SUFFIX}", kind.name());
-			VirtualPad::new(&name, &phys, mac, on_feedback).map(Pad::Uhid)
+			VirtualPad::new(kind, &name, &phys, mac, on_feedback).map(Pad::Uhid)
 		}
 		.map_err(|e| e.to_string())?;
 		Ok(Self { pad, feedback })
